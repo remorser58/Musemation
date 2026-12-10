@@ -1,0 +1,263 @@
+"""Use only ephemeral loopback ports, disposable keys and local synthetic answers."""
+import concurrent.futures as cf
+import http.client
+import json
+import hashlib
+from workspace import Workspace
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from ledger import Ledger
+from server import Endpoint, device_once, keys
+
+
+class APITests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.home = Path(td.name)
+        self.auth = keys(self.home, True)
+        self.db = Ledger(self.home / "store", create=True)
+        self.model = "musemation"
+        self.owner = Endpoint(0,self.db,{"owner":self.auth["owner"]}, True,chat_wait=0)
+        self.remote = Endpoint(0,self.db,{self.model:self.auth[self.model]},False,
+                               public_host="tools.example.test")
+        for service in (self.owner,self.remote):
+            t = threading.Thread(target=service.serve_forever,args=(.02,),daemon=True)
+            t.start()
+            self.addCleanup(service.server_close)
+            self.addCleanup(service.shutdown)
+        self.job = {"model":self.model,"prompt":"한국어 검토","role":"reviewer"}
+        self.chat = {"model":self.model, "messages":[{"role":"user","content":"번역해 줘"}]}
+
+    def call(self, path, data=None, who="owner", *, remote=False, status=200, hdr=None, key=None):
+        endpoint = self.remote if remote else self.owner
+        h = {"Authorization":"Bearer "+self.auth[who],"Content-Type":"application/json"}
+        if key is not None:
+            h["Idempotency-Key"] = key
+        h.update(hdr or {})
+        conn = http.client.HTTPConnection("127.0.0.1",endpoint.server_port,timeout=5)
+        try:
+            body = None if data is None else data if type(data) is bytes else json.dumps(data).encode()
+            conn.request("GET" if data is None else "POST",path,body,headers=h)
+            r = conn.getresponse()
+            value = r.read()
+            self.assertEqual(r.status,status,value[:100])
+            if status >= 400 or status == 202:
+                self.assertEqual(r.getheader("X-Should-Retry"),"false")
+            if r.getheader("Content-Type").startswith("text/event-stream"):
+                return value.decode()
+            return json.loads(value) if value else None
+        finally:
+            conn.close()
+
+    def worker(self, action, data, model=None, **kw):
+        return self.call("/work/"+action, data, model or self.model, remote=True, **kw)
+
+    def rpc(self, method, params, model=None):
+        data = {"jsonrpc":"2.0","method":method,"params":params,"id":7}
+        return self.call("/mcp",data,model or self.model,remote=True)["result"]
+
+    def tool(self, name, args=None):
+        r = self.rpc("tools/call",{"name":name,"arguments":args or {}})
+        self.assertFalse(r["isError"])
+        return json.loads(r["content"][0]["text"])
+
+    def complete(self, model, text):
+        a = self.worker("reserve",{},model)
+        proof = {k:a[k] for k in ("id","ticket")}
+        self.worker("receive",proof,model)
+        self.worker("report",{**proof,"outcome":"completed","output":text},model)
+
+    def test_key_port_and_origin_separation(self):
+        self.call("/v1/models",who=self.model,status=401)
+        self.call("/v1/models",remote=True,status=401)
+        self.call("/v1/jobs",self.job,self.model,remote=True,status=404)
+        self.call("/work/reserve",{},status=404)
+        self.call("/v1/quota",hdr={"Host":"tools.example.test"},status=403)
+        self.worker("reserve",{},hdr={"Origin":"https://unknown.invalid"},status=403)
+        self.worker("reserve",{},hdr={"Host":"bad.example.test"},status=403)
+        self.worker("reserve",{},hdr={"Host":"tools.example.test"})
+        self.call("/mcp",None,self.model,remote=True,status=405)
+        self.call("/v1/quota",hdr={"Authorization":"Bearer guess"},status=401)
+        self.assertEqual([x["id"] for x in self.call("/v1/models")["data"]],[self.model])
+        self.assertFalse(self.call("/v1/capabilities")["fallback"])
+
+    def test_mcp_round_trip_and_role_isolation(self):
+        info = self.rpc("initialize",{"protocolVersion":"2025-06-18"})
+        self.assertEqual(info["protocolVersion"],"2025-06-18")
+        self.assertEqual([t["name"] for t in self.rpc("tools/list",{})["tools"]],
+                         ["reserve","receive","report"])
+        job = self.call("/v1/jobs",self.job,key="one",status=201)
+        self.assertNotIn("prompt",job)
+        self.call("/mcp",{"jsonrpc":"2.0","method":"tools/call","params":{"name":"reserve"}},
+                  self.model,remote=True,status=202)
+        a = self.tool("reserve")
+        proof = {k:a[k] for k in ("id","ticket")}
+        self.worker("receive",{**proof, "ticket":"wrong"},status=409)
+        self.assertEqual(self.tool("receive",proof)["input"],self.job["prompt"])
+        self.worker("receive",proof,status=409)
+        out = self.tool("report",{**proof,"outcome":"completed","output":"검토됨"})
+        self.assertEqual(out["id"],job["id"])
+        result = self.call("/v1/jobs/"+job["id"]+"?wait=1")
+        self.assertEqual(result["output"],"검토됨")
+        self.assertNotIn("ticket",result)
+        self.assertEqual(self.call("/v1/jobs",self.job,key="one"), result)
+        self.call("/v1/jobs",{**self.job,"role":"worker"},key="one",status=409)
+
+    def test_delayed_chat_and_sse_replay(self):
+        path = "/v1/chat/completions"
+        self.call(path,self.chat,status=400)
+        self.call(path,{**self.chat,"tools":[{}]},key="a",status=400)
+        self.assertFalse(self.worker("reserve",{},self.model)["available"])
+        pending = self.call(path,self.chat,key="a",status=202)
+        self.assertEqual(pending["state"],"queued")
+        self.complete(self.model,"hello\n한글")
+        result = self.call(path,self.chat,key="a")
+        self.assertEqual(result["choices"][0]["message"]["content"],"hello\n한글")
+        self.assertNotIn("usage",result)
+        sse = self.call(path,{**self.chat,"stream":True},key="a")
+        self.assertTrue(sse.endswith("data: [DONE]\n\n"))
+        self.assertEqual(json.loads(sse.split("\n\n")[1][6:])["choices"][0]["delta"]["content"],
+                         "hello\n한글")
+        self.assertEqual(self.call("/v1/quota")[self.model]["local_dispatches_5h"],1)
+
+    def test_direct_chat_across_wait(self):
+        self.owner.chat_wait = 3
+        with cf.ThreadPoolExecutor(1) as pool:
+            result = pool.submit(self.call,"/v1/chat/completions",self.chat,key="now")
+            for _ in range(100):
+                if self.db.quota()[self.model]["active"].get("queued"):
+                    break
+                time.sleep(.01)
+            self.complete(self.model,"answer")
+            self.assertEqual(result.result()["choices"][0]["message"]["content"],"answer")
+
+    def test_pause_resume_quota_and_cancel(self):
+        job = self.call("/v1/jobs",self.job,key="one",status=201)
+        self.assertIsNone(self.call("/v1/quota")[self.model]["remote_remaining"])
+        self.call("/v1/quota/musemation/pause",{})
+        self.call("/v1/jobs",self.job,key="two",status=409)
+        self.assertEqual(self.worker("reserve",{})["reason"],"manual")
+        self.call("/v1/quota/musemation/resume",{})
+        self.assertEqual(self.call("/v1/jobs/"+job["id"]+"/cancel",{})["state"],"cancelled")
+        self.assertFalse(self.worker("reserve",{})["available"])
+
+    def test_invalid_requests_have_no_effect(self):
+        for raw in (b'{"a":1,"a":2}',b'{"a":NaN}',b'{"a":1e999}',b'{',b'[]',b'{"x":"\\ud800"}'):
+            self.call("/v1/jobs",raw,key="test",status=400)
+        self.call("/v1/jobs",self.job,key="test",hdr={"Content-Type":"text/plain"},status=415)
+        self.worker("reserve",{"model":self.model},status=400)
+        self.assertFalse(self.worker("reserve",{})["available"])
+
+    def test_cli_to_mcp_and_stdio_back(self):
+        env = {"MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}
+        command = [sys.executable,"-B",str(Path(__file__).resolve().parents[1]/"client.py")]
+        sent = subprocess.check_output(command+["submit",self.model,"검증","--key","first"],env=env)
+        self.complete(self.model,"verified")
+        reqs = [{"method":"initialize","params":{"protocolVersion":"2025-11-25"}},
+                {"method":"tools/call","params":{"name":"musemation_get","arguments":{"id":json.loads(sent)["id"]}}}]
+        data = "".join(json.dumps(dict(req,id=i,jsonrpc="2.0"))+"\n" for i,req in enumerate(reqs))
+        replies = subprocess.check_output(command+["mcp"],input=data.encode(),env=env).splitlines()
+        self.assertEqual(json.loads(json.loads(replies[1])["result"]["content"][0]["text"])["output"],
+                         "verified")
+
+    def test_gadget_pin_no_credential_or_replay(self):
+        self.db.routes[self.model]="gadget"
+        job = self.call("/v1/jobs",{**self.job,"model":self.model},key="first",status=201)
+        self.worker("reserve",{},self.model,status=403)
+        with patch("server.gadget.ask",return_value=("completed","안녕")) as mock:
+            self.assertTrue(device_once(self.db,"/dummy"))
+            self.assertFalse(device_once(self.db,"/dummy"))
+            mock.assert_called_once()
+            self.assertEqual(mock.call_args.args[1],job["id"])
+            self.assertEqual(mock.call_args.args[-1],600)
+            self.assertNotIn(self.auth[self.model],mock.call_args.args[2])
+        self.assertEqual(self.call("/v1/jobs/"+job["id"])["output"],"안녕")
+
+    def test_no_gadget_second_try_after_loss(self):
+        self.db.routes[self.model]="gadget"
+        job = self.call("/v1/jobs",{**self.job,"model":self.model},key="j",status=201)
+        with patch("server.gadget.ask",side_effect=TimeoutError) as mock:
+            device_once(self.db,"/dummy")
+            self.assertFalse(device_once(self.db,"/dummy"))
+            mock.assert_called_once()
+        self.assertEqual(self.call("/v1/jobs/"+job["id"])["state"],"uncertain")
+        self.call("/v1/jobs",{**self.job,"model":self.model},key="j2",status=409)
+
+    def project(self, writable=True, name="project"):
+        path = self.home/name
+        path.mkdir()
+        (path/"notes.txt").write_text("first")
+        self.db.workspace = Workspace(str(path), allow_write=writable)
+        return path
+
+    def ticket(self, access, role="worker"):
+        self.call("/v1/jobs", {**self.job,"workspace":access,"role":role},key="project-job",status=201)
+        reserve = self.worker("reserve",{})
+        return {k:reserve[k] for k in ("id","ticket")}
+
+    def test_no_cross_product_and_fail_closed_workspace(self):
+        self.call("/v1/jobs",{**self.job,"model":"foreign"},key="bad",status=400)
+        self.call("/v1/jobs",{**self.job,"fallback":"other"},key="bad",status=400)
+        self.call("/v1/jobs",{**self.job,"workspace":"read"},key="bad",status=403)
+        self.call("/v1/chat/completions",{**self.chat,"model":"foreign"},key="bad",status=400)
+        self.call("/v1/chat/completions",{**self.chat,"workspace":"write"},key="bad",status=400)
+        self.project(writable=False)
+        self.call("/v1/jobs",{**self.job,"role":"worker","workspace":"write"},key="bad",status=403)
+        self.assertFalse(self.worker("reserve",{})["available"])
+        self.assertNotIn("workspace_write",[t["name"] for t in self.rpc("tools/list",{})["tools"]])
+
+    def test_read_only_role_and_cancel_fence(self):
+        folder = self.project()
+        for role in ("reviewer","researcher"):
+            self.call("/v1/jobs",{**self.job,"role":role,"workspace":"write"},key="bad",status=403)
+        proof = self.ticket("read","reviewer")
+        request = {**proof,"path":"notes.txt"}
+        self.worker("workspace_read",request,status=409)
+        self.assertEqual(self.tool("receive",proof)["workspace"],"read")
+        self.assertEqual(self.tool("workspace_read",request)["content"],"first")
+        self.worker("workspace_write",{**request,"content":"no","create":True},status=403)
+        self.worker("workspace_read",{**request,"ticket":"guess"},status=409)
+        self.worker("workspace_read",{**request,"path":"../owner.key"},status=422)
+        self.call("/v1/jobs/"+proof["id"]+"/cancel",{})
+        self.worker("workspace_read",request,status=409)
+        self.assertEqual((folder/"notes.txt").read_text(),"first")
+
+    def test_writer_scoped_updates_and_replay(self):
+        folder = self.project()
+        proof = self.ticket("write")
+        self.assertEqual(self.worker("receive",proof)["workspace"],"write")
+        task = {**proof,"path":"notes.txt"}
+        sha = self.worker("workspace_read", task)["sha256"]
+        self.assertEqual(sha,hashlib.sha256(b"first").hexdigest())
+        self.call("/v1/quota/"+self.model+"/pause",{})
+        self.worker("workspace_read",task,status=409)
+        self.call("/v1/quota/"+self.model+"/resume",{})
+        change = {**task,"content":"update","expected_sha256":sha}
+        self.tool("workspace_write", change)
+        self.worker("workspace_write",change,status=422)
+        self.assertEqual((folder/"notes.txt").read_text(),"update")
+        self.worker("report",{**proof,"outcome":"completed","output":"ok"})
+        self.worker("workspace_read",task,status=409)
+
+    def test_workspace_grant_cannot_be_upgraded(self):
+        self.project()
+        proof = self.ticket("none")
+        self.call("/v1/jobs",{**self.job,"role":"worker","workspace":"read"},
+                  key="project-job",status=409)
+        self.worker("receive",proof)
+        self.worker("workspace_read",{**proof,"path":"notes.txt"},status=403)
+
+    def test_restart_with_different_root_is_fenced(self):
+        self.project()
+        proof = self.ticket("read")
+        self.worker("receive",proof)
+        self.project(name="other")
+        self.worker("workspace_read",{**proof,"path":"notes.txt"},status=409)

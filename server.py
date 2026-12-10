@@ -1,0 +1,352 @@
+"""Local API and distinct connector listener. Run in the foreground."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import stat
+import sys
+import threading
+import time
+
+import chat
+import gadget
+from ledger import FINAL, MODELS, Ledger, Problem, require
+import worker
+from workspace import Workspace
+
+LIMIT = 512 * 1024
+KEYS = ("owner",) + MODELS
+DEFAULT_HOME = Path.home() / ".musemation"
+
+
+def private(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = home.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise SystemExit("Use an owner-only directory with permissions 0700.")
+
+
+def keys(home, create=False):
+    result = {}
+    for name in KEYS:
+        path = home / (name + ".key")
+        if create and not path.exists():
+            with path.open("x", encoding="ascii") as fp:
+                os.fchmod(fp.fileno(), 0o600)
+                fp.write(secrets.token_urlsafe(32) + "\n")
+        if not path.exists():
+            raise SystemExit("Run server.py init first.")
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+                or st.st_nlink != 1 or st.st_size > 256):
+            raise SystemExit("Each key must be a private regular file with permissions 0600.")
+        key = path.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{40,128}", key) or key in result.values():
+            raise SystemExit("Invalid or repeated key.")
+        result[name] = key
+    return result
+
+
+@contextmanager
+def instance(home):
+    import fcntl
+    with (home / "server.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("A server already owns this directory.") from None
+        yield
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def invalid_number(_):
+    raise ValueError("invalid number")
+
+
+class Endpoint(ThreadingHTTPServer):
+    request_queue_size = 32
+    daemon_threads = True
+
+    def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30):
+        self.store, self.auth, self.owner = store, auth, owner
+        self.public_host, self.chat_wait = public_host, chat_wait
+        self.slots = threading.BoundedSemaphore(32 if owner else 12)
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Musemation/0.2"
+    sys_version = ""
+    timeout = 10
+
+    def log_message(self, *args):
+        pass
+
+    def header(self, name, default=""):
+        values = self.headers.get_all(name) or []
+        require(len(values) <= 1, "duplicate_header")
+        return values[0] if values else default
+
+    def authenticate(self):
+        require(self.header("Origin", None) is None, "browser_origin_forbidden", 403)
+        allowed = {"127.0.0.1:%d" % self.server.server_port, "localhost:%d" % self.server.server_port}
+        if not self.server.owner and self.server.public_host:
+            allowed.update((self.server.public_host, self.server.public_host + ":443"))
+        require(self.header("Host").lower() in allowed, "invalid_host", 403)
+        auth = self.header("Authorization")
+        require(auth.isascii() and auth.startswith("Bearer "), "unauthorized", 401)
+        name = next((n for n, k in self.server.auth.items() if hmac.compare_digest(auth[7:], k)), None)
+        require(name is not None and (name == "owner") == self.server.owner, "unauthorized", 401)
+        return name
+
+    def read_object(self):
+        require("Transfer-Encoding" not in self.headers, "unsupported_encoding")
+        require(self.header("Content-Type").split(";")[0].strip().lower() == "application/json",
+                "json_only", 415)
+        size = self.header("Content-Length")
+        require(re.fullmatch("[0-9]{1,9}", size), "length_required", 411)
+        require(0 < int(size) <= LIMIT, "oversize", 413)
+        raw = self.rfile.read(int(size))
+        require(len(raw) == int(size), "truncated_request")
+        try:
+            obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                             parse_constant=invalid_number)
+            # Reject lone surrogates before any durable state change.
+            json.dumps(obj, ensure_ascii=False, allow_nan=False).encode()
+        except (ValueError, UnicodeError, RecursionError):
+            raise Problem(400, "malformed_json") from None
+        require(isinstance(obj, dict))
+        return obj
+
+    def send(self, status, value=None, extra=None):
+        sse = isinstance(value, bytes)
+        body = (value if sse else (b"" if value is None else
+                json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()))
+        self.send_response(status)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8" if sse else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if status >= 400 or status == 202:
+            self.send_header("X-Should-Retry", "false")
+        if status == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        if status == 405:
+            self.send_header("Allow", "POST")
+        for key, val in (extra or {}).items():
+            self.send_header(key, val)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def route_worker(self, model, data):
+        db = self.server.store
+        require(db.routes[model] == "connector", "inactive_transport", 403)
+        require(self.command == "POST", "post_only", 405)
+        if self.path == "/mcp":
+            require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
+                    "unsupported_protocol")
+            result = worker.rpc(db, model, data)
+            return self.send(202 if result is None else 200, result)
+        m = re.fullmatch(r"/work/(reserve|receive|report|workspace_(?:list|read|search|write))", self.path)
+        require(m, "not_found", 404)
+        return self.send(200, worker.invoke(db, model, m.group(1), data))
+
+    def route_owner(self, data):
+        db, path = self.server.store, self.path
+        if self.command == "GET":
+            if path == "/v1/models":
+                return self.send(200, {"object":"list", "data":[
+                    {"id":m, "object":"model", "created":0, "owned_by":"local"} for m in MODELS]})
+            if path == "/v1/capabilities":
+                return self.send(200, {"transport":db.routes, "chat":"text_only",
+                    "stream":"buffered_sse", "tools":False, "usage":False,
+                    "chat_wait_seconds":self.server.chat_wait, "fallback":False,
+                    "workspace":worker.workspace_mode(db), "quota_route":"provider_account_only",
+                    "billing_verification":"unavailable"})
+            if path == "/v1/quota":
+                return self.send(200, db.quota())
+            m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})(?:\?wait=([0-9]{1,2}))?", path)
+            require(m, "not_found", 404)
+            wait = int(m.group(2) or 0)
+            require(wait <= 25, "invalid_wait")
+            return self.send(200, db.get(m.group(1), wait))
+        if path == "/v1/jobs":
+            job, fresh = db.submit(self.header("Idempotency-Key"), data)
+            return self.send(201 if fresh else 200, job)
+        if path == "/v1/chat/completions":
+            normalized, stream = chat.parse(data)
+            key = self.header("Idempotency-Key")
+            job, _ = db.submit(key, normalized)
+            headers = {"X-Job-Id":job["id"], "Location":"/v1/jobs/" + job["id"]}
+            job = db.get(job["id"], self.server.chat_wait)
+            if job["state"] == "completed":
+                return self.send(200, chat.completion(job, stream), headers)
+            state = job["state"]
+            if state not in FINAL:
+                return self.send(202, job, headers)
+            code = 429 if state == "quota_exhausted" else 409 if state == "cancelled" else 502
+            return self.send(code, {"error":{"code":state,"message":"Check the original job.",
+                                             "job_id":job["id"]}}, headers)
+        m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/cancel", path)
+        if m:
+            require(data == {})
+            return self.send(200, db.cancel(m.group(1)))
+        m = re.fullmatch(r"/v1/quota/(musemation)/(pause|resume)", path)
+        require(m, "not_found", 404)
+        require(data == {})
+        return self.send(200, db.control(m.group(1), m.group(2) == "pause"))
+
+    def dispatch(self):
+        try:
+            user = self.authenticate()
+            data = self.read_object() if self.command == "POST" else None
+            if self.server.owner:
+                return self.route_owner(data)
+            return self.route_worker(user, data)
+        except Problem as exc:
+            return self.send(exc.status, {"error":{"code":exc.code, "message":exc.message}})
+        except OSError:
+            return
+        except Exception:
+            return self.send(500, {"error":{"code":"internal_error","message":"Check stored state."}})
+
+    do_POST = do_GET = dispatch
+
+
+def device_once(db, binary):
+    model = "musemation"
+    offer = db.offer(model, "gadget")
+    if not offer["available"]:
+        return False
+    job, ticket = offer["id"], offer["ticket"]
+    item = db.accept(model, job, ticket, "gadget")
+    prompt = item["instructions"] + "\n\n" + item["input"]
+    wait = min(600, item["deadline"] - int(db.clock()) - gadget.GRACE_SECONDS - 1)
+    if wait <= 0:
+        state, result = "failed", None
+    else:
+        try:
+            state, result = gadget.ask(binary, job, prompt, wait)
+            if state == "completed" and (not result or "\x00" in result):
+                state, result = "uncertain", None
+        except Exception:
+            state, result = "uncertain", None
+    db.finish(model, job, ticket, state, result, "gadget")
+    return True
+
+
+def run(args, home):
+    with instance(home), ExitStack() as stack:
+        auth = keys(home)
+        ws = Workspace(args.workspace, allow_write=args.allow_write) if args.workspace else None
+        db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws,
+                    caps={"musemation":args.muse_cap})
+        owner = stack.enter_context(Endpoint(args.port, db, {"owner":auth["owner"]}, True,
+                                             chat_wait=args.chat_wait))
+        connector = stack.enter_context(Endpoint(args.worker_port, db, {m:auth[m] for m in MODELS},
+                                                  False, args.public_host))
+        db.recover_gadget()
+        for server in (owner, connector):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            stack.callback(server.shutdown)
+        print(f"Owner 127.0.0.1:{owner.server_port}    Connector 127.0.0.1:{connector.server_port}",
+              flush=True)
+        while True:
+            if args.muse_gadget:
+                try:
+                    device_once(db, args.muse_gadget)
+                except Problem as exc:
+                    if exc.code not in ("stale_or_wrong_ticket", "dispatch_paused"):
+                        raise
+            time.sleep(.5 if args.muse_gadget else 5)
+
+
+def main():
+    os.umask(0o077)
+    if os.name != "posix":
+        raise SystemExit("Requires macOS or Linux.")
+    parser = argparse.ArgumentParser()
+    cmds = parser.add_subparsers(dest="command", required=True)
+    cmds.add_parser("init", help="Create two local keys and the job ledger once.")
+    serve = cmds.add_parser("serve", help="Run both local listeners in the foreground.")
+    serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))
+    serve.add_argument("--worker-port", type=int, default=8090)
+    serve.add_argument("--workspace", help="Absolute project directory for explicitly scoped jobs.")
+    serve.add_argument("--allow-write", action="store_true", help="Permit worker jobs requesting write access.")
+    serve.add_argument("--public-host", type=str.lower, help="Exact DNS name for the HTTPS reverse proxy.")
+    serve.add_argument("--chat-wait", type=int, default=30)
+    serve.add_argument("--muse-cap", type=int, help="Optional local dispatch count per rolling five hours.")
+    serve.add_argument("--muse-gadget", help="Absolute path to a paired Linux musegadget executable.")
+    args = parser.parse_args()
+    home = Path(os.getenv("MUSEMATION_HOME") or DEFAULT_HOME).expanduser()
+    private(home)
+    if args.command == "init":
+        with instance(home):
+            path = home / "jobs.sqlite3"
+            first = not path.exists() and not any((home / (n + ".key")).exists() for n in KEYS)
+            Ledger(path, create=first)
+            keys(home, True)
+        print("Private keys and job ledger ready in", home)
+        return
+    if (not 0 <= args.chat_wait <= 600 or any(c is not None and c < 1 for c in
+            (args.muse_cap,)) or args.port == args.worker_port or
+            any(p < 1 or p > 65535 for p in (args.port,args.worker_port))):
+        parser.error("Check the port, wait or dispatch cap.")
+    if args.allow_write and not args.workspace:
+        parser.error("--allow-write requires --workspace.")
+    if args.workspace:
+        root = Path(args.workspace)
+        if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+            parser.error("Choose an existing absolute project directory without a symlink.")
+        forbidden = (home.resolve(), Path(__file__).resolve().parent)
+        if any(root.resolve() == p or root.resolve() in p.parents or p in root.resolve().parents
+               for p in forbidden):
+            parser.error("Keep the project separate from the server source and its private storage.")
+    if args.public_host and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]",args.public_host):
+        parser.error("Pass the exact DNS name, without a scheme or port.")
+    if args.muse_gadget is not None and args.workspace:
+        parser.error("The device path does not support workspace tools. Use connector mode.")
+    if args.muse_gadget is not None and not (sys.platform.startswith("linux") and
+            os.path.isabs(args.muse_gadget) and os.path.isfile(args.muse_gadget)
+            and os.access(args.muse_gadget, os.X_OK)):
+        parser.error("Expected a paired absolute Linux CLI path.")
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        run(args, home)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
