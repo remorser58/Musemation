@@ -7,6 +7,7 @@ import re
 import sys
 
 from ledger import VERSION
+import omp_profile
 from worker import catalog, GUIDE
 
 
@@ -19,7 +20,8 @@ def omp():
     }}}
 
 
-def connector(host, workspace="none"):
+def connector(host, workspace="none", skills=False):
+    """skills: the server runs with --omp-profile, so receive carries the profile and skill_read exists."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]",host):
         raise ValueError("Use a DNS name without a scheme, port or path")
     base = {"type":"string"}
@@ -31,7 +33,7 @@ def connector(host, workspace="none"):
         "report":{"id":base,"state":base,"replay":{"type":"boolean"}},
     }
     paths = {}
-    for tool in catalog(workspace):
+    for tool in catalog(workspace, skills):
         name = tool["name"]
         schema = dict(tool["inputSchema"])
         if not schema.get("required"):
@@ -44,7 +46,8 @@ def connector(host, workspace="none"):
                      "responses":{"200":{"description":"Success","content":{"application/json":{"schema":shape}}},
                                   "default":{"description":"Stop. Do not resend this task."}}}
         paths["/work/"+name] = {"post":operation}
-    return {"openapi":"3.0.3","info":{"title":"Musemation","version":VERSION,"description":GUIDE},
+    return {"openapi":"3.0.3","info":{"title":"Musemation","version":VERSION,
+                     "description":omp_profile.GUIDE if skills else GUIDE},
             "servers":[{"url":"https://"+host}],
             "paths":paths,"security":[{"worker_key":[]}],
             "components":{"securitySchemes":{"worker_key":{"type":"http","scheme":"bearer"}}}}
@@ -57,9 +60,10 @@ if __name__ == "__main__":
     spec = commands.add_parser("connector")
     spec.add_argument("host", type=str.lower)
     spec.add_argument("--workspace", choices=("none","read","write","exec"),default="none")
+    spec.add_argument("--omp-profile", action="store_true", help="The server runs with --omp-profile.")
     args = ap.parse_args()
     try:
-        cfg = omp() if args.target == "omp" else connector(args.host, args.workspace)
+        cfg = omp() if args.target == "omp" else connector(args.host, args.workspace, args.omp_profile)
     except ValueError as exc:
         ap.error(str(exc))
     print(json.dumps(cfg, ensure_ascii=False, indent=2))

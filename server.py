@@ -19,6 +19,7 @@ import chat
 import gadget
 from ledger import (ACTIVE_JOBS, FAILURE_SECONDS, FINAL, MAX_RUNS, MODELS, RUN_PAGE, OUTPUT_BYTES, PROMPT_BYTES,
                     REPLAY_SECONDS, TTL_SECONDS, VERSION, Ledger, Problem, require)
+import omp_profile
 import worker
 import workspace
 from workspace import Workspace
@@ -103,7 +104,8 @@ HINTS = {
     "stale_or_conflicting_result": "This job already has a different report. The first report stands.",
     "not_received": "This job is reserved but not received. Call receive with the same id and ticket, then "
                     "report.",
-    "not_running": "Workspace tools work only while the job is running: after receive and before report.",
+    "not_running": "Workspace tools and skill_read work only while the job is running: after receive and "
+                   "before report.",
     "workspace_denied": "This job was not granted workspace access.",
     "workspace_paused": "Dispatch is paused, so the workspace tools are closed. The owner resumes first.",
     "workspace_unavailable": "The project folder is missing or is no longer a folder. The owner restores it "
@@ -111,14 +113,19 @@ HINTS = {
     "workspace_changed": "The server now serves another project folder than this job was granted. The job "
                          "keeps no file access.",
     "workspace_rejected": "The request was refused. Check the path and arguments against WORKSPACE.md.",
+    "skill_not_found": "No such skill or file. Use a name from the profile's skill list and a path the "
+                       "skill links to, relative to its folder.",
+    "skill_rejected": "The skill file was refused. Check the path against the skill's own links.",
 }
+# Reasons of a refused file request. Each says what to do; the word stays for programs.
+REASONS = {**workspace.REASONS, **omp_profile.REASONS}
 
 
 def error_body(status, code, detail=None, **extra):
     kind = ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
-    if code == "workspace_rejected" and detail in workspace.REASONS:
+    if code in ("workspace_rejected", "skill_rejected") and detail in REASONS:
         # The reason stays a word for programs. The message says what to do about it.
-        detail, extra = workspace.REASONS[detail], {"reason":detail, **extra}
+        detail, extra = REASONS[detail], {"reason":detail, **extra}
     return {"error":{"code":code, "type":kind,
                      "message":detail or HINTS.get(code) or code.replace("_", " "), **extra}}
 
@@ -385,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
                     "unsupported_protocol")
             result = worker.rpc(db, model, data, observe=self.server.activity.observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
-        m = re.fullmatch(r"/work/(reserve|receive|report|workspace_[a-z]{1,16})", self.path)
+        m = re.fullmatch(r"/work/(reserve|receive|report|skill_read|workspace_[a-z]{1,16})", self.path)
         require(m, "not_found", 404)
         result = worker.invoke(db, model, m.group(1), data)
         self.server.activity.observe(m.group(1), result)
@@ -415,8 +422,11 @@ class Handler(BaseHTTPRequestHandler):
                     "stream":"buffered_sse", "tools":False, "usage":False,
                     "chat_wait_seconds":self.server.chat_wait, "fallback":False,
                     "workspace":worker.workspace_mode(db),
+                    "omp_profile":db.profile.summary() if db.profile else None,
                     "exec":{"enabled":worker.workspace_mode(db) == "exec", "confinement":"sandbox-exec",
-                            "network":"local_sockets" if db.workspace and db.workspace.sockets else "none",
+                            "network":"+".join(kind for kind, on in (
+                                ("internet", db.workspace and db.workspace.network),
+                                ("local_sockets", db.workspace and db.workspace.sockets)) if on) or "none",
                             "timeout_seconds":list(workspace.EXEC_SECONDS), "runs_per_job":MAX_RUNS,
                             "runs_page":RUN_PAGE,
                             "output_bytes":workspace.OUTPUT_HEAD + workspace.OUTPUT_TAIL,
@@ -522,17 +532,25 @@ def device_once(db, binary):
 def run(args, home):
     with instance(home), ExitStack() as stack:
         auth = keys(home)
+        profile = None
+        if getattr(args, "omp_profile", False):
+            try:
+                profile = omp_profile.load(str(home))
+            except omp_profile.ProfileError as exc:
+                raise SystemExit(str(exc)) from None
         ws = None
         if args.workspace:
             try:
                 # Commands never read or change the server's own keys and ledger.
                 ws = Workspace(args.workspace, allow_write=args.allow_write, allow_exec=args.allow_exec,
-                               sockets=args.exec_sockets, readable=args.exec_read,
+                               sockets=args.exec_sockets, network=args.exec_network,
+                               # Commands may run the scripts of the profile's skills.
+                               readable=[*args.exec_read, *(profile.roots if profile else ())],
                                protect=[str(home.resolve()), *args.exec_deny])
             except ValueError as exc:
                 raise SystemExit(workspace.REASONS.get(str(exc), str(exc))) from None
             stack.callback(ws.close)
-        db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws,
+        db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws, profile=profile,
                     caps={"musemation":args.muse_cap})
         if getattr(args, "require_idle", False):
             with db.tx(read_only=True) as conn:
@@ -552,6 +570,9 @@ def run(args, home):
         # Registered last, so it runs first on exit: held streams end with an event
         # before the listeners close.
         stack.callback(lambda: (db.halt(), owner.drain(1)))
+        if profile:
+            info = profile.summary()
+            print(f"OMP profile {info['preset']} {info['sha256'][:12]}, {info['skills']} skills", flush=True)
         print(f"Owner 127.0.0.1:{owner.server_port}    Connector 127.0.0.1:{connector.server_port}",
               flush=True)
         while True:
@@ -564,6 +585,28 @@ def run(args, home):
             time.sleep(.5 if args.muse_gadget else 5)
 
 
+def profile_command(args, home):
+    """Build the OMP profile in home, or print its summary or its text."""
+    try:
+        if args.action == "build":
+            if not args.model:
+                raise SystemExit("Name the OMP model whose preset to use with --model, such as your OMP "
+                                 "default model.")
+            kit = os.path.realpath(os.path.expanduser(args.superkit))
+            shipped = [os.path.join(kit, "skills")] if os.path.isdir(os.path.join(kit, "skills")) else []
+            extra = [p for p in args.skills if os.path.realpath(os.path.expanduser(p)) not in shipped]
+            built, skipped = omp_profile.build(str(home), kit, args.model, shipped + extra)
+            for folder, why in skipped:
+                print("skipped", folder + ":", why, file=sys.stderr)
+            print(json.dumps({**built.summary(), "roots":built.roots}, ensure_ascii=False))
+            return
+        loaded = omp_profile.load(str(home))
+        print(loaded.text if args.action == "text" else
+              json.dumps({**loaded.summary(), "roots":loaded.roots}, ensure_ascii=False))
+    except omp_profile.ProfileError as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def main():
     os.umask(0o077)
     if os.name != "posix":
@@ -571,6 +614,15 @@ def main():
     parser = argparse.ArgumentParser()
     cmds = parser.add_subparsers(dest="command", required=True)
     cmds.add_parser("init", help="Create two local keys and the job ledger once.")
+    profile = cmds.add_parser("omp-profile", help="Build or read the OMP operating profile that connected "
+                              "workers receive with each assignment: the installed superkit's model preset, "
+                              "its decision procedures and the chosen skills. Building needs bun.")
+    profile.add_argument("action", choices=("build", "show", "text"))
+    profile.add_argument("--model", help="The OMP model whose preset to render, such as claude-fable-5-2.")
+    profile.add_argument("--superkit", default=str(Path.home() / ".omp" / "omp-ulw"),
+                         help="The installed OMP superkit extension folder. Its skills folder comes first.")
+    profile.add_argument("--skills", action="append", default=[], metavar="FOLDER",
+                         help="Another folder of skills, one SKILL.md per subfolder. Repeatable.")
     serve = cmds.add_parser("serve", help="Run both local listeners in the foreground.")
     serve.add_argument("--require-idle", action="store_true",
                        help="Refuse startup if the ledger has unfinished jobs.")
@@ -588,6 +640,12 @@ def main():
     serve.add_argument("--exec-deny", action="append", default=[], metavar="FOLDER",
                        help="A folder those commands may neither read nor change, such as another tool's keys "
                             "kept outside the home folder. Repeatable.")
+    serve.add_argument("--exec-network", action="store_true",
+                       help="Let those commands reach the internet, as fetching skills such as insane-search "
+                            "need. They can then send out what they may read.")
+    serve.add_argument("--omp-profile", action="store_true",
+                       help="Give each received assignment the OMP profile built with omp-profile build, and "
+                            "offer skill_read.")
     serve.add_argument("--public-host", type=str.lower, help="Exact DNS name for the HTTPS reverse proxy.")
     serve.add_argument("--chat-wait", type=int, default=30)
     serve.add_argument("--keyless-chat", action="store_true",
@@ -606,6 +664,8 @@ def main():
             keys(home, True)
         print("Private keys and job ledger ready in", home)
         return
+    if args.command == "omp-profile":
+        return profile_command(args, home)
     if (not 0 <= args.chat_wait <= 600 or any(c is not None and c < 1 for c in
             (args.muse_cap,)) or args.port == args.worker_port or
             any(p < 1 or p > 65535 for p in (args.port,args.worker_port))):
@@ -614,8 +674,8 @@ def main():
         parser.error("--allow-write requires --workspace.")
     if args.allow_exec and not args.allow_write:
         parser.error("--allow-exec requires --allow-write: a command can change files.")
-    if (args.exec_sockets or args.exec_read or args.exec_deny) and not args.allow_exec:
-        parser.error("--exec-sockets, --exec-read and --exec-deny require --allow-exec.")
+    if (args.exec_sockets or args.exec_network or args.exec_read or args.exec_deny) and not args.allow_exec:
+        parser.error("--exec-sockets, --exec-network, --exec-read and --exec-deny require --allow-exec.")
     if args.workspace:
         root = Path(args.workspace)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
@@ -628,6 +688,8 @@ def main():
             parser.error("Keep the project separate from the server source and its private storage.")
     if args.public_host and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]",args.public_host):
         parser.error("Pass the exact DNS name, without a scheme or port.")
+    if args.muse_gadget is not None and args.omp_profile:
+        parser.error("The device path takes text only. Use --omp-profile in connector mode.")
     if args.muse_gadget is not None and args.workspace:
         parser.error("The device path does not support workspace tools. Use connector mode.")
     if args.muse_gadget is not None and not (sys.platform.startswith("linux") and

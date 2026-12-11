@@ -1,5 +1,6 @@
 """Small stateless MCP surface shared with the JSON connector routes."""
 import json
+import omp_profile
 import workspace
 from ledger import OUTCOMES, VERSION, Problem, require
 
@@ -28,11 +29,18 @@ TOOLS = [
           "output":{"type":"string","description":"Final plain text, at most 65536 UTF-8 bytes."}},
          ["id", "ticket", "outcome"]),
 ]
+SKILL_READ = tool("skill_read", "Read a skill that the profile lists: its SKILL.md, or a file inside it given by "
+                  "path, such as references/x.md. A file over 32768 bytes comes in parts: when truncated is "
+                  "true, read again with start_line set to end_line + 1. Works while a received assignment runs.",
+                  {**IDENTITY, "name": {"type": "string", "minLength": 1, "maxLength": 129},
+                   "path": {"type": "string", "minLength": 1, "maxLength": 384, "default": "SKILL.md"},
+                   "start_line": {"type": "integer", "minimum": 1}}, ["id", "ticket", "name"])
 
 
-def catalog(mode):
-    """The tools of a server whose widest grant is mode: none, read, write or exec."""
-    tools = list(TOOLS)
+def catalog(mode, skills=False):
+    """The tools of a server whose widest grant is mode: none, read, write or exec. skills: whether
+    the server serves an OMP profile, whose skills skill_read reads."""
+    tools = list(TOOLS) + ([SKILL_READ] if skills else [])
     for spec in workspace.TOOLS:
         if mode != "none" and workspace.allows(mode, spec["name"]):
             schema = spec["inputSchema"]
@@ -46,14 +54,20 @@ def workspace_mode(db):
     return "none" if db.workspace is None else db.workspace.grant
 
 
+def tools(db):
+    return catalog(workspace_mode(db), db.profile is not None)
+
+
 def invoke(db, model, action, args):
-    spec = next((t for t in catalog(workspace_mode(db)) if t["name"] == action), None)
+    spec = next((t for t in tools(db) if t["name"] == action), None)
     require(spec is not None, "unknown_action", 404)
     schema = spec["inputSchema"]
     require(isinstance(args, dict) and set(schema["required"]) <= set(args) <= set(schema["properties"])
             and all(isinstance(args[k], str) for k in IDENTITY if k in args), "invalid_arguments")
     if action == "workspace_exec":
         return db.run_command(model, args)
+    if action == "skill_read":
+        return db.read_skill(model, args)
     if action.startswith("workspace_"):
         return db.file_operation(model, action, args)
     require(all(isinstance(value, str) for value in args.values()), "invalid_arguments")
@@ -86,7 +100,8 @@ def rpc(db, model, request, *, observe=None, explain=None):
         version = params.get("protocolVersion")
         result = {"protocolVersion":version if version in VERSIONS else VERSIONS[0],
                   "capabilities":{"tools":{"listChanged":False}},
-                  "serverInfo":{"name":model, "version":VERSION}, "instructions":GUIDE}
+                  "serverInfo":{"name":model, "version":VERSION},
+                  "instructions":GUIDE if db.profile is None else omp_profile.GUIDE}
         if (observe is not None and version in VERSIONS
                 and isinstance(params.get("capabilities", {}), dict)
                 and isinstance(params.get("clientInfo", {}), dict)):
@@ -94,7 +109,7 @@ def rpc(db, model, request, *, observe=None, explain=None):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools":catalog(workspace_mode(db))}
+        result = {"tools":tools(db)}
     elif method == "tools/call":
         try:
             value = invoke(db, model, params.get("name"), params.get("arguments", {}))

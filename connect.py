@@ -14,6 +14,7 @@ import webbrowser
 
 import client
 import config
+import omp_profile
 import server
 
 
@@ -36,6 +37,8 @@ def cli():
     action.add_argument("--prepare", action="store_true", help="키와 설정 파일만 준비합니다.")
     action.add_argument("--check", action="store_true", help="모델 호출 없이 실행 중인 API를 확인합니다.")
     p.add_argument("--open", action="store_true", help="실행 시 공식 계정 페이지를 브라우저에서 엽니다.")
+    p.add_argument("--omp-profile", action="store_true",
+                   help="server.py omp-profile build로 만든 OMP 프로필을 작업마다 함께 전달합니다.")
     p.add_argument("--port", type=int, default=os.getenv(ENV+"_PORT", str(PORT)))
     p.add_argument("--worker-port", type=int, default=os.getenv(ENV+"_WORKER_PORT", str(WORKER)))
     route = p.add_mutually_exclusive_group()
@@ -47,13 +50,15 @@ def cli():
     if not 1 <= a.port <= 65535:
         p.error("API 포트 범위는 1~65535입니다.")
     if a.check:
-        if a.host is not None or a.muse_gadget is not None:
+        if a.host is not None or a.muse_gadget is not None or a.omp_profile:
             p.error("--check에는 연결 설정을 지정하지 마세요.")
         return a
     if a.worker_port == a.port or not 1 <= a.worker_port <= 65535:
         p.error("별도의 작업자 포트를 1~65535에서 지정하세요.")
     if a.host is not None and not valid_host(a.host):
         p.error("스킴, 포트, 경로를 제외한 DNS 이름을 지정하세요.")
+    if a.muse_gadget is not None and a.omp_profile:
+        p.error("기기 경로는 텍스트만 받습니다. --omp-profile은 커넥터 경로에서 사용하세요.")
     if a.muse_gadget is not None and not (sys.platform.startswith("linux")
             and os.path.isabs(a.muse_gadget) and os.path.isfile(a.muse_gadget)
             and os.access(a.muse_gadget, os.X_OK)):
@@ -117,14 +122,20 @@ def publish(path, data, previous):
             Path(f.name).unlink(missing_ok=True)
 
 
-def prepare(home, host):
+def prepare(home, host, profiled=False):
+    if profiled:
+        # Before anything is created: a missing or changed profile stops the whole setup.
+        try:
+            omp_profile.load(str(home))
+        except omp_profile.ProfileError as exc:
+            raise SystemExit(str(exc)) from None
     server.private(home)
     lock = home / "server.lock"
     if os.path.lexists(lock):
         verify_file(lock)
     with server.instance(home):
         path = home / "jobs.sqlite3"
-        files = {f.name for f in home.iterdir()} - {lock.name}
+        files = {f.name for f in home.iterdir()} - {lock.name, omp_profile.FILE}
         required = {path.name} | {name + ".key" for name in server.KEYS}
         if files and not required <= files:
             raise SystemExit("기존 키 또는 작업 기록이 누락됐습니다. 원본을 복원하세요.")
@@ -134,7 +145,7 @@ def prepare(home, host):
             if conn.execute("SELECT 1 FROM jobs WHERE state IN ('queued','offered','running') LIMIT 1").fetchone():
                 raise SystemExit("미완료 작업이 있어 중지합니다. 기존 작업의 상태를 먼저 확인하세요.")
         omp = home / "omp.json", config.omp()
-        spec = home / "connector.openapi.json", config.connector(host or "connector.example.com")
+        spec = home / "connector.openapi.json", config.connector(host or "connector.example.com", skills=profiled)
         change_omp, old_omp = fragment_update(*omp)
         change_spec, old_spec = fragment_update(*spec, preserve=host is None)
         if change_omp:
@@ -193,11 +204,14 @@ def main():
         return
     os.umask(0o077)
     home = Path(os.getenv(ENV+"_HOME") or server.DEFAULT_HOME).expanduser().absolute()
-    prepare(home, args.host)
+    prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("계정 확인", ACCOUNT)
     print("Muse 앱의 실제 사용량과 추가 토큰 차감은 계정에서 확인하세요.")
     opts = ["serve", "--require-idle", "--port", str(args.port), "--worker-port", str(args.worker_port)]
+    if args.omp_profile:
+        opts.append("--omp-profile")
+        print("작업마다 OMP 프로필과 skill_read를 함께 제공합니다.")
     if args.muse_gadget:
         opts += ["--muse-gadget", args.muse_gadget]
         print("이미 페어링된 Linux 기기에서만 사용하세요. 요청 시 Muse 사용량이 발생할 수 있습니다.")

@@ -120,7 +120,7 @@ python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘
 
 권한은 `read`, `write`, `exec` 세 단계이고 뒤 단계가 앞 단계를 포함합니다. 쓰기(전체 교체, 부분 수정, 폴더 만들기, 이동, 삭제)에는 서버 옵션 `--allow-write`, 요청 역할 `worker`, 작업 옵션 `--workspace write`가 모두 필요합니다. `reviewer`와 `researcher`는 읽기까지 가능합니다. 모든 도구 호출은 `running` 상태, 원래 루트의 식별자, 살아 있는 `id`와 `ticket`을 검사합니다. 취소·일시 정지·만료·완료 후에는 파일을 변경할 수 없습니다. 이미 수행한 파일 변경은 자동 복구되지 않습니다.
 
-명령 실행에는 서버 옵션 `--allow-exec`, 요청 역할 `worker`, 작업 옵션 `--workspace exec`가 모두 필요합니다. macOS에서만 동작하고, 명령은 프로젝트 폴더에 갇혀 실행됩니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·시스템과 패키지의 데이터베이스는 읽을 수 없고, 네트워크는 막혀 있습니다. 소유자는 `--exec-read`와 `--exec-sockets`로 범위를 넓히고 `--exec-deny`로 더 막을 수 있습니다. 작업이 취소·일시 정지·보고·만료되면 실행 중인 명령도 끝납니다.
+명령 실행에는 서버 옵션 `--allow-exec`, 요청 역할 `worker`, 작업 옵션 `--workspace exec`가 모두 필요합니다. macOS에서만 동작하고, 명령은 프로젝트 폴더에 갇혀 실행됩니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·시스템과 패키지의 데이터베이스는 읽을 수 없고, 네트워크는 막혀 있습니다. 소유자는 `--exec-read`, `--exec-sockets`, `--exec-network`로 범위를 넓히고 `--exec-deny`로 더 막을 수 있습니다. 작업이 취소·일시 정지·보고·만료되면 실행 중인 명령도 끝납니다.
 
 ```sh
 python3 -B server.py serve --public-host connector.example.com --workspace /absolute/path/to/project --allow-write --allow-exec
@@ -130,6 +130,38 @@ python3 -B client.py runs 작업ID
 ```
 
 원격 MCP 또는 `POST /work/workspace_list`, `workspace_read`, `workspace_search`, `workspace_write`, `workspace_edit`, `workspace_mkdir`, `workspace_move`, `workspace_delete`, `workspace_exec`를 이용합니다. 모든 요청에 [도구 인자](WORKSPACE.md)와 함께 `id`와 `ticket`을 전달하세요. `--allow-exec` 없이는 셸과 임의 명령을 실행하지 않습니다. 읽은 파일, 명령 출력과 결과는 외부 앱으로 전달될 수 있습니다. 격리 범위와 한계는 [WORKSPACE.md](WORKSPACE.md)에 있습니다.
+
+## OMP처럼 실행하기
+
+Muse가 받는 작업마다 이 기기의 OMP 모델 프롬프트, superkit의 결정 절차, 스킬 목록을 함께 줍니다. Muse는 OMP의 서브에이전트처럼 일하고, insane-search 같은 스킬을 `skill_read`로 읽어 따릅니다.
+
+```sh
+# 설치된 superkit(~/.omp/omp-ulw)이 자기 코드로 프리셋을 만듭니다. bun이 필요합니다.
+python3 -B server.py omp-profile build --model claude-fable-5-2 --skills ~/.agents/skills
+python3 -B server.py omp-profile show   # 모델, 프리셋, SHA-256, 스킬 수, 스킬 폴더
+python3 -B server.py omp-profile text   # Muse가 받는 전문
+python3 -B connect.py --host muse.example.com --omp-profile
+```
+
+- 프로필은 `~/.musemation/omp-profile.json`에 소유자 전용(0600)으로 저장됩니다. 들어가는 순서는 OMP가 서브에이전트에게 주는 모델 프리셋(`<omp-model-preset>`), superkit의 결정 절차(`<omp-decision-skills>`), OMP 도구와 커넥터 도구의 대응표, 스킬 목록입니다.
+- `--model`은 프리셋을 고를 OMP 모델 id입니다. superkit에는 Muse 전용 프리셋이 없습니다. 이 기기의 OMP 기본 모델을 쓰면 메인 세션과 같은 작업 방식이 됩니다. superkit에 그 모델의 프리셋이 없으면 빌드가 멈춥니다.
+- 스킬은 superkit의 `skills` 폴더를 먼저 읽고 `--skills` 폴더를 그 뒤에 읽습니다. 이름이 겹친 뒤쪽 스킬은 OMP처럼 `agents/refactor` 형태가 됩니다. `disable-model-invocation`이 켜진 스킬은 목록에서 빠지지만, 결정 절차처럼 경로로는 읽을 수 있습니다.
+- `serve --omp-profile` 또는 `connect.py --omp-profile`로 켭니다. `receive`의 `instructions`는 프로필 전문과 이번 작업의 권한 안내가 됩니다. MCP `initialize` 안내와 도구 목록에는 `skill_read`가 들어갑니다. `GET /v1/capabilities`의 `omp_profile`에서 모델, 프리셋, SHA-256, 스킬 수를 봅니다.
+- `skill_read`는 받은 작업이 실행 중일 때만 동작합니다. 스킬 폴더 안의 텍스트 파일만 읽고, 32 KiB가 넘는 파일은 `workspace_read`처럼 나눠 읽습니다. 숨김 이름, `secret`·`credential` 이름, 폴더 밖을 가리키는 링크는 `skill_rejected`로 거부합니다.
+- superkit이나 스킬을 바꾸면 다시 빌드하고 서버를 재시작하세요. 서버는 시작할 때 프로필의 SHA-256과 스킬 폴더를 확인합니다. 바뀌었거나 없으면 시작하지 않습니다.
+- SUPER 목표와 오케스트레이션 정책은 넣지 않습니다. OMP도 그 정책을 메인 세션에만 줍니다. Muse는 리드 세션이 맡긴 작업 하나를 하는 서브에이전트입니다.
+- OMP의 `task`, `todo`, `eval`, 브라우저, 웹 도구는 커넥터에 없습니다. 스킬이 그런 도구를 요구하면 Muse는 자체 기능을 쓰거나, 하지 못한 일을 보고에 적습니다. 프로필을 켜면 Muse의 자체 검색·읽기 기능 사용을 허용합니다. 로그인, 결제, 게시, 메시지 전송은 계속 금지합니다.
+
+insane-search처럼 인터넷에서 내용을 가져오는 스킬을 실제로 실행하게 하려면 명령의 네트워크를 엽니다.
+
+```sh
+python3 -B server.py serve --public-host muse.example.com --omp-profile \
+  --workspace /absolute/path/to/project --allow-write --allow-exec --exec-network
+python3 -B client.py submit musemation 'insane-search로 이 글을 읽고 요약해 줘: https://example.com/post' --key read-01 --workspace exec
+```
+
+- `--exec-network`는 명령이 외부 호스트에 접속하게 합니다. 그러면 명령이 읽을 수 있는 파일(프로젝트, 스킬 폴더, `--exec-read` 폴더)을 밖으로 보낼 수 있습니다. 자격 증명이 없는 작업 사본에서만 켜세요. 기본은 꺼져 있습니다.
+- 프로필을 켠 서버에서는 스킬 폴더가 명령의 읽기 범위에 들어갑니다. 그래서 스킬의 스크립트를 실행할 수 있습니다. 패키지는 프로젝트 안이나 `TMPDIR`이 가리키는 임시 폴더에만 설치됩니다(`pip install --target "$TMPDIR/py" curl_cffi`).
 
 ## 소유자 HTTP API
 
