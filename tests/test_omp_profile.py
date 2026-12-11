@@ -577,8 +577,16 @@ class CommandTests(Base):
         found = set()
         for revision in revisions.splitlines():
             spec = json.loads(subprocess.check_output([*git, "show", f"{revision}:{name}"]))
-            if spec["info"]["version"] in ("0.2.0", "0.3.0"):
+            version = spec["info"]["version"]
+            if version in ("0.2.0", "0.3.0", "0.4.0"):
                 found.add(connect.hashlib.sha256(connect.canonical(spec, "HOST").encode()).hexdigest())
+            if version == "0.4.0":
+                # The pool release changes only the worker spec's version. First compare its
+                # default form to the shipped 0.4 document, then exercise the alternate form.
+                with mock.patch.object(config, "VERSION", version):
+                    self.assertEqual(config.connector("connector.example.com"), spec)
+                    profiled = config.connector("connector.example.com", skills=True)
+                found.add(connect.hashlib.sha256(connect.canonical(profiled, "HOST").encode()).hexdigest())
         self.assertLessEqual(connect.EARLIER, found)
 
     def test_a_spec_an_earlier_release_generated_is_replaced_and_keeps_its_host(self):

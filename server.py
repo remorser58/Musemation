@@ -17,8 +17,9 @@ import time
 
 import chat
 import gadget
-from ledger import (ACTIVE_JOBS, FAILURE_SECONDS, FINAL, MAX_RUNS, MODELS, RUN_PAGE, OUTPUT_BYTES, PROMPT_BYTES,
-                    REPLAY_SECONDS, TTL_SECONDS, VERSION, Ledger, Problem, require)
+from ledger import (ACCOUNT_NAME, ACTIVE_JOBS, DEFAULT_ACCOUNT, FAILURE_SECONDS, FINAL, MAX_ACCOUNTS, MAX_RUNS,
+                    MODELS, RUN_PAGE, OUTPUT_BYTES, PROMPT_BYTES, REPLAY_SECONDS, TTL_SECONDS, VERSION,
+                    Ledger, Problem, require, valid_account)
 import omp_profile
 import worker
 import workspace
@@ -31,6 +32,11 @@ ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_lim
 # What to do next, by error code. Programs branch on the code; this text is for people.
 HINTS = {
     "unauthorized": "Use owner.key on the owner port and the worker key on the connector port.",
+    "invalid_account": "Use a worker account from GET /v1/accounts with 1 to 32 lowercase ID characters.",
+    "invalid_accounts": "Use distinct worker accounts including default and a positive local account cap.",
+    "unknown_account": "Check the active accounts with GET /v1/accounts on the owner port.",
+    "accounts_paused": "Each worker account is held. Inspect GET /v1/accounts before resuming one.",
+    "account_dispatch_cap": "This account reached its local five-hour dispatch cap. Wait for the window.",
     "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
     "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
     "invalid_model_or_role": f"Use model {MODELS[0]} and role worker, reviewer or researcher.",
@@ -146,25 +152,66 @@ def private(home):
         raise SystemExit("Use an owner-only directory with permissions 0700.")
 
 
+def create_key(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        stream.write(secrets.token_urlsafe(32) + "\n")
+
+
+def worker_account(label):
+    return DEFAULT_ACCOUNT if label == MODELS[0] else label.removeprefix("account.")
+
+
 def keys(home, create=False):
+    named = sorted(p.stem for p in home.glob("account.*.key"))
+    if len(named) >= MAX_ACCOUNTS or any(not valid_account(worker_account(n))
+                                         or worker_account(n) == DEFAULT_ACCOUNT for n in named):
+        raise SystemExit("Invalid worker account key filenames or too many accounts.")
     result = {}
-    for name in KEYS:
+    if named and any(not os.path.lexists(home / (name + ".key")) for name in KEYS):
+        raise SystemExit("A pool key is present but a bootstrap key is missing. Restore the original key.")
+    for name in (*KEYS, *named):
         path = home / (name + ".key")
-        if create and not path.exists():
-            with path.open("x", encoding="ascii") as fp:
-                os.fchmod(fp.fileno(), 0o600)
-                fp.write(secrets.token_urlsafe(32) + "\n")
-        if not path.exists():
-            raise SystemExit("Run server.py init first.")
-        st = path.lstat()
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
-                or st.st_nlink != 1 or st.st_size > 256):
-            raise SystemExit("Each key must be a private regular file with permissions 0600.")
-        key = path.read_text(encoding="ascii").strip()
+        if create and name in KEYS and not os.path.lexists(path):
+            create_key(path)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="ascii") as stream:
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+                        or st.st_nlink != 1 or st.st_size > 256):
+                    raise SystemExit("Each key must be a private regular file with permissions 0600.")
+                key = stream.read(257).strip()
+        except FileNotFoundError:
+            raise SystemExit("Missing key. Run server.py init for first use, or restore the key.") from None
+        except (OSError, UnicodeError):
+            raise SystemExit("Cannot read the private key file.") from None
         if not re.fullmatch(r"[a-zA-Z0-9_-]{40,128}", key) or key in result.values():
             raise SystemExit("Invalid or repeated key.")
         result[name] = key
     return result
+
+
+def account_key(home, account, remove=False):
+    if not valid_account(account) or account == DEFAULT_ACCOUNT:
+        raise SystemExit("Use a named account: 1 to 32 lowercase ID characters. default uses the bootstrap key.")
+    with instance(home):
+        auth = keys(home)
+        label = "account." + account
+        path = home / (label + ".key")
+        if not remove and label in auth:
+            return path  # Never rotate a credential on a repeated provisioning command.
+        if remove and label not in auth:
+            raise SystemExit("Unknown worker account.")
+        if not remove and len(auth) - 1 >= MAX_ACCOUNTS:
+            raise SystemExit(f"At most {MAX_ACCOUNTS} worker accounts, including default.")
+        if Ledger(home / "jobs.sqlite3").account_busy(account):
+            raise SystemExit("Finish or cancel jobs bound to this account, or restore its original key.")
+        if remove:
+            path.unlink()
+        else:
+            create_key(path)
+        return path
 
 
 @contextmanager
@@ -383,18 +430,19 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def route_worker(self, model, data):
-        db = self.server.store
+    def route_worker(self, label, data):
+        db, model, account = self.server.store, MODELS[0], worker_account(label)
         require(db.routes[model] == "connector", "inactive_transport", 403)
+        require(account in db.worker_accounts(model), "unauthorized", 401)
         require(self.command == "POST", "post_only", 405)
         if self.path == "/mcp":
             require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
                     "unsupported_protocol")
-            result = worker.rpc(db, model, data, observe=self.server.activity.observe, explain=error_body)
+            result = worker.rpc(db, model, data, account=account, observe=self.server.activity.observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
         m = re.fullmatch(r"/work/(reserve|receive|report|skill_read|workspace_[a-z]{1,16})", self.path)
         require(m, "not_found", 404)
-        result = worker.invoke(db, model, m.group(1), data)
+        result = worker.invoke(db, model, m.group(1), data, account=account)
         self.server.activity.observe(m.group(1), result)
         return self.send(200, result)
 
@@ -418,6 +466,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "stream":"held_sse_with_comments",
                                     "unfinished":"504_still_running"},
                     "transport":db.routes, "chat":"text_only",
+                    "worker_accounts":list(db.worker_accounts(MODELS[0])),
                     "connection":self.server.activity.snapshot(db.routes[MODELS[0]]),
                     "stream":"buffered_sse", "tools":False, "usage":False,
                     "chat_wait_seconds":self.server.chat_wait, "fallback":False,
@@ -433,6 +482,8 @@ class Handler(BaseHTTPRequestHandler):
                             "record":"command_and_end_without_output"},
                     "quota_route":"provider_account_only",
                     "billing_verification":"unavailable"})
+            if path == "/v1/accounts":
+                return self.send(200, db.accounts_view())
             if path == "/v1/quota":
                 return self.send(200, db.quota())
             m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/runs(?:\?(.*))?", path)
@@ -483,6 +534,10 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             require(data == {})
             return self.send(200, db.cancel(m.group(1)))
+        m = re.fullmatch(rf"/v1/accounts/({ACCOUNT_NAME})/(pause|resume)", path)
+        if m:
+            require(data == {})
+            return self.send(200, db.account_control(m.group(1), m.group(2) == "pause"))
         m = re.fullmatch(r"/v1/quota/(musemation)/(pause|resume)", path)
         require(m, "not_found", 404)
         require(data == {})
@@ -532,6 +587,8 @@ def device_once(db, binary):
 def run(args, home):
     with instance(home), ExitStack() as stack:
         auth = keys(home)
+        worker_keys = {label:key for label,key in auth.items() if label != "owner"}
+        accounts = tuple(worker_account(label) for label in worker_keys)
         profile = None
         if getattr(args, "omp_profile", False):
             try:
@@ -556,7 +613,7 @@ def run(args, home):
                 raise SystemExit(workspace.REASONS.get(str(exc), str(exc))) from None
             stack.callback(ws.close)
         db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws, profile=profile,
-                    caps={"musemation":args.muse_cap})
+                    accounts=accounts, account_cap=getattr(args, "account_cap", None), caps={"musemation":args.muse_cap})
         if getattr(args, "require_idle", False):
             with db.tx(read_only=True) as conn:
                 if conn.execute("SELECT 1 FROM jobs WHERE state IN "
@@ -565,7 +622,7 @@ def run(args, home):
         owner = stack.enter_context(Endpoint(args.port, db, {"owner":auth["owner"]}, True,
                                              chat_wait=args.chat_wait,
                                              keyless=getattr(args, "keyless_chat", False)))
-        connector = stack.enter_context(Endpoint(args.worker_port, db, {m:auth[m] for m in MODELS},
+        connector = stack.enter_context(Endpoint(args.worker_port, db, worker_keys,
                                                   False, args.public_host))
         db.recover_gadget()
         for server in (owner, connector):
@@ -623,6 +680,8 @@ def main():
     parser = argparse.ArgumentParser()
     cmds = parser.add_subparsers(dest="command", required=True)
     cmds.add_parser("init", help="Create two local keys and the job ledger once.")
+    cmds.add_parser("account-add", help="Provision a private connector key while stopped.").add_argument("account")
+    cmds.add_parser("account-remove", help="Remove an idle named account's key while stopped.").add_argument("account")
     profile = cmds.add_parser("omp-profile", help="Build or read the OMP operating profile that connected "
                               "workers receive with each assignment: the installed superkit's model preset, "
                               "its decision procedures and the chosen skills. Building needs bun.")
@@ -660,6 +719,7 @@ def main():
     serve.add_argument("--keyless-chat", action="store_true",
                        help="Accept chat completions without Idempotency-Key from stock OpenAI clients. "
                             "Identical requests then join one job or replay its recent answer.")
+    serve.add_argument("--account-cap", type=int, help="Optional local dispatch cap for each account per five hours.")
     serve.add_argument("--muse-cap", type=int, help="Optional local dispatch count per rolling five hours.")
     serve.add_argument("--muse-gadget", help="Absolute path to a paired Linux musegadget executable.")
     args = parser.parse_args()
@@ -668,15 +728,20 @@ def main():
     if args.command == "init":
         with instance(home):
             path = home / "jobs.sqlite3"
-            first = not path.exists() and not any((home / (n + ".key")).exists() for n in KEYS)
+            first = not path.exists() and not any(home.glob("*.key"))
             Ledger(path, create=first)
             keys(home, True)
         print("Private keys and job ledger ready in", home)
         return
+    if args.command in ("account-add", "account-remove"):
+        remove = args.command == "account-remove"
+        path = account_key(home, args.account, remove)
+        print("Removed worker key" if remove else "Private worker key file", path)
+        return
     if args.command == "omp-profile":
         return profile_command(args, home)
     if (not 0 <= args.chat_wait <= 600 or any(c is not None and c < 1 for c in
-            (args.muse_cap,)) or args.port == args.worker_port or
+            (args.muse_cap, args.account_cap)) or args.port == args.worker_port or
             any(p < 1 or p > 65535 for p in (args.port,args.worker_port))):
         parser.error("Check the port, wait or dispatch cap.")
     if args.allow_write and not args.workspace:

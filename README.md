@@ -76,17 +76,45 @@ python3 -B client.py get "$JOB_ID" --wait 20
 
 프롬프트 자리에 `-`를 사용하면 표준 입력을 읽습니다. 작업 등록 성공은 추론 완료와 다릅니다. `state=completed`일 때만 `output`을 결과로 사용하고 검증하세요.
 
+## 여러 작업자 계정 연결
+
+기존 `musemation.key`의 계정 ID는 `default`입니다. 본인이 사용할 권한을 가진 각 커넥터 계정에 별도 키를 등록할 수 있습니다. 서버를 중지한 뒤 로컬 소유자 터미널에서 계정을 추가하세요. ID는 `[a-z0-9][a-z0-9_-]{0,31}`이며 기본 계정을 포함해 최대 32개입니다.
+
+```sh
+python3 -B server.py account-add team-a
+python3 -B server.py account-add team-b
+python3 -B server.py serve --public-host connector.example.com --muse-cap 8 --account-cap 3
+```
+
+도메인을 본인의 HTTPS 프록시로 바꾸고 각 계정의 커넥터 보안 인증란에 해당 키 파일만 등록하세요. 기본 저장소에서 `team-a` 파일은 `~/.musemation/account.team-a.key`입니다. 같은 이름에 `account-add`를 다시 실행하면 기존 파일 경로를 알려줍니다. 서버는 시작 시 키를 읽습니다. 기기 모드에서는 페어링된 기기의 `default` 계정만 활성화됩니다.
+
+```sh
+python3 -B client.py accounts
+python3 -B client.py submit musemation '주어진 자료를 검토해 줘.' --key review-a-01 --account team-a
+python3 -B client.py account-pause team-a
+python3 -B client.py account-resume team-a
+```
+
+`--account`를 생략하면 사용 가능한 작업자가 큐에서 가져갑니다. 제출 시 지정했거나 처음 예약한 계정은 기한·재시작·응답 유실 후에도 고정됩니다. 풀에서 예약 응답만 잃었다면 같은 작업자 키로 다시 예약해 새 티켓을 받으세요. 이전 티켓은 무효가 되고 수령 시한은 그대로입니다. 이미 본문을 받은 작업은 다시 전달하지 않습니다. 바쁜 계정을 지정한 새 작업은 그 계정의 큐에서 기다립니다.
+
+`accounts`의 `queued`는 해당 계정에 고정된 대기 건수, `in_flight`는 예약·실행 중인 건수, `dispatches_5h`는 최근 5시간의 실제 수령 건수입니다. 계정 정지와 전체 경로 정지는 각각 해제해야 합니다. 전체 및 계정별 상한은 동시에 적용되며 이미 소진한 한도는 재개 명령으로 초기화되지 않습니다. 실행 결과나 제공사 한도를 확인한 다음 해당 계정을 재개하세요.
+
+같은 프로젝트에 쓰거나 명령을 실행하는 작업은 계정 전체에서 한 번에 하나씩만 배정합니다. 프로젝트 파일은 요청한 권한 범위에서 공유됩니다. 다른 계정이 명령을 실행할 때는 이전 계정의 명령용 임시 홈과 `$TMPDIR`을 비웁니다.
+
+서버를 중지하고 `python3 -B server.py account-remove team-a`로 해당 키를 삭제할 수 있습니다. 그 계정에 고정된 미종료 작업이 있으면 먼저 완료하거나 취소하세요. 키 파일이 사라져도 기존 작업을 다른 계정으로 보내지 않습니다. 원래 키를 복원하거나 해당 작업을 확인하고 취소하세요. 이름 있는 계정으로 서버를 시작하거나 계정별 상한·정지를 사용하면 원장이 버전 3으로 전환됩니다. 이후에는 이 버전 이상으로 원장을 여세요.
+
 ## 로컬 CLI 오케스트레이터와 MCP
 
 `python3 -B config.py omp` 출력에서 `mcpServers.musemation` 항목만 현재 OMP 프로필의 `mcp.json`에 병합하고 MCP를 다시 로드합니다. 출력에는 키가 포함되지 않습니다. 일반 stdio MCP 클라이언트에는 절대 경로로 `python3 -B client.py mcp`를 등록합니다.
 
 | 소유자 MCP 도구 | 인자 |
 |---|---|
-| `musemation_submit` | `model="musemation"`, `prompt`, `key`. 선택 사항은 `role`, `ttl_seconds`, `workspace`입니다. |
+| `musemation_submit` | `model="musemation"`, `prompt`, `key`. 선택 사항은 `role`, `ttl_seconds`, `workspace`, `account`입니다. |
 | `musemation_get` | `id`, 선택 사항 `wait` 1~25초 |
 | `musemation_cancel` | `id` |
 | `musemation_runs` | `id`. 그 작업이 실행한 명령과 결과 기록입니다. 출력 본문은 없습니다. |
 | `musemation_quota` | 없음 |
+| `musemation_accounts` | 없음. 계정별 정지 상태와 사용량을 조회합니다. |
 
 ## 원격 커넥터 설정
 
@@ -172,7 +200,9 @@ python3 -B client.py submit musemation 'insane-search로 이 글을 읽고 요�
 | 메서드와 경로 | 설명 |
 |---|---|
 | `GET /models`, `GET /capabilities`, `GET /quota` | 로컬 설정 및 배정 상태를 확인합니다. 실계정 연결을 보증하지 않습니다. |
-| `POST /jobs` | 모델과 입력을 전달합니다. 기본 역할은 worker, 파일 접근은 none, 기한은 3600초입니다. |
+| `GET /accounts` | 계정 ID와 대기·수령 건수, 정지 사유 및 상한을 조회합니다. |
+| `POST /accounts/{account}/pause`, `POST /accounts/{account}/resume` | 빈 JSON 객체로 한 계정만 정지하거나 재개합니다. |
+| `POST /jobs` | 모델과 입력을 전달합니다. `account`로 작업자를 지정할 수 있습니다. 기본 역할은 worker, 파일 접근은 none, 기한은 3600초입니다. |
 | `GET /jobs/{id}?wait=20` | 대기 인자를 생략하면 즉시 조회합니다. 대기 중에 작업이 끝나면 남은 시간과 관계없이 바로 응답합니다. |
 | `POST /jobs/{id}/cancel` | 빈 JSON 객체로 취소합니다. |
 | `POST /chat/completions` | 전체 텍스트 이력의 마지막 user 메시지에 답합니다. 파일 권한은 없습니다. |
@@ -231,8 +261,8 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 ## 장애 복구와 보관
 
 - 동일 키와 동일 내용은 기존 작업을 반환합니다. 내용 변경은 409로 거부합니다. 재시도 결과가 불명확할 때 새 키로 다시 등록하지 마세요. 상위 호출자의 자동 재시도와 모델 전환도 꺼야 합니다.
-- 예약 후 120초 안에 본문을 받지 않으면 다시 대기합니다. 본문 전달을 시작한 뒤에는 재배정하지 않습니다. 한 번에 한 건만 배정합니다. 기한은 5~86400초입니다. 입력은 UTF-8 32 KiB, 답변은 64 KiB, 미종료 작업은 최대 100건입니다.
-- `uncertain`, `quota_exhausted`, `login_required` 또는 실행 중 취소 시 배정을 정지합니다. 원격 결과와 계정 상태를 확인한 뒤 재개하세요. 취소는 원격 작업의 중단이나 환불을 보장하지 않습니다.
+- 예약 후 120초 안에 본문을 받지 않으면 다시 대기합니다. 본문 전달을 시작한 뒤에는 재배정하지 않습니다. 계정마다 한 번에 한 건만 예약하거나 실행합니다. 기한은 5~86400초입니다. 입력은 UTF-8 32 KiB, 답변은 64 KiB, 미종료 작업은 최대 100건입니다.
+- `uncertain`, `quota_exhausted`, `login_required` 또는 실행 중 취소 시 해당 작업자의 배정을 정지합니다. 원격 결과와 계정 상태를 확인한 뒤 재개하세요. 취소는 원격 작업의 중단이나 환불을 보장하지 않습니다.
 - `--muse-cap 5`는 최근 5시간의 로컬 배정을 5건으로 제한하는 예입니다. 실제 계정 잔여량은 확인할 수 없어 `remote_remaining`이 null입니다. 호스트 추론은 별도 쿼터를 쓸 수 있습니다.
 - `MUSEMATION_HOME`, `MUSEMATION_PORT`를 지정하면 서버와 클라이언트가 같은 설정을 사용해야 합니다. 클라이언트의 `MUSEMATION_OWNER_KEY`가 파일보다 우선합니다. SQLite에는 대기 중인 입력과 완료 결과 및 중복 확인 기록이 남습니다. 자체 암호화와 자동 삭제를 지원하지 않습니다. 백업 및 디스크 보호를 유지하세요.
 - 기존 키가 있는데 원장이 사라졌으면 자동 초기화를 거부합니다. 백업에 없는 최근 작업이 중복되지 않도록 복원 후 계정 기록을 대조하세요. 연결 해제 시 원격 커넥터, HTTPS 프록시 경로, OMP의 해당 항목을 각각 제거합니다.

@@ -1,0 +1,429 @@
+"""Account ownership across SQLite restarts, the two HTTP listeners and stateless MCP.
+All keys, requests, replies and project files in these tests are disposable."""
+import concurrent.futures as cf
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ledger import DEFAULT_ACCOUNT, LEASE, MAX_ACCOUNTS, MODELS, WINDOW, Ledger, Problem, digest
+import server
+from test_api import APIHarness
+from workspace import Workspace, confinement
+
+
+MODEL = MODELS[0]
+POOL = (DEFAULT_ACCOUNT, "red", "blue")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class AccountLedgerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.path = self.home / "jobs.sqlite3"
+        self.now = 200000
+        self.db = self.open(create=True)
+        if MODEL == "duetomation":
+            self.db.set_plan_consent(True)
+        self.task = {"model":MODEL, "prompt":"private task"}
+
+    def open(self, accounts=POOL, **options):
+        return Ledger(self.path, clock=lambda:self.now, accounts=accounts, **options)
+
+    def reserve(self, account):
+        offer = self.db.offer(MODEL, account=account)
+        self.assertTrue(offer["available"], offer)
+        self.assertNotIn("input", offer)
+        return offer["id"], offer["ticket"]
+
+    def test_concurrent_pull_binds_each_job_once_and_never_replays_a_received_task(self):
+        first = self.db.submit("a", self.task)[0]
+        second = self.db.submit("b", self.task)[0]
+        self.assertNotIn("account", first)
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            offers = dict(zip(POOL[1:], pool.map(self.reserve, POOL[1:])))
+        self.assertEqual({v[0] for v in offers.values()}, {first["id"], second["id"]})
+        self.assertFalse(self.db.offer(MODEL)["available"])
+        self.assertEqual(self.db.get(offers["red"][0])["account"], "red")
+        self.db = self.open()
+        job, old = offers["red"]
+        self.now += 5
+        renewed = self.db.offer(MODEL, account="red")
+        self.assertEqual((renewed["id"], renewed["accept_by"]), (job, self.now - 5 + LEASE))
+        with self.assertRaisesRegex(Problem, "wrong ticket"):
+            self.db.accept(MODEL, job, old, account="red")
+        self.now += LEASE
+        self.assertEqual(self.db.get(job)["state"], "queued")
+        self.assertFalse(self.db.offer(MODEL)["available"])  # expiry kept both original accounts
+        self.assertEqual(self.reserve("blue")[0], offers["blue"][0])
+        args = self.reserve("red")
+        self.assertEqual(args[0], job)
+        self.assertEqual(self.db.accept(MODEL, *args, account="red")["input"], self.task["prompt"])
+        self.db = self.open()
+        with self.assertRaisesRegex(Problem, "already dispatched"):
+            self.db.accept(MODEL, *args, account="red")
+        self.assertEqual(self.db.offer(MODEL, account="red")["reason"], "busy")
+        self.assertFalse(self.db.finish(MODEL, *args, "completed", "red answer", account="red")["replay"])
+        self.assertTrue(self.db.finish(MODEL, *args, "completed", "red answer", account="red")["replay"])
+        with self.assertRaisesRegex(Problem, "wrong ticket"):
+            self.db.finish(MODEL, *args, "completed", "red answer", account="blue")
+        with self.db.tx(read_only=True) as db:
+            self.assertIsNone(db.execute("SELECT prompt FROM jobs WHERE id=?", (job,)).fetchone()[0])
+
+    def test_missing_account_keeps_requested_and_previously_reserved_destinations(self):
+        first, _ = self.db.submit("pinned", {**self.task, "account":"red"})
+        fresh, _ = self.db.submit("pull", self.task)
+        self.assertEqual(first["account"], "red")
+        self.assertEqual(self.reserve("blue")[0], fresh["id"])
+        self.db = self.open(accounts=(DEFAULT_ACCOUNT,))
+        self.now += LEASE
+        self.assertFalse(self.db.offer(MODEL)["available"])
+        self.assertEqual(self.db.get(fresh["id"])["account"], "blue")
+        self.assertEqual(self.db.submit("pinned", {**self.task, "account":"red"}), (first, False))
+        for data in (self.task, {**self.task, "account":DEFAULT_ACCOUNT}, {**self.task, "account":"blue"}):
+            with self.assertRaisesRegex(Problem, "idempotency conflict"):
+                self.db.submit("pinned", data)
+        with self.assertRaisesRegex(Problem, "unknown account"):
+            self.db.submit("new", {**self.task, "account":"red"})
+        self.assertEqual(self.db.cancel(first["id"])["account"], "red")
+        self.db = self.open()
+        self.assertEqual(self.reserve("blue")[0], fresh["id"])
+        self.assertFalse(self.db.offer(MODEL, account="red")["available"])
+
+    def test_account_and_route_caps_recheck_at_accept_and_roll_off_together(self):
+        self.db = self.open(caps={MODEL:2}, account_cap=1)
+        for name in POOL:
+            self.db.submit(name, {**self.task, "account":name, "ttl_seconds":86400})
+        default, red, blue = [self.reserve(name) for name in POOL]
+        self.db.accept(MODEL, *red, account="red")
+        self.db.finish(MODEL, *red, "completed", "done", account="red")
+        self.assertEqual(self.db.offer(MODEL, account="red")["reason"], "account_dispatch_cap")
+        self.assertEqual(self.db.account_control("red", False)["paused"], "account_dispatch_cap")
+        self.db.accept(MODEL, *blue, account="blue")
+        self.db.finish(MODEL, *blue, "completed", "done", account="blue")
+        self.assertEqual(self.db.control(MODEL, False)["paused"], "local_dispatch_cap")
+        with self.assertRaisesRegex(Problem, "dispatch paused"):
+            self.db.accept(MODEL, *default)
+        accounts = {r["account"]:r for r in self.db.accounts_view()["data"]}
+        self.assertEqual([accounts[a]["dispatches_5h"] for a in POOL], [0, 1, 1])
+        self.now += WINDOW
+        self.assertIsNone(self.db.quota()[MODEL]["paused"])
+        new = self.reserve(DEFAULT_ACCOUNT)
+        self.assertEqual(new[0], default[0])
+        self.assertEqual(self.db.accept(MODEL, *new)["input"], self.task["prompt"])
+
+    def test_original_v2_receipt_and_fingerprint_survive_migration_and_fence_downgrade(self):
+        # Exercise the previous v2 reader/writer itself when the release commit is available locally.
+        revision = "65a288d" if MODEL == "duetomation" else "e8c3db4"
+        read = subprocess.run(["git", "-C", str(ROOT), "show", revision + ":ledger.py"], capture_output=True)
+        if read.returncode:
+            self.skipTest("previous release source unavailable")
+        previous = {"__name__":"prior_release_ledger"}
+        exec(compile(read.stdout, "prior_release_ledger.py", "exec"), previous)
+        legacy_path = self.home / "legacy"
+        old = previous["Ledger"](legacy_path, create=True, clock=lambda:self.now)
+        if MODEL == "duetomation":
+            old.set_plan_consent(True)
+        old_job = old.submit("old", self.task)[0]["id"]
+        old_offer = old.offer(MODEL)
+        args = (MODEL, old_job, old_offer["ticket"])
+        old.accept(*args)
+        new = Ledger(legacy_path, clock=lambda:self.now)
+        self.assertEqual(new.get(old_job)["account"], DEFAULT_ACCOUNT)
+        self.assertEqual(new.submit("old", self.task)[0]["id"], old_job)
+        new.finish(*args, "completed", "old receipt")
+        self.assertTrue(old.finish(*args, "completed", "old receipt")["replay"])
+        with new.tx(read_only=True) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        pooled = Ledger(legacy_path, clock=lambda:self.now, accounts=POOL)
+        pooled.submit("private", {**self.task, "account":"red"})
+        with self.assertRaisesRegex(RuntimeError, "Unrecognized job ledger"):
+            old.offer(MODEL)
+        self.assertFalse(pooled.offer(MODEL)["available"])
+        with self.assertRaisesRegex(Problem, "idempotency conflict"):
+            pooled.submit("old", {**self.task, "account":DEFAULT_ACCOUNT})
+
+    def test_legacy_provider_stop_migrates_to_default_but_manual_route_hold_covers_the_pool(self):
+        legacy = Ledger(self.home / "legacy-hold", create=True, clock=lambda:self.now)
+        if MODEL == "duetomation":
+            legacy.set_plan_consent(True)
+        job, _ = legacy.submit("old", self.task)
+        ticket = legacy.offer(MODEL)["ticket"]
+        legacy.accept(MODEL, job["id"], ticket)
+        legacy.finish(MODEL, job["id"], ticket, "login_required")
+        self.assertEqual(legacy.accounts_view()["data"][0]["paused"], "login_required")
+        legacy.account_control(DEFAULT_ACCOUNT, True)
+        pool = Ledger(legacy.path, accounts=POOL, clock=lambda:self.now)
+        self.assertEqual(pool.offer(MODEL)["reason"], "login_required")
+        self.assertIsNone(pool.quota()[MODEL]["paused"])
+        pool.control(MODEL, True)
+        pool.account_control(DEFAULT_ACCOUNT, False)
+        self.assertEqual(pool.offer(MODEL, account="red")["reason"], "manual")
+        pool.control(MODEL, False)
+        self.assertIsNone(pool.accounts_view()["data"][0]["paused"])
+        self.assertEqual(pool.accounts_view()["data"][0]["dispatches_5h"], 1)
+
+    def test_pause_during_skill_read_fences_return_and_wrong_key_never_opens_the_file(self):
+        self.db.submit("read", {**self.task, "account":"red"})
+        args = self.reserve("red")
+        self.db.accept(MODEL, *args, account="red")
+        proof = dict(id=args[0], ticket=args[1], name="sample")
+        class Profile:
+            def read(profile, *ignored):
+                self.db.account_control("red", True)
+                return {"text":"private skill"}
+        self.db.profile = Profile()
+        with self.assertRaisesRegex(Problem, "wrong ticket"):
+            self.db.read_skill(MODEL, proof, "blue")
+        with self.assertRaisesRegex(Problem, "workspace paused"):
+            self.db.read_skill(MODEL, proof, "red")
+        self.assertFalse(self.db._may_run(args[0], digest(args[1])))
+        self.assertEqual(self.db.finish(MODEL, *args, "quota_exhausted", account="red")["state"],
+                         "quota_exhausted")
+        self.assertEqual(self.db.offer(MODEL, account="red")["reason"], "quota_exhausted")
+
+    def test_finished_job_fences_new_writers_until_its_command_has_stopped(self):
+        # Hold the command just before it returns, after the job is reported to the owner.
+        from threading import Event
+        project = self.home / "project"
+        project.mkdir()
+        with patch("workspace.confinement", return_value=True):
+            self.db.workspace = Workspace(str(project), allow_write=True, allow_exec=True)
+        self.addCleanup(self.db.workspace.close)
+        self.db.submit("exec", {**self.task, "account":"red", "workspace":"exec"})
+        self.db.submit("write", {**self.task, "account":"blue", "workspace":"write"})
+        job, ticket = self.reserve("red")
+        self.db.accept(MODEL, job, ticket, account="red")
+        started, ended = Event(), Event()
+        def running(*args):
+            started.set()
+            self.assertTrue(ended.wait(3))
+            return dict(outcome="stopped", exit_code=None, output_bytes=0, output_sha256=None)
+        with patch.object(self.db.workspace, "run", side_effect=running), cf.ThreadPoolExecutor(1) as executor:
+            command = executor.submit(self.db.run_command, MODEL, {"id":job, "ticket":ticket, "command":"true"}, "red")
+            try:
+                self.assertTrue(started.wait(3))
+                self.db.finish(MODEL, job, ticket, "failed", account="red")
+                self.assertFalse(self.db.offer(MODEL, account="blue")["available"])
+            finally:
+                ended.set()
+            self.assertEqual(command.result()["outcome"], "stopped")
+        self.assertTrue(self.db.offer(MODEL, account="blue")["available"])
+
+    @unittest.skipUnless(MODEL == "musemation", "Muse device transport")
+    def test_gadget_only_accepts_default_and_never_reroutes_pinned_connector_jobs(self):
+        job, _ = self.db.submit("connector", {**self.task, "account":"blue"})
+        self.db = self.open(gadget=True)
+        self.db.recover_gadget()
+        self.assertEqual(self.db.worker_accounts(MODEL), (DEFAULT_ACCOUNT,))
+        self.assertEqual([r["account"] for r in self.db.accounts_view()["data"]], [DEFAULT_ACCOUNT])
+        with self.assertRaisesRegex(Problem, "unknown account"):
+            self.db.submit("bad", {**self.task, "account":"blue"})
+        with self.assertRaisesRegex(Problem, "unknown account"):
+            self.db.offer(MODEL, "gadget", "blue")
+        self.assertFalse(self.db.offer(MODEL, "gadget")["available"])
+        self.assertEqual(self.db.get(job["id"])["account"], "blue")
+
+    @unittest.skipUnless(MODEL == "duetomation", "Duet consent policy")
+    def test_revocation_fences_all_named_workers_and_cancels_without_new_delivery(self):
+        self.db.submit("running", {**self.task, "account":"red"})
+        self.db.submit("offered", {**self.task, "account":"blue"})
+        red, blue = self.reserve("red"), self.reserve("blue")
+        self.db.accept(MODEL, *red, account="red")
+        self.db.set_plan_consent(False)
+        for call in (lambda:self.db.accept(MODEL, *blue, account="blue"),
+                     lambda:self.db.finish(MODEL, *red, "failed", account="red"),
+                     lambda:self.db.offer(MODEL, account="blue")):
+            with self.assertRaisesRegex(Problem, "duet credit source unverified"):
+                call()
+        self.db.account_control("blue", False)
+        self.db.control(MODEL, False)
+        self.assertEqual(self.db.billing(), "blocked")
+        for job in (red[0], blue[0]):
+            self.assertEqual(self.db.get(job)["state"], "cancelled")
+
+
+class AccountAPITests(APIHarness):
+    account_ids = ("red", "blue")
+
+    def submit_to(self, account, key, mode="none"):
+        body = {**self.job, "role":"worker", "account":account, "workspace":mode}
+        job = self.call("/v1/jobs", body, key=key, status=201)
+        self.assertEqual(job["account"], account)
+        return job
+
+    def proof(self, account):
+        offer = self.worker("reserve", {}, "account." + account)
+        self.assertTrue(offer["available"], offer)
+        return {k:offer[k] for k in ("id", "ticket")}
+
+    def test_http_mcp_and_owner_credentials_are_bound_to_the_assigned_account(self):
+        red, blue = "account.red", "account.blue"
+        job = self.submit_to("red", "red-one")
+        self.assertEqual(self.call("/v1/capabilities")["worker_accounts"], [DEFAULT_ACCOUNT, "blue", "red"])
+        listing = self.call("/v1/accounts")
+        self.assertEqual(listing["data"][-1], {"account":"red", "paused":None, "dispatches_5h":0, "cap_5h":None,
+                                             "queued":1, "in_flight":0})
+        for key in self.auth.values():
+            self.assertNotIn(key, json.dumps(listing))
+        self.call("/v1/accounts", who=red, status=401)
+        self.call("/work/reserve", {}, "owner", remote=True, status=401)
+        self.worker("reserve", {"account":"red"}, blue, status=400)
+        self.assertFalse(self.worker("reserve", {}, blue)["available"])
+        proof = self.proof("red")
+        self.assertEqual(proof["id"], job["id"])
+        wrong = self.rpc("tools/call", {"name":"receive", "arguments":proof}, blue)
+        self.assertTrue(wrong["isError"])
+        self.assertEqual(json.loads(wrong["content"][0]["text"])["error"]["code"], "stale_or_wrong_ticket")
+        accepted = self.rpc("tools/call", {"name":"receive", "arguments":proof}, red)
+        self.assertEqual(json.loads(accepted["content"][0]["text"])["input"], self.job["prompt"])
+        self.worker("receive", proof, red, status=409)
+        report = {**proof, "outcome":"completed", "output":"red only"}
+        self.worker("report", report, blue, status=409)
+        self.worker("report", report, red)
+        self.assertTrue(self.worker("report", report, red)["replay"])
+        self.assertEqual(self.call("/v1/jobs/" + job["id"])["output"], "red only")
+        self.assertEqual(self.call("/v1/accounts")["data"][-1]["dispatches_5h"], 1)
+
+    def test_provider_hold_and_manual_route_pause_are_independent(self):
+        job = self.submit_to("red", "first")
+        proof = self.proof("red")
+        self.worker("receive", proof, "account.red")
+        self.worker("report", {**proof, "outcome":"quota_exhausted"}, "account.red")
+        self.assertEqual(self.call("/v1/accounts")["data"][-1]["paused"], "quota_exhausted")
+        self.assertEqual(self.call("/v1/jobs/" + job["id"])["state"], "quota_exhausted")
+        body = {**self.job, "role":"worker", "account":"red", "workspace":"none"}
+        self.assertEqual(self.call("/v1/jobs", body, key="first")["id"], job["id"])
+        self.assertEqual(self.call("/v1/jobs", body, key="second", status=429)["error"]["code"], "quota_exhausted")
+        blue = self.submit_to("blue", "blue")
+        self.call("/v1/quota/" + MODEL + "/pause", {})
+        self.call("/v1/quota/" + MODEL + "/resume", {})
+        self.assertEqual(self.worker("reserve", {}, "account.red")["reason"], "quota_exhausted")
+        self.assertEqual(self.proof("blue")["id"], blue["id"])
+        self.call("/v1/quota/" + MODEL + "/pause", {})
+        self.call("/v1/accounts/red/resume", {})
+        self.assertEqual(self.worker("reserve", {}, "account.red")["reason"], "manual")
+        self.call("/v1/accounts/blue/pause", {})
+        self.call("/v1/quota/" + MODEL + "/resume", {})
+        self.assertEqual(self.worker("reserve", {}, "account.blue")["reason"], "manual")
+
+    def test_project_writers_serialize_and_ticketed_files_belong_to_the_worker(self):
+        project = self.home / "project"
+        project.mkdir()
+        (project / "note.txt").write_text("before")
+        self.db.workspace = Workspace(str(project), allow_write=True)
+        self.addCleanup(self.db.workspace.close)
+        self.submit_to("red", "write-red", "write")
+        self.submit_to("blue", "write-blue", "write")
+        red = self.proof("red")
+        self.assertFalse(self.worker("reserve", {}, "account.blue")["available"])
+        self.worker("receive", red, "account.red")
+        self.assertFalse(self.worker("reserve", {}, "account.blue")["available"])
+        change = {**red, "path":"note.txt", "old_text":"before", "new_text":"after"}
+        self.assertEqual(self.worker("workspace_edit", change, "account.blue", status=409)["error"]["code"],
+                         "stale_or_wrong_ticket")
+        self.call("/v1/accounts/red/pause", {})
+        self.assertEqual(self.worker("workspace_edit", change, "account.red", status=409)["error"]["code"],
+                         "workspace_paused")
+        self.assertEqual((project / "note.txt").read_text(), "before")
+        self.call("/v1/accounts/red/resume", {})
+        self.worker("workspace_edit", change, "account.red")
+        self.worker("report", {**red, "outcome":"completed", "output":"done"}, "account.red")
+        blue = self.proof("blue")
+        self.worker("receive", blue, "account.blue")
+        self.assertEqual((project / "note.txt").read_text(), "after")
+
+    @unittest.skipUnless(confinement(), "requires macOS command confinement")
+    def test_switching_exec_accounts_discards_private_home_and_temp_but_preserves_project(self):
+        project = self.home / "project"
+        project.mkdir()
+        self.db.workspace = Workspace(str(project), allow_write=True, allow_exec=True)
+        self.addCleanup(self.db.workspace.close)
+        self.submit_to("red", "red-exec", "exec")
+        self.submit_to("blue", "blue-exec", "exec")
+        red = self.proof("red")
+        self.worker("receive", red, "account.red")
+        command = 'echo private > "$HOME/marker" && echo private > "$TMPDIR/marker" && echo shared > note'
+        self.worker("workspace_exec", {**red, "command":command}, "account.blue", status=409)
+        result = self.worker("workspace_exec", {**red, "command":command}, "account.red")
+        self.assertEqual(result["exit_code"], 0)
+        self.worker("report", {**red, "outcome":"completed", "output":"done"}, "account.red")
+        blue = self.proof("blue")
+        self.worker("receive", blue, "account.blue")
+        inspect = 'test ! -e "$HOME/marker" && test ! -e "$TMPDIR/marker" && cat note'
+        result = self.worker("workspace_exec", {**blue, "command":inspect}, "account.blue")
+        self.assertEqual((result["exit_code"], result["output"]), (0, "shared\n"))
+
+
+class AccountKeyTests(unittest.TestCase):
+    def test_local_provisioning_is_private_idempotent_and_fences_missing_busy_account(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = {MODEL.upper() + "_HOME":folder, "LC_ALL":"C.UTF-8"}
+            def cli(*args):
+                return subprocess.run([sys.executable, "-B", str(ROOT / "server.py"), *args],
+                                      env=env, capture_output=True, timeout=5)
+            self.assertEqual(cli("init").returncode, 0)
+            first = cli("account-add", "team")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            path = home / "account.team.key"
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            token = path.read_bytes()
+            again = cli("account-add", "team")
+            self.assertEqual(path.read_bytes(), token)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            for value in server.keys(home).values():
+                self.assertNotIn(value.encode(), first.stdout + first.stderr + again.stdout + again.stderr)
+            for name in ("default", "", "../owner", "UPPER", "a" * 33):
+                self.assertNotEqual(cli("account-add", name).returncode, 0)
+            db = Ledger(home / "jobs.sqlite3", accounts=(DEFAULT_ACCOUNT, "team"))
+            if MODEL == "duetomation":
+                db.set_plan_consent(True)
+            job, _ = db.submit("pinned", {"model":MODEL, "prompt":"private", "account":"team"})
+            self.assertNotEqual(cli("account-remove", "team").returncode, 0)
+            self.assertEqual(path.read_bytes(), token)
+            saved = home / "previous-key"
+            path.rename(saved)
+            self.assertNotEqual(cli("account-add", "team").returncode, 0)
+            self.assertFalse(path.exists())
+            saved.rename(path)
+            db.cancel(job["id"])
+            self.assertEqual(cli("account-remove", "team").returncode, 0)
+            self.assertFalse(path.exists())
+            self.assertEqual(set(server.keys(home)), {"owner", MODEL})
+
+    def test_missing_bootstrap_with_surviving_account_key_cannot_start_a_new_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            server.create_key(home / "account.survivor.key")
+            env = {MODEL.upper() + "_HOME":tmp}
+            result = subprocess.run([sys.executable, "-B", str(ROOT / "server.py"), "init"], env=env,
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((home / "jobs.sqlite3").exists())
+            self.assertFalse((home / "owner.key").exists())
+
+    def test_unsafe_duplicate_keys_and_overfull_pools_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            seed = server.keys(home, True)
+            name = home / "account.named.key"
+            name.symlink_to(home / "owner.key")
+            with self.assertRaises(SystemExit):
+                server.keys(home)
+            name.unlink()
+            name.write_text(seed[MODEL])
+            name.chmod(0o600)
+            with self.assertRaisesRegex(SystemExit, "repeated key"):
+                server.keys(home)
+            name.unlink()
+            for i in range(MAX_ACCOUNTS):
+                server.create_key(home / f"account.n{i}.key")
+            with self.assertRaisesRegex(SystemExit, "too many accounts"):
+                server.keys(home)

@@ -93,6 +93,28 @@ class OwnerClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.invoke("musemation_submit",{**SUBMIT,"workspace":"all"})
 
+    def test_account_cli_and_mcp_confirm_the_pin_and_scope_controls(self):
+        command = ["submit", SUBMIT["model"], SUBMIT["prompt"], "--key", SUBMIT["key"], "--account", "team-a"]
+        self.assertEqual(json.loads(cli(*command)[2])["error"]["code"], "bad_response")
+        self.assertEqual(self.conn.request.call_count, 1)
+        self.response.read.return_value = json.dumps({"id": JOB, "state": "queued", "account": "team-a"}).encode()
+        self.assertEqual(json.loads(cli(*command)[1])["account"], "team-a")
+        client.invoke("musemation_submit", {**SUBMIT, "account":"team-a"})
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"])["account"], "team-a")
+        row = {"account":"team-a", "paused":None, "dispatches_5h":1}
+        self.response.read.return_value = json.dumps({"object":"list", "data":[row]}).encode()
+        self.assertEqual(client.invoke("musemation_accounts", {})["data"], [row])
+        for action in ("pause", "resume"):
+            self.response.read.return_value = json.dumps(row).encode()
+            self.assertEqual(cli("account-" + action, "team-a")[0], 0)
+            self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/accounts/team-a/" + action))
+            self.assertEqual(cli("account-" + action, "team-b")[0], 1)  # reject a different account's receipt
+        self.conn.reset_mock()
+        self.assertEqual(cli("account-resume", "a/../b")[0], 2)
+        with self.assertRaises(ValueError):
+            client.invoke("musemation_submit", {**SUBMIT, "account":"x/y"})
+        self.conn.request.assert_not_called()
+
     def test_invalid_arguments_never_request(self):
         for key, value in [
             ("model", "other"), ("role", "admin"), ("prompt", "   "), ("prompt", "a\0b"),
@@ -187,7 +209,7 @@ class OwnerClientTests(unittest.TestCase):
         )
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         tools = listing["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"musemation_submit", "musemation_get", "musemation_cancel", "musemation_quota", "musemation_runs"})
+        self.assertEqual({t["name"] for t in tools}, {"musemation_submit", "musemation_get", "musemation_cancel", "musemation_quota", "musemation_runs", "musemation_accounts"})
         self.assertTrue(all(t["inputSchema"]["additionalProperties"] is False for t in tools))
         self.assertEqual((submit["id"], submit["result"]["isError"]), ("a", False))
         self.assertEqual(json.loads(submit["result"]["content"][0]["text"])["id"], JOB)

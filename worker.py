@@ -2,7 +2,7 @@
 import json
 import omp_profile
 import workspace
-from ledger import OUTCOMES, VERSION, Problem, require
+from ledger import DEFAULT_ACCOUNT, OUTCOMES, VERSION, Problem, require
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 IDENTITY = {"id": {"type": "string"}, "ticket": {"type": "string"}}
@@ -58,28 +58,28 @@ def tools(db):
     return catalog(workspace_mode(db), db.profile is not None)
 
 
-def invoke(db, model, action, args):
+def invoke(db, model, action, args, *, account=DEFAULT_ACCOUNT):
     spec = next((t for t in tools(db) if t["name"] == action), None)
     require(spec is not None, "unknown_action", 404)
     schema = spec["inputSchema"]
     require(isinstance(args, dict) and set(schema["required"]) <= set(args) <= set(schema["properties"])
             and all(isinstance(args[k], str) for k in IDENTITY if k in args), "invalid_arguments")
     if action == "workspace_exec":
-        return db.run_command(model, args)
+        return db.run_command(model, args, account)
     if action == "skill_read":
-        return db.read_skill(model, args)
+        return db.read_skill(model, args, account)
     if action.startswith("workspace_"):
-        return db.file_operation(model, action, args)
+        return db.file_operation(model, action, args, account)
     require(all(isinstance(value, str) for value in args.values()), "invalid_arguments")
     # Do not allow an external argument to override the pinned model or transport.
     if action == "reserve":
-        return db.offer(model)
+        return db.offer(model, account=account)
     if action == "receive":
-        return db.accept(model, **args)
-    return db.finish(model, **args)
+        return db.accept(model, account=account, **args)
+    return db.finish(model, account=account, **args)
 
 
-def rpc(db, model, request, *, observe=None, explain=None):
+def rpc(db, model, request, *, account=DEFAULT_ACCOUNT, observe=None, explain=None):
     """explain(status, code, detail) gives the error body with its next step, as the HTTP paths send it."""
     rid = request.get("id") if isinstance(request, dict) else None
 
@@ -112,7 +112,7 @@ def rpc(db, model, request, *, observe=None, explain=None):
         result = {"tools":tools(db)}
     elif method == "tools/call":
         try:
-            value = invoke(db, model, params.get("name"), params.get("arguments", {}))
+            value = invoke(db, model, params.get("name"), params.get("arguments", {}), account=account)
             if observe is not None:
                 observe(params["name"], value)
             result = {"content":[{"type":"text", "text":json.dumps(value, ensure_ascii=False)}],

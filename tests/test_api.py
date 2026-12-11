@@ -18,20 +18,29 @@ from unittest.mock import patch
 
 import ledger
 from ledger import PROMPT_BYTES, VERSION, Ledger
-from server import Endpoint, device_once, keys
+from server import Endpoint, account_key, device_once, keys, worker_account
 
 
-class APITests(unittest.TestCase):
+class APIHarness(unittest.TestCase):
+    account_ids = ()
+
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         # macOS links /var to /private/var. Workspace roots must be resolved paths.
         self.home = Path(td.name).resolve()
+        store = self.home / "jobs.sqlite3"
         self.auth = keys(self.home, True)
-        self.db = Ledger(self.home / "store", create=True)
+        self.db = Ledger(store, create=True)
+        if self.account_ids:
+            for account in self.account_ids:
+                account_key(self.home, account)
+            self.auth = keys(self.home)
+            accounts = tuple(worker_account(name) for name in self.auth if name != "owner")
+            self.db = Ledger(store, accounts=accounts)
         self.model = "musemation"
         self.owner = Endpoint(0,self.db,{"owner":self.auth["owner"]}, True,chat_wait=0)
-        self.remote = Endpoint(0,self.db,{self.model:self.auth[self.model]},False,
+        self.remote = Endpoint(0,self.db,{name:key for name,key in self.auth.items() if name != "owner"},False,
                                public_host="tools.example.test")
         for service in (self.owner,self.remote):
             t = threading.Thread(target=service.serve_forever,args=(.02,),daemon=True)
@@ -80,6 +89,8 @@ class APITests(unittest.TestCase):
         self.worker("receive",proof,model)
         self.worker("report",{**proof,"outcome":"completed","output":text},model)
 
+
+class APITests(APIHarness):
     def test_key_port_and_origin_separation(self):
         self.call("/v1/models",who=self.model,status=401)
         self.call("/v1/models",remote=True,status=401)
@@ -220,8 +231,8 @@ class APITests(unittest.TestCase):
         codes.discard(None)
         self.assertGreater(len(codes), 50)
         # Codes built at run time: the code a caller passes to valid_text, and the reason of a pause.
-        self.assertEqual(computed, {"code", "usage['paused']"})
-        codes |= set(ledger.PAUSES) | {"manual", "local_dispatch_cap"}
+        self.assertEqual(computed, {"code", "paused"})
+        codes |= set(ledger.PAUSES) | {"manual", "local_dispatch_cap", "account_dispatch_cap", "accounts_paused"}
         self.assertEqual(sorted(code for code in codes if code not in server.HINTS), [])
 
     def test_a_report_before_receive_is_told_to_receive(self):
