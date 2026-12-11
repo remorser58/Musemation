@@ -33,6 +33,16 @@ PROMPT_BYTES = 32768
 OUTPUT_BYTES = 65536
 TTL_SECONDS = (5, 86400)
 ACTIVE_JOBS = 100
+# A chat request that arrives without a key replays its answer for this long.
+REPLAY_SECONDS = 600
+# Its failure is repeated for this long from the first time it is returned, so a client
+# that retries a failure, or never received it, cannot cause a second send.
+FAILURE_SECONDS = 60
+# An automatic key unused for this long is forgotten. Longer than any job stays unfinished.
+AUTO_KEY_SECONDS = 2 * 86400
+# Additive. Releases without it ignore the table, so user_version stays 2.
+AUTO_KEYS = ("CREATE TABLE IF NOT EXISTS auto_keys(base TEXT PRIMARY KEY, key TEXT NOT NULL, "
+             "idem TEXT NOT NULL, used_at INTEGER NOT NULL, told_at INTEGER)")
 
 
 class Problem(Exception):
@@ -70,6 +80,18 @@ def public(row):
     return view
 
 
+def normalize(data):
+    require(isinstance(data, dict) and set(data) <= {"model","role","prompt","ttl_seconds","workspace"})
+    model, role = data.get("model"), data.get("role", "worker")
+    require(model in MODELS and role in ROLES, "invalid_model_or_role")
+    prompt = valid_text(data.get("prompt"), PROMPT_BYTES, "invalid_prompt")
+    ttl = data.get("ttl_seconds", 3600)
+    require(type(ttl) is int and TTL_SECONDS[0] <= ttl <= TTL_SECONDS[1], "invalid_ttl")
+    access = data.get("workspace", "none")
+    require(access in ("none", "read", "write"), "invalid_workspace")
+    return model, role, prompt, ttl, access
+
+
 class Ledger:
     # Upper bound of one wait for a job change. Writers in other processes cannot notify.
     WAIT_SLICE = 1.0
@@ -78,6 +100,7 @@ class Ledger:
         self.workspace = workspace
         self._changed = threading.Condition()
         self._version = 0
+        self.stop = threading.Event()
         self.path, self.clock = Path(path).absolute(), clock
         if create:
             self.path.touch(0o600, exist_ok=False)
@@ -91,6 +114,7 @@ class Ledger:
                            "completion_hash FROM jobs LIMIT 0")
                 if set(dict(db.execute("SELECT model,reason FROM hold"))) != set(MODELS):
                     raise RuntimeError("Invalid pause records")
+                db.execute(AUTO_KEYS)
         self.routes = dict.fromkeys(MODELS, "connector")
         if gadget:
             self.routes["musemation"] = "gadget"
@@ -112,6 +136,7 @@ class Ledger:
             db.execute("CREATE INDEX IF NOT EXISTS reservations ON jobs(offer_until) WHERE state='offered'")
             db.execute("CREATE TABLE IF NOT EXISTS hold(model TEXT PRIMARY KEY, reason TEXT)")
             db.executemany("INSERT OR IGNORE INTO hold(model) VALUES (?)", [(m,) for m in MODELS])
+            db.execute(AUTO_KEYS)
 
     def _check(self):
         try:
@@ -210,15 +235,8 @@ class Ledger:
     def submit(self, key, data):
         require(isinstance(key, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,96}", key),
                 "invalid_idempotency_key")
-        require(isinstance(data, dict) and set(data) <= {"model","role","prompt","ttl_seconds","workspace"})
-        model, role = data.get("model"), data.get("role", "worker")
-        require(model in MODELS and role in ROLES, "invalid_model_or_role")
-        prompt = valid_text(data.get("prompt"), PROMPT_BYTES, "invalid_prompt")
-        ttl = data.get("ttl_seconds", 3600)
-        require(type(ttl) is int and TTL_SECONDS[0] <= ttl <= TTL_SECONDS[1], "invalid_ttl")
-        access = data.get("workspace", "none")
-        require(access in ("none", "read", "write"), "invalid_workspace")
-        fingerprint = digest([model, role, prompt, ttl, access])
+        model, role, prompt, ttl, access = fields = normalize(data)
+        fingerprint = digest(list(fields))
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
@@ -237,6 +255,52 @@ class Ledger:
                           deadline,prompt,workspace,root_id) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                        (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now+ttl, prompt, access, root_id))
             return public(self._row(db, job_id)), True
+
+    def auto_key(self, data):
+        """An idempotency key for a chat client that sent none.
+
+        The same request joins its job while that job is unfinished and replays the answer
+        for REPLAY_SECONDS. A failure is repeated for FAILURE_SECONDS from the first time it
+        is returned. Only then may the same request start another job, so a client that
+        retries on its own cannot cause a second send."""
+        base = digest(list(normalize(data)))
+        with self.tx() as db:
+            now = int(self.clock())
+            self._expire(db, now)
+            row = db.execute("SELECT key,idem,told_at FROM auto_keys WHERE base=?", (base,)).fetchone()
+            if row:
+                job = db.execute("SELECT state,ended_at FROM jobs WHERE idem=?", (row["idem"],)).fetchone()
+                failed = job is not None and job["state"] in FINAL and job["state"] != "completed"
+                if job is None or job["state"] not in FINAL:
+                    keep = True  # unfinished, or a submit holding this key is under way
+                elif failed:
+                    keep = row["told_at"] is None or now - row["told_at"] < FAILURE_SECONDS
+                else:
+                    keep = now - job["ended_at"] < REPLAY_SECONDS
+                if keep:
+                    db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE base=?",
+                               (now, now if failed else None, base))
+                    return row["key"]
+            key = "auto." + uuid.uuid4().hex
+            # Forget keys by their last use, and never the key of an unfinished job.
+            db.execute("""DELETE FROM auto_keys WHERE used_at<? AND NOT EXISTS(
+                          SELECT 1 FROM jobs j WHERE j.idem=auto_keys.idem
+                          AND j.state IN ('queued','offered','running'))""", (now - AUTO_KEY_SECONDS,))
+            db.execute("INSERT OR REPLACE INTO auto_keys(base,key,idem,used_at) VALUES(?,?,?,?)",
+                       (base, key, digest(key), now))
+            return key
+
+    def told(self, key):
+        """A waiting client was just sent the failure of this automatic key."""
+        with self.tx() as db:
+            db.execute("UPDATE auto_keys SET told_at=COALESCE(told_at,?) WHERE key=?",
+                       (int(self.clock()), key))
+
+    def halt(self):
+        """The server is stopping: waiters return now with what is stored."""
+        self.stop.set()
+        with self._changed:
+            self._changed.notify_all()
 
     def get(self, job_id, wait=0):
         until = time.monotonic() + wait
@@ -258,7 +322,8 @@ class Ledger:
                     self._expire(db, int(self.clock()))
                     item = public(self._row(db, job_id))
             delay = until - time.monotonic()
-            if item["state"] in FINAL or delay <= 0:
+            # A stopping server answers its waiters at once with what is stored.
+            if item["state"] in FINAL or delay <= 0 or self.stop.is_set():
                 return item
             # A commit after the read above ends the wait at once. The bounded slice still
             # observes a deadline that falls due and a writer in another process.

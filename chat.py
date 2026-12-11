@@ -63,3 +63,18 @@ def completion(job, stream):
     # Release nothing before the final result is durably recorded.
     return (frame({"role":"assistant"}) + frame({"content":job["output"]}) +
             frame({}, "stop") + "data: [DONE]\n\n").encode()
+
+
+def canonical(request):
+    """The request with each message respelled as role, then content, so two spellings of one
+    conversation are one request. Only for a request without a key: a keyed request keeps
+    the bytes its stored fingerprint was made from."""
+    turns = json.loads(request["prompt"][len(INTRO):])
+    prompt = INTRO + json.dumps([{"role":t["role"], "content":t["content"]} for t in turns],
+                                ensure_ascii=False, separators=(",", ":"))
+    return {**request, "prompt":prompt}
+
+
+def stream_error(body):
+    """The event OpenAI clients raise on. No [DONE] follows a failed stream."""
+    return ("data: " + json.dumps(body, ensure_ascii=False) + "\n\n").encode()

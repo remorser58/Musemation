@@ -123,7 +123,7 @@ python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘
 
 ## 소유자 HTTP API
 
-`http://127.0.0.1:8089/v1`에 소유자 키를 Bearer 방식으로 인증합니다. 생성 경로는 `Idempotency-Key`가 필수입니다. 영숫자와 `._:-`로 1~96자를 구성합니다.
+`http://127.0.0.1:8089/v1`에 소유자 키를 Bearer 방식으로 인증합니다. 생성 경로는 `Idempotency-Key`가 필수입니다. 키는 영숫자와 `._:-`로 1~96자를 구성합니다. 서버를 `--keyless-chat`으로 띄웠을 때의 채팅 경로만 키 없이 받습니다.
 
 | 메서드와 경로 | 설명 |
 |---|---|
@@ -148,11 +148,27 @@ Chat Completions의 텍스트 요청 예시입니다.
 {"model":"musemation","messages":[{"role":"user","content":"1 더하기 2는?"}],"stream":false}
 ```
 
-채팅은 기본 30초까지 기다립니다. 완료 시 200, 기다리는 중이면 202 JSON과 작업 ID, Location을 돌려줍니다. `--chat-wait`는 0~600초입니다. `stream=true`는 완성된 답변을 저장한 뒤 SSE로 일괄 반환합니다. 실시간 토큰 단위 전송, 이미지, 함수 호출, 모델의 시스템 권한 또는 토큰 집계는 지원하지 않습니다. 앱이 요청 키나 202를 지원하지 않으면 비동기 작업 API 또는 MCP를 사용하세요.
+채팅은 기본 30초까지 기다립니다. 완료 시 200, 기다리는 중이면 202 JSON과 작업 ID, Location을 돌려줍니다. `--chat-wait`는 0~600초입니다. `stream=true`는 완성된 답변을 저장한 뒤 SSE로 일괄 반환합니다. 실시간 토큰 단위 전송, 이미지, 함수 호출, 모델의 시스템 권한 또는 토큰 집계는 지원하지 않습니다. 앱이 요청 키나 202를 지원하지 않으면 아래의 `--keyless-chat`을 켜거나 비동기 작업 API 또는 MCP를 사용하세요.
 
 일반 OpenAI 클라이언트가 기본으로 보내는 `temperature`, `max_tokens`, `stop`, `seed`, `user` 같은 조절값은 받되 적용하지 않습니다. 전체 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지 본문은 문자열 또는 `{"type":"text"}` 조각 배열을 받습니다. `stream_options.include_usage`를 보내도 사용량은 알 수 없어 내보내지 않습니다. 도구 호출과 JSON 응답 형식은 400 `tools_unsupported`, `response_format_unsupported`로 거절합니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
 
 오류는 `{"error":{"code":…,"type":…,"message":…}}` 형식입니다. 프로그램은 `code`로 분기하세요. `type`은 OpenAI 호환 분류이고 `message`는 다음에 할 일을 알려 줍니다. `python3 -B client.py status`는 버전, 한도, 멱등 처리 방식, 이번 실행의 작업자 접속 기록을 JSON 한 개로 출력합니다. 서버가 응답하지 않으면 종료 코드 1입니다.
+
+### 일반 OpenAI 클라이언트 연결
+
+OpenAI SDK처럼 요청마다 `Idempotency-Key`를 붙이지 못하는 클라이언트는 서버를 아래처럼 띄우면 연결할 수 있습니다. 기본값은 꺼져 있습니다.
+
+```sh
+python3 -B server.py serve --keyless-chat
+```
+
+클라이언트의 기본 주소는 `http://127.0.0.1:8089/v1`, API 키는 `~/.musemation/owner.key`의 내용, 모델은 `musemation`입니다. 켜져 있는지는 `GET /v1/capabilities`의 `keyless_chat.enabled`로 확인합니다.
+
+- 키가 없는 요청은 같은 대화 이력을 한 작업으로 묶습니다. 메시지 안의 필드 순서나 적용하지 않는 조절값은 구분하지 않습니다. 작업이 진행 중이면 다시 보낸 요청이 그 작업에 합류하고, 완료 후 10분 동안은 저장된 답을 돌려줍니다. 그 뒤에 같은 내용을 보내면 새 작업을 시작합니다.
+- 실패한 작업은 같은 요청에 저장된 실패를 돌려줍니다. 실패를 처음 돌려준 때부터 60초 동안은 계속 그 실패를 돌려주고, 그 뒤에 같은 요청이 오면 새 작업을 시작합니다. 응답이 유실되거나 클라이언트가 스스로 재시도해도 두 번째 전송이 생기지 않게 하기 위해서입니다. 더 빨리 다시 시도하려면 요청 내용을 바꾸거나 `Idempotency-Key`를 직접 붙이세요. 이 묶음 기록은 마지막 사용 후 이틀이 지나면 지워집니다.
+- `stream=true`이면 답이 나올 때까지 연결을 유지하고 15초마다 주석 줄을 보냅니다. 실패는 스트림 안의 `error` 이벤트로 전달합니다. 서버가 종료될 때는 `still_running` 이벤트로 스트림을 끝냅니다. 동시에 유지하는 스트림은 8개까지이고, 넘으면 아래의 스트림 아닌 요청처럼 응답합니다.
+- 스트림이 아니면 `--chat-wait`초를 기다린 뒤 504 `still_running`을 반환합니다. 이 응답만 재시도를 허용합니다(`X-Should-Retry: true`). 다시 보낸 요청은 같은 작업에 합류합니다. 키를 붙인 요청은 이전처럼 202를 받습니다.
+- `POST /jobs`는 이 옵션과 관계없이 키가 필요합니다. 배정 정지와 로컬 배정 상한도 그대로 적용됩니다.
 
 ## 장애 복구와 보관
 
