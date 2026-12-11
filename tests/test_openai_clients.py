@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -286,6 +287,65 @@ class KeylessChat(unittest.TestCase):
         now[0] = 1_800_000_000 - 10  # a handler that wrote earlier commits later
         self.db.told(key)
         self.assertEqual(stored(), (1_800_000_000 - 10, 1_800_000_000))
+
+    def told_at(self):
+        raw = sqlite3.connect(self.db.path, isolation_level=None)
+        try:
+            return [row[0] for row in raw.execute("SELECT told_at FROM auto_keys")]
+        finally:
+            raw.close()
+
+    def test_a_stream_client_that_closed_before_the_failure_starts_no_window(self):
+        now = [1_800_000_000]
+        self.db.clock = lambda: now[0]
+        self.srv.holds = threading.BoundedSemaphore(1)
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, json.dumps({**self.chat, "stream":True}).encode(),
+                     {"Authorization":"Bearer " + self.auth["owner"], "Content-Type":"application/json"})
+        response = conn.getresponse()
+        self.assertEqual(response.fp.readline(), b": waiting\n")
+        response.close()
+        conn.close()  # the client gives up; the kernel still accepts one more write to it
+        job = self.work("failed")
+        self.assertTrue(self.srv.holds.acquire(timeout=10))  # the handler has finished
+        self.srv.holds.release()
+        self.assertEqual(self.told_at(), [None])
+        now[0] += ledger.FAILURE_SECONDS + 1
+        failed, body = self.post(self.chat, 502)
+        self.assertEqual((failed.getheader("X-Job-Id"), body["error"]["code"]), (job, "failed"))
+        self.assertEqual(self.queued(), 0)
+
+    def test_a_client_that_closed_its_side_before_the_failure_reply_starts_no_window(self):
+        now = [1_800_000_000]
+        self.db.clock = lambda: now[0]
+        self.srv.chat_wait = 10
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", PATH, json.dumps(self.chat).encode(),
+                     {"Authorization":"Bearer " + self.auth["owner"], "Content-Type":"application/json"})
+        for _ in range(500):
+            if self.queued():
+                break
+            time.sleep(.01)
+        # The client closes its sending side while the server waits. Unlike a full close this
+        # never makes the write fail, so only the check before the write can tell.
+        conn.sock.shutdown(socket.SHUT_WR)
+        done, closing = threading.Event(), self.srv.shutdown_request
+
+        def closed(request):
+            closing(request)
+            done.set()
+
+        with patch.object(self.srv, "shutdown_request", closed):
+            job = self.work("failed")
+            self.assertTrue(done.wait(10))
+        self.assertEqual(self.told_at(), [None])
+        self.srv.chat_wait = 0
+        now[0] += ledger.FAILURE_SECONDS + 1
+        failed, body = self.post(self.chat, 502)
+        self.assertEqual((failed.getheader("X-Job-Id"), body["error"]["code"]), (job, "failed"))
+        self.assertEqual(self.queued(), 0)
 
     def test_a_stop_that_lands_after_the_check_is_not_slept_through(self):
         job, _ = self.db.submit("waiter", {"model":MODEL, "prompt":"p"})

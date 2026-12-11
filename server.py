@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import stat
 import sys
 import threading
@@ -258,6 +259,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.finished = True
 
+    def gone(self):
+        """True when the client has closed its side, so it is not reading this reply.
+
+        Asked before the reply is written. The kernel accepts one more write to a closed
+        peer, so a write that succeeds says nothing about a client that already gave up."""
+        sock = self.connection
+        wait = sock.gettimeout()
+        try:
+            sock.settimeout(0)
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False  # open, with nothing more sent
+        except OSError:
+            return True
+        finally:
+            sock.settimeout(wait)
+
     def hold(self, key, job, extra):
         """Keep one keyless stream open until its job ends. False when no hold is free."""
         db = self.server.store
@@ -278,10 +296,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b": waiting\n")
                 job = db.get(job["id"], self.server.keepalive)
             done = job["state"] == "completed"
+            tell = not done and job["state"] in FINAL and not self.gone()
             self.wfile.write(chat.completion(job, True) if done else chat.stream_error(failure(job)[1]))
             self.finished = True
-            if not done and job["state"] in FINAL:
-                # After the write: a stream found dropped here starts no window.
+            if tell:
+                # Only a failure written to a client that had not closed starts the window.
                 db.told(key)
         finally:
             self.server.holds.release()
@@ -375,9 +394,10 @@ class Handler(BaseHTTPRequestHandler):
             if code == 504:
                 # The same request sent again joins this job, so a client may retry at once.
                 headers.update({"X-Should-Retry":"true", "Retry-After":"1"})
+            tell = keyless and code != 504 and not self.gone()
             self.send(code, body, headers)
-            if keyless and code != 504:
-                # After the write: a reply that could not be written starts no window.
+            if tell:
+                # Only a failure written to a client that had not closed starts the window.
                 db.told(key)
             return
         m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/cancel", path)
