@@ -9,6 +9,7 @@ IGNORED = ("temperature", "top_p", "max_tokens", "max_completion_tokens", "stop"
            "service_tier", "reasoning_effort")
 FIELDS = {"model", "messages", "stream", "n", "stream_options", "tools", "tool_choice",
           "response_format", *IGNORED}
+INTRO = "Answer the final user turn of this supplied transcript.\n"
 
 
 def text_of(content):
@@ -39,11 +40,11 @@ def parse(data):
     for part in messages:
         require(isinstance(part, dict) and set(part) == {"role", "content"} and
                 part["role"] in ("system", "developer", "user", "assistant"), "text_messages_only")
-        turns.append({**part, "content":valid_text(text_of(part["content"]), PROMPT_BYTES,
+        # Size is judged once for the whole transcript, below. A request body is far smaller.
+        turns.append({**part, "content":valid_text(text_of(part["content"]), 1 << 20,
                                                     "invalid_message_content")})
     require(turns[-1]["role"] == "user", "last_user_message_required")
-    prompt = "Answer the final user turn of this supplied transcript.\n" + json.dumps(
-        turns, ensure_ascii=False, separators=(",", ":"))
+    prompt = INTRO + json.dumps(turns, ensure_ascii=False, separators=(",", ":"))
     # Name the overflow the way OpenAI clients expect, so a host can shorten its history.
     require(len(prompt.encode()) <= PROMPT_BYTES, "context_length_exceeded")
     return {"model":data.get("model"), "prompt":prompt}, stream

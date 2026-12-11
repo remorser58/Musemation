@@ -190,6 +190,14 @@ def invoke(name, args):
     return request("GET", path + (f"?wait={wait}" if wait else ""), wait=wait)
 
 
+def status():
+    """The server's own description. Any other answer on this port is a failure."""
+    result = request("GET", "/v1/capabilities")
+    if result.get("object") != MODELS[0] + ".capabilities" or not isinstance(result.get("version"), str):
+        raise ClientError("bad_response", "This port does not answer as a current " + MODELS[0] + " server.")
+    return result
+
+
 def rpc_error(rid, code, message):
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
@@ -288,8 +296,7 @@ def main(argv=None):
     try:
         if command == "submit" and args["prompt"] == "-":
             args["prompt"] = sys.stdin.buffer.read(MAX_PROMPT + 1).decode("utf-8")
-        result = (request("GET", "/v1/capabilities") if command == "status"
-                  else invoke("musemation_" + command, args))
+        result = status() if command == "status" else invoke("musemation_" + command, args)
     except ValueError as exc:
         print(encode(ClientError("invalid_arguments", str(exc)).data), file=sys.stderr)
         return 2

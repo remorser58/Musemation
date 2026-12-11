@@ -34,6 +34,8 @@ HINTS = {
     "invalid_prompt": f"Send a non-empty prompt of at most {PROMPT_BYTES} UTF-8 bytes.",
     "context_length_exceeded": f"The transcript exceeds {PROMPT_BYTES} UTF-8 bytes. Shorten or summarize it.",
     "tools_unsupported": "Text only. Remove tools and tool_choice.",
+    "text_messages_only": "Send text messages with the role system, developer, user or assistant.",
+    "invalid_stream_options": "Send stream_options only with stream=true, as an object with include_usage.",
     "response_format_unsupported": "Text only. Remove response_format or set its type to text.",
     "unsupported_chat_fields": "Send model, messages, stream and the controls that GET /v1/capabilities lists.",
     "queue_full": "Wait for unfinished jobs to end.",

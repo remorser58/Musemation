@@ -173,6 +173,10 @@ class APITests(unittest.TestCase):
                            ({**self.chat,"response_format":{"type":"json_object"}},
                             "response_format_unsupported"),
                            ({**self.chat,"logprobs":True},"unsupported_chat_fields"),
+                           ({**self.chat,"stream_options":{"include_usage":True}},
+                            "invalid_stream_options"),
+                           ({**self.chat,"messages":[{"role":"user","content":"a"*(PROMPT_BYTES+1)}]},
+                            "context_length_exceeded"),
                            ({**self.chat,"messages":[half,{**half,"role":"user"}]},
                             "context_length_exceeded")):
             error = self.call(path,body,key="bad",status=400)["error"]

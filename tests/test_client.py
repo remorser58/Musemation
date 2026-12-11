@@ -132,6 +132,18 @@ class OwnerClientTests(unittest.TestCase):
                     self.assertNotIn(TOKEN, err)
             self.connection.assert_not_called()
 
+    def test_status_accepts_only_this_products_description(self):
+        good = {"object": "musemation.capabilities", "version": "0.3.0", "limits": {}}
+        self.response.read.return_value = json.dumps(good).encode()
+        status, out, err = cli("status")
+        self.assertEqual((status, json.loads(out), err), (0, good, ""))
+        self.assertEqual(self.conn.request.call_args.args, ("GET", "/v1/capabilities"))
+        for other in ({}, {"object": "other.capabilities", "version": "0.3.0"},
+                      {"object": "musemation.capabilities"}):
+            self.response.read.return_value = json.dumps(other).encode()
+            status, out, err = cli("status")
+            self.assertEqual((status, out, json.loads(err)["error"]["code"]), (1, "", "bad_response"))
+
     def test_no_retry_or_credential_disclosure(self):
         self.conn.getresponse.side_effect = TimeoutError(TOKEN)
         status, out, err = cli("submit", "musemation", "abc", "--key", "k")
