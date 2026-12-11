@@ -66,12 +66,13 @@ def invoke(db, model, action, args):
     return db.finish(model, **args)
 
 
-def rpc(db, model, request, *, observe=None):
+def rpc(db, model, request, *, observe=None, explain=None):
+    """explain(status, code, detail) gives the error body with its next step, as the HTTP paths send it."""
     rid = request.get("id") if isinstance(request, dict) else None
 
-    def error(code, msg):
+    def error(code, msg, **more):
         return {"jsonrpc":"2.0", "id":rid if type(rid) in (str, int) else None,
-                "error":{"code":code, "message":msg}}
+                "error":{"code":code, "message":msg, **more}}
 
     if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
         return error(-32600, "Invalid request")
@@ -103,10 +104,14 @@ def rpc(db, model, request, *, observe=None):
             result = {"content":[{"type":"text", "text":json.dumps(value, ensure_ascii=False)}],
                       "isError":False}
         except Problem as exc:
-            if exc.status in (400, 404):
-                return error(-32602, exc.code)
-            reason = exc.message if exc.code == "workspace_rejected" else exc.code
-            result = {"content":[{"type":"text", "text":reason}], "isError":True}
+            body = (explain(exc.status, exc.code, exc.detail) if explain else
+                    {"error":{"code":exc.code, "message":exc.message}})
+            # Only a call that names no tool or breaks its schema is a protocol error. Every other
+            # refusal is a tool result, so the model reads the code and its next step.
+            if exc.code in ("unknown_action", "invalid_arguments"):
+                return error(-32602, exc.code, data={"message":body["error"]["message"]})
+            result = {"content":[{"type":"text", "text":json.dumps(body, ensure_ascii=False)}],
+                      "isError":True}
     else:
         return error(-32601, "Unknown method")
     return {"jsonrpc":"2.0", "id":rid, "result":result}

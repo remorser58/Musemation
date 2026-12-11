@@ -46,6 +46,32 @@ _SENSITIVE = re.compile(
     re.I,
 )
 _PATH = {"type": "string", "minLength": 1, "maxLength": MAX_PATH}
+# Why a request was refused, and the next step. The server sends this text with the reason.
+REASONS = {
+    "invalid_workspace_request": "An argument is missing, unknown or of the wrong type. Read the tool's schema.",
+    "invalid_text": f"Text must be a string of at most {MAX_FILE} characters; a search query at most 256.",
+    "text_too_large": f"Text is limited to {MAX_FILE} UTF-8 bytes per call; a search query to 256.",
+    "unsafe_text": "The text holds control, invisible or unassigned characters. Use plain text.",
+    "sensitive_text": "The text looks like a credential, so it is neither returned nor stored.",
+    "path_denied": "The path is not served. Use a relative path of plain names, at most 16 levels deep, with "
+                   "no hidden or credential-like name. A file needs an allowed text extension.",
+    "mount_denied": "The path leaves the project folder's filesystem.",
+    "unsafe_file": "Only a plain file with a single link on the project's filesystem is served.",
+    "file_too_large": f"The file exceeds {MAX_FILE} bytes.",
+    "file_changed": "The file changed while it was read or written. Read it again.",
+    "stale_revision": "expected_sha256 does not match the file. Read it again and review the difference.",
+    "write_denied": "The file belongs to another user, is not writable or is executable, so it is not replaced.",
+    "write_failed": "The new content could not be written. Nothing was published.",
+    "already_exists": "A file with that name exists. Read it, then replace it with expected_sha256.",
+    "commit_unconfirmed": "The change may or may not be on disk. Read the file again before another write.",
+    "workspace_changed": "The project folder was replaced while the server ran. The owner restarts the server.",
+    "read_only": "The server was started without --allow-write.",
+    "invalid_utf8": "The file or a name in the path is not valid UTF-8.",
+    "workspace_unavailable": "The path does not exist or could not be opened, or another write holds its "
+                             "folder. Check the path with workspace_list, then try once more.",
+    "invalid_workspace_root": "Use the absolute, resolved path of an existing project folder that is not "
+                              "hidden and is not a system or home folder.",
+}
 
 
 def _tool(name, description, fields, required):

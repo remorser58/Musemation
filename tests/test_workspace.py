@@ -1,4 +1,5 @@
 """Offline tests for scoped local work. All file mutations stay inside temporary directories."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import hashlib
@@ -7,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 
-from workspace import TOOLS, Workspace, MAX_FILE
+import workspace
+from workspace import REASONS, TOOLS, Workspace, MAX_FILE
 
 
 class WorkspaceTests(TestCase):
@@ -51,6 +53,22 @@ class WorkspaceTests(TestCase):
         with self.assertRaisesRegex(ValueError, "^read_only$"):
             self.ro.call("workspace_write", {"path":"x.txt", "create":True, "content":"w"})
         self.assertFalse((self.root / "x.txt").exists())
+
+    def test_every_refusal_has_a_reason_text(self):
+        # Read from the syntax tree: the word of each _require and ValueError call.
+        codes, computed = {"invalid_workspace_request"}, set()
+        for node in ast.walk(ast.parse(Path(workspace.__file__).read_text())):
+            name = isinstance(node, ast.Call) and getattr(node.func, "id", None)
+            if name not in ("_require", "ValueError"):
+                continue
+            index = 1 if name == "_require" else 0
+            if len(node.args) > index:
+                arg = node.args[index]
+                (codes if isinstance(arg, ast.Constant) else computed).add(
+                    arg.value if isinstance(arg, ast.Constant) else ast.unparse(arg))
+        self.assertGreater(len(codes), 15)
+        self.assertEqual(computed, {"code"})  # the word _require was given
+        self.assertEqual(sorted(code for code in codes if code not in REASONS), [])
 
     def test_search_list_and_utf8(self):
         obj = self.read()

@@ -4,7 +4,7 @@ import concurrent.futures as cf
 import http.client
 import json
 import hashlib
-from workspace import Workspace
+from workspace import REASONS, Workspace
 from pathlib import Path
 import subprocess
 import sys
@@ -222,6 +222,39 @@ class APITests(unittest.TestCase):
         codes |= set(ledger.PAUSES) | {"manual", "local_dispatch_cap"}
         self.assertEqual(sorted(code for code in codes if code not in server.HINTS), [])
 
+    def test_a_report_before_receive_is_told_to_receive(self):
+        import server
+        self.call("/v1/jobs",self.job,key="early",status=201)
+        proof = self.worker("reserve",{})
+        early = {"id":proof["id"],"ticket":proof["ticket"],"outcome":"completed","output":"x"}
+        refused = self.worker("report",early,status=409)["error"]
+        self.assertEqual((refused["code"],refused["message"]),("not_received",server.HINTS["not_received"]))
+        self.assertEqual(self.call("/v1/jobs/"+proof["id"])["state"],"offered")
+        # A model reads the same refusal through MCP as a tool result that carries the next step.
+        told = self.rpc("tools/call",{"name":"report","arguments":early})
+        self.assertTrue(told["isError"])
+        self.assertEqual(json.loads(told["content"][0]["text"])["error"]["message"],server.HINTS["not_received"])
+        wrong = self.rpc("tools/call",{"name":"report","arguments":{**early,"outcome":"done"}})
+        self.assertEqual((wrong["isError"],json.loads(wrong["content"][0]["text"])["error"]["message"]),
+                         (True,server.HINTS["invalid_outcome"]))
+        # Only a call that names no tool or breaks its schema is a protocol error.
+        call = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}
+        unknown = self.call("/mcp",call,self.model,remote=True)["error"]
+        self.assertEqual((unknown["code"],unknown["message"],unknown["data"]["message"]),
+                         (-32602,"unknown_action",server.HINTS["unknown_action"]))
+        self.worker("receive",{k:proof[k] for k in ("id","ticket")})
+        self.assertEqual(self.worker("report",early)["state"],"completed")
+        self.assertEqual(self.worker("report",{**early,"output":"y"},status=409)["error"]["code"],
+                         "stale_or_conflicting_result")
+
+    def test_a_wait_out_of_range_is_named(self):
+        import server
+        job = self.call("/v1/jobs",self.job,key="w",status=201)
+        for query in ("?wait=26","?wait=100","?wait=x","?other=1","?wait=1&wait=2"):
+            error = self.call("/v1/jobs/"+job["id"]+query,status=400)["error"]
+            self.assertEqual((error["code"],error["message"]),("invalid_wait",server.HINTS["invalid_wait"]))
+        self.assertEqual(self.call("/v1/jobs/"+job["id"]+"?wait=0")["id"],job["id"])
+
     def test_cli_to_mcp_and_stdio_back(self):
         env = {"MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}
         command = [sys.executable,"-B",str(Path(__file__).resolve().parents[1]/"client.py")]
@@ -296,7 +329,12 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.tool("workspace_read",request)["content"],"first")
         self.worker("workspace_write",{**request,"content":"no","create":True},status=403)
         self.worker("workspace_read",{**request,"ticket":"guess"},status=409)
-        self.worker("workspace_read",{**request,"path":"../owner.key"},status=422)
+        refused = self.worker("workspace_read",{**request,"path":"../owner.key"},status=422)["error"]
+        self.assertEqual((refused["code"],refused["reason"],refused["message"]),
+                         ("workspace_rejected","path_denied",REASONS["path_denied"]))
+        told = self.rpc("tools/call",{"name":"workspace_read","arguments":{**request,"path":"../owner.key"}})
+        self.assertEqual((told["isError"],json.loads(told["content"][0]["text"])["error"]["reason"]),
+                         (True,"path_denied"))
         self.call("/v1/jobs/"+proof["id"]+"/cancel",{})
         self.worker("workspace_read",request,status=409)
         self.assertEqual((folder/"notes.txt").read_text(),"first")

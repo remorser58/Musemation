@@ -20,6 +20,7 @@ import gadget
 from ledger import (ACTIVE_JOBS, FAILURE_SECONDS, FINAL, MODELS, OUTPUT_BYTES, PROMPT_BYTES,
                     REPLAY_SECONDS, TTL_SECONDS, VERSION, Ledger, Problem, require)
 import worker
+import workspace
 from workspace import Workspace
 
 LIMIT = 512 * 1024
@@ -66,7 +67,7 @@ HINTS = {
     "invalid_ttl": f"ttl_seconds must be a whole number from {TTL_SECONDS[0]} to {TTL_SECONDS[1]}.",
     "invalid_workspace": "workspace must be none, read or write.",
     "unknown_model": f"Use model {MODELS[0]}.",
-    "invalid_wait": "wait must be a whole number from 0 to 25 seconds.",
+    "invalid_wait": "The only query on this path is wait, a whole number from 0 to 25 seconds.",
     "not_found": "No such path on this listener. The owner API and the connector use different ports.",
     "post_only": "Use POST on this path.",
     "json_only": "Send Content-Type: application/json.",
@@ -82,32 +83,37 @@ HINTS = {
                     "DNS name given with --public-host.",
     "unsupported_protocol": "Use an MCP protocol version that the server's initialize reply accepts.",
     # The connector: reserve, receive, report and the file tools.
-    "inactive_transport": "The server delivers through its other transport, so this path is closed. "
-                          "Restart it with the transport you want.",
+    "inactive_transport": "The owner runs this server on its other transport. Stop: there is no work on "
+                          "this path.",
     "unknown_action": "Unknown tool. Read the tool list again.",
     "invalid_arguments": "A tool argument is missing, unknown or not a string where one is required. Read "
                          "the tool's schema.",
     "invalid_ticket": "Send id and ticket as the strings that reserve returned.",
-    "already_dispatched": "This job was already received. A job is handed over once. Report its result.",
+    "already_dispatched": "This job was already received, and a job is handed over once. If you hold its "
+                          "task, report the result. Otherwise stop.",
     "dispatch_paused": "Dispatch is paused. The owner checks the earlier job and resumes before work continues.",
     "invalid_outcome": "outcome must be completed, failed, uncertain, quota_exhausted or login_required.",
     "invalid_output": f"A completed report needs non-empty output of at most {OUTPUT_BYTES} UTF-8 bytes.",
     "output_not_allowed": "Send output only with the outcome completed.",
-    "stale_or_conflicting_result": "This job already has a different result. The first report stands.",
+    "stale_or_conflicting_result": "This job already has a different report. The first report stands.",
+    "not_received": "This job is reserved but not received. Call receive with the same id and ticket, then "
+                    "report.",
     "not_running": "File tools work only while the job is running: after receive and before report.",
     "workspace_denied": "This job was not granted file access.",
     "workspace_paused": "Dispatch is paused, so the file tools are closed. The owner resumes first.",
     "workspace_unavailable": "The project folder is missing or is no longer a folder. The owner restores it "
                              "or restarts the server with --workspace.",
-    "workspace_changed": "The server now serves another project folder or file permission than this job was "
-                         "granted. The job keeps no file access.",
+    "workspace_changed": "The server now serves another project folder than this job was granted. The job "
+                         "keeps no file access.",
     "workspace_rejected": "The file request was refused. Check the path and arguments against WORKSPACE.md.",
-    "workspace_io_uncertain": "A file operation failed part-way. Read the file again before writing to it.",
 }
 
 
 def error_body(status, code, detail=None, **extra):
     kind = ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
+    if code == "workspace_rejected" and detail in workspace.REASONS:
+        # The reason stays a word for programs. The message says what to do about it.
+        detail, extra = workspace.REASONS[detail], {"reason":detail, **extra}
     return {"error":{"code":code, "type":kind,
                      "message":detail or HINTS.get(code) or code.replace("_", " "), **extra}}
 
@@ -372,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/mcp":
             require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
                     "unsupported_protocol")
-            result = worker.rpc(db, model, data, observe=self.server.activity.observe)
+            result = worker.rpc(db, model, data, observe=self.server.activity.observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
         m = re.fullmatch(r"/work/(reserve|receive|report|workspace_(?:list|read|search|write))", self.path)
         require(m, "not_found", 404)
@@ -407,11 +413,11 @@ class Handler(BaseHTTPRequestHandler):
                     "billing_verification":"unavailable"})
             if path == "/v1/quota":
                 return self.send(200, db.quota())
-            m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})(?:\?wait=([0-9]{1,2}))?", path)
+            m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})(?:\?(.*))?", path)
             require(m, "not_found", 404)
-            wait = int(m.group(2) or 0)
-            require(wait <= 25, "invalid_wait")
-            return self.send(200, db.get(m.group(1), wait))
+            wait = re.fullmatch("wait=([0-9]{1,9})", m.group(2) or "wait=0")
+            require(wait and int(wait.group(1)) <= 25, "invalid_wait")
+            return self.send(200, db.get(m.group(1), int(wait.group(1))))
         if path in ("/v1/jobs", "/v1/chat/completions"):
             expected = self.header("X-Muse-Transport", None)
             require(expected is None or expected == db.routes["musemation"],

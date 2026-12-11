@@ -431,8 +431,6 @@ class Ledger:
                 return self.workspace.call(action, params)
             except ValueError as err:
                 raise Problem(422, "workspace_rejected", str(err)) from None
-            except OSError:
-                raise Problem(409, "workspace_io_uncertain") from None
 
     def finish(self, model, id, ticket, outcome, output=None, transport="connector"):
         require(outcome in OUTCOMES, "invalid_outcome")
@@ -446,6 +444,7 @@ class Ledger:
             self._expire(db, now)
             row = self._proof(db, model, transport, id, ticket)
             if row["state"] != "running":
+                require(row["state"] != "offered", "not_received", 409)
                 require(row["completion_hash"] == completion_hash, "stale_or_conflicting_result", 409)
                 return dict(id=id, state=outcome, replay=True)
             db.execute("""UPDATE jobs SET state=?,output=?,ended_at=?,completion_hash=? WHERE id=?""",

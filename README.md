@@ -152,7 +152,7 @@ Chat Completions의 텍스트 요청 예시입니다.
 
 일반 OpenAI 클라이언트가 기본으로 보내는 `temperature`, `max_tokens`, `stop`, `seed`, `user` 같은 조절값은 받되 적용하지 않습니다. 전체 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지 본문은 문자열 또는 `{"type":"text"}` 조각 배열을 받습니다. `stream_options.include_usage`를 보내도 사용량은 알 수 없어 내보내지 않습니다. 도구 호출과 JSON 응답 형식은 400 `tools_unsupported`, `response_format_unsupported`로 거절합니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
 
-오류는 `{"error":{"code":…,"type":…,"message":…}}` 형식입니다. 프로그램은 `code`로 분기하세요. `type`은 OpenAI 호환 분류이고 `message`는 다음에 할 일을 알려 줍니다. `python3 -B client.py status`는 버전, 한도, 멱등 처리 방식, 이번 실행의 작업자 접속 기록을 JSON 한 개로 출력합니다. 서버가 응답하지 않으면 종료 코드 1입니다.
+오류는 `{"error":{"code":…,"type":…,"message":…}}` 형식입니다. 프로그램은 `code`로 분기하세요. `type`은 OpenAI 호환 분류이고 `message`는 다음에 할 일을 알려 줍니다. 커넥터의 원격 MCP 도구가 거절되면 같은 JSON이 `isError` 결과의 본문으로 전달됩니다. 파일 도구가 거절한 경우 `code`는 `workspace_rejected`이고 구체적 사유는 `reason`에 있습니다. `python3 -B client.py status`는 버전, 한도, 멱등 처리 방식, 이번 실행의 작업자 접속 기록을 JSON 한 개로 출력합니다. 서버가 응답하지 않으면 종료 코드 1입니다.
 
 ### 일반 OpenAI 클라이언트 연결
 
