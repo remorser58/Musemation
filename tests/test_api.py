@@ -1,4 +1,5 @@
 """Use only ephemeral loopback ports, disposable keys and local synthetic answers."""
+import ast
 import concurrent.futures as cf
 import http.client
 import json
@@ -13,6 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import ledger
 from ledger import PROMPT_BYTES, VERSION, Ledger
 from server import Endpoint, device_once, keys
 
@@ -195,6 +197,30 @@ class APITests(unittest.TestCase):
         hello = client.MCP().handle({"jsonrpc":"2.0","id":1,"method":"initialize",
                                      "params":{"protocolVersion":"2025-11-25"}})
         self.assertEqual(hello["result"]["serverInfo"]["version"],VERSION)
+
+    def test_every_error_code_names_a_next_step(self):
+        # Read from the syntax tree: the code argument of each require, Problem and valid_text call.
+        import server
+        root, codes, computed = Path(server.__file__).parent, set(), set()
+        position = {"require":1, "Problem":1, "valid_text":2}
+        for path in sorted(root.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text())):
+                name = isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None))
+                if name not in position:
+                    continue
+                arg = node.args[position[name]] if len(node.args) > position[name] else None
+                if arg is None:
+                    codes.add("invalid_request" if name == "require" else None)
+                elif isinstance(arg, ast.Constant):
+                    codes.add(arg.value)
+                else:
+                    computed.add(ast.unparse(arg))
+        codes.discard(None)
+        self.assertGreater(len(codes), 50)
+        # Codes built at run time: the code a caller passes to valid_text, and the reason of a pause.
+        self.assertEqual(computed, {"code", "usage['paused']"})
+        codes |= set(ledger.PAUSES) | {"manual", "local_dispatch_cap"}
+        self.assertEqual(sorted(code for code in codes if code not in server.HINTS), [])
 
     def test_cli_to_mcp_and_stdio_back(self):
         env = {"MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}

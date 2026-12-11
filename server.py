@@ -57,6 +57,52 @@ HINTS = {
     "write_denied": "Writing needs --allow-write on the server, role worker and workspace write.",
     "stale_or_wrong_ticket": "Call reserve again. A ticket belongs to one job.",
     "muse_transport_changed": "The server now uses another transport than this request pinned. Submit again.",
+    # Requests: a field, a header or the transport.
+    "invalid_request": "A field is missing, unknown or of the wrong type. Compare the request with the README "
+                       "example for this path.",
+    "invalid_messages": "Send messages as a list of 1 to 128 items.",
+    "invalid_message_content": "Each message needs non-empty text content without NUL characters.",
+    "last_user_message_required": "The last message must have the role user.",
+    "invalid_ttl": f"ttl_seconds must be a whole number from {TTL_SECONDS[0]} to {TTL_SECONDS[1]}.",
+    "invalid_workspace": "workspace must be none, read or write.",
+    "unknown_model": f"Use model {MODELS[0]}.",
+    "invalid_wait": "wait must be a whole number from 0 to 25 seconds.",
+    "not_found": "No such path on this listener. The owner API and the connector use different ports.",
+    "post_only": "Use POST on this path.",
+    "json_only": "Send Content-Type: application/json.",
+    "length_required": "Send a Content-Length header.",
+    "oversize": "Send a non-empty body of at most 512 KiB.",
+    "truncated_request": "The body was shorter than its Content-Length. Nothing was accepted. Send it again.",
+    "malformed_json": "The body must be one JSON object without duplicate keys or non-finite numbers.",
+    "unsupported_encoding": "Send the body with Content-Length, not chunked.",
+    "duplicate_header": "A header this request depends on was sent more than once. Send it once.",
+    "browser_origin_forbidden": "Requests from a browser page are refused. Call the server from a local "
+                                "program or the registered connector, without an Origin header.",
+    "invalid_host": "Address the server as 127.0.0.1 with its port. The connector may also use the exact "
+                    "DNS name given with --public-host.",
+    "unsupported_protocol": "Use an MCP protocol version that the server's initialize reply accepts.",
+    # The connector: reserve, receive, report and the file tools.
+    "inactive_transport": "The server delivers through its other transport, so this path is closed. "
+                          "Restart it with the transport you want.",
+    "unknown_action": "Unknown tool. Read the tool list again.",
+    "invalid_arguments": "A tool argument is missing, unknown or not a string where one is required. Read "
+                         "the tool's schema.",
+    "invalid_ticket": "Send id and ticket as the strings that reserve returned.",
+    "already_dispatched": "This job was already received. A job is handed over once. Report its result.",
+    "dispatch_paused": "Dispatch is paused. The owner checks the earlier job and resumes before work continues.",
+    "invalid_outcome": "outcome must be completed, failed, uncertain, quota_exhausted or login_required.",
+    "invalid_output": f"A completed report needs non-empty output of at most {OUTPUT_BYTES} UTF-8 bytes.",
+    "output_not_allowed": "Send output only with the outcome completed.",
+    "stale_or_conflicting_result": "This job already has a different result. The first report stands.",
+    "not_running": "File tools work only while the job is running: after receive and before report.",
+    "workspace_denied": "This job was not granted file access.",
+    "workspace_paused": "Dispatch is paused, so the file tools are closed. The owner resumes first.",
+    "workspace_unavailable": "The project folder is missing or is no longer a folder. The owner restores it "
+                             "or restarts the server with --workspace.",
+    "workspace_changed": "The server now serves another project folder or file permission than this job was "
+                         "granted. The job keeps no file access.",
+    "workspace_rejected": "The file request was refused. Check the path and arguments against WORKSPACE.md.",
+    "workspace_io_uncertain": "A file operation failed part-way. Read the file again before writing to it.",
 }
 
 
