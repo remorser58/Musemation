@@ -66,7 +66,7 @@ def invoke(db, model, action, args):
     return db.finish(model, **args)
 
 
-def rpc(db, model, request):
+def rpc(db, model, request, *, observe=None):
     rid = request.get("id") if isinstance(request, dict) else None
 
     def error(code, msg):
@@ -87,6 +87,10 @@ def rpc(db, model, request):
         result = {"protocolVersion":version if version in VERSIONS else VERSIONS[0],
                   "capabilities":{"tools":{"listChanged":False}},
                   "serverInfo":{"name":model, "version":"0.2.0"}, "instructions":GUIDE}
+        if (observe is not None and version in VERSIONS
+                and isinstance(params.get("capabilities", {}), dict)
+                and isinstance(params.get("clientInfo", {}), dict)):
+            observe(method, result)
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -94,6 +98,8 @@ def rpc(db, model, request):
     elif method == "tools/call":
         try:
             value = invoke(db, model, params.get("name"), params.get("arguments", {}))
+            if observe is not None:
+                observe(params["name"], value)
             result = {"content":[{"type":"text", "text":json.dumps(value, ensure_ascii=False)}],
                       "isError":False}
         except Problem as exc:

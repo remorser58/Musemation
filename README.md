@@ -2,6 +2,34 @@
 
 Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받습니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Python 3.10 이상, macOS 또는 Linux용입니다.
 
+## 처음 연결할 때
+
+저장소 폴더에서 한 번 실행하고 터미널을 열어 두세요.
+
+```sh
+python3 -B connect.py --open
+```
+
+1. 소유자 키와 작업자 키, 작업 기록을 본인만 읽을 수 있는 폴더에 준비합니다. 기존 키를 재사용합니다. 설정만 만들려면 `--open` 대신 `--prepare`를 쓰세요.
+2. [개인 Muse](https://muse.ai/)에 로그인하세요. 계정 비밀번호와 인증 코드는 공식 로그인 화면에서만 입력하세요.
+3. [Muse 사용자 지정 커넥터](https://www.meta.com/en-gb/help/superintelligence/1687253048996149/)를 등록하거나 이미 페어링한 [Linux 기기](https://github.com/facebookincubator/muse-gadget-sdk/blob/main/linux/README.md)를 사용하세요. 커넥터에서는 Muse가 작업을 직접 가져가야 합니다.
+4. 다른 터미널에서 `python3 -B connect.py --check`를 실행하세요. 로컬 API, 이번 기동 이후 인증된 작업자 접속, 새 답변을 마지막으로 받은 시각을 각각 확인합니다. 시각은 UTC 기준입니다. 실제 로그인과 차감 출처는 앱에서 확인해야 합니다.
+
+`--open`은 기본 브라우저로 공식 계정 페이지를 엽니다. 서버는 전경에서만 동작합니다. 로그인이나 커넥터 등록을 대신하지 않으며 첫 설정만으로 추론 요청을 보내지 않습니다. Ctrl+C로 종료합니다.
+
+### 커넥터를 등록하는 경우
+
+이미 소유한 HTTPS 프록시가 있을 때 아래 예시의 도메인을 바꿔 실행하세요. 이전에 실행한 서버는 먼저 종료합니다.
+
+```sh
+python3 -B connect.py --host muse.example.com
+```
+
+- 본인 HTTPS 서버의 443 포트에서 **작업자 포트 8090만** 연결합니다. 로컬 소유자 포트 8089는 공개하지 마세요. [원격 커넥터 설정](#원격-커넥터-설정)의 프록시 조건을 확인하세요.
+- 등록 주소는 `https://muse.example.com/mcp`입니다. 앱에 따라 `~/.musemation/connector.openapi.json`의 JSON 경로도 사용할 수 있습니다. 인증에는 `~/.musemation/musemation.key`만 앱의 전용 보안 입력란에 사용하세요. 키를 프롬프트에 붙이지 마세요. 도메인 없이 실행하면 기존 명세를 보존하고 프록시 호스트를 활성화하지 않습니다.
+- OMP를 쓴다면 `~/.musemation/omp.json`에 생성된 항목을 현재 프로필의 `mcp.json`에 병합합니다. 현재 설정을 자동 변경하지 않습니다.
+- 키나 작업 기록이 누락되거나 미완료 작업이 있으면 중단합니다. 이전 작업을 확인할 때는 원래 실행 옵션으로 `server.py serve`를 사용하세요. 작업이 실제로 전달됐는지 확인하기 전에 새 키로 다시 요청하지 마세요.
+
 ## 개인용 앱과 기기 경로
 
 기본 전송은 개인용 Muse의 커넥터입니다. 로그인 토큰 추출, Muse Code 구독 키나 Meta Model API로의 자동 전환은 지원하지 않습니다. 계정에 이미 구매한 추가 토큰이 있으면 앱에서 사용할 수 있습니다. 실제 결제·차감 여부를 이 서버가 확인하거나 차단하지는 못합니다.
@@ -9,8 +37,10 @@ Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 �
 페어링된 공식 Linux 기기에서만 다음 방식으로 텍스트를 직접 요청할 수 있습니다. 본인 계정에서 개인적·비상업적 사용 조건과 SDK 사용 조건을 확인한 뒤 사용하세요. 기기 설치나 등록은 수행하지 않습니다.
 
 ```sh
-python3 -B server.py serve --muse-gadget "$(command -v musegadget)" --muse-cap 5
+python3 -B connect.py --muse-gadget "$(command -v musegadget)"
 ```
+
+기기는 공식 SDK 토큰과 휴대폰 앱을 통해 사전에 페어링해야 합니다. SDK에서 활성화된 기기 명령은 운영체제 계정의 권한을 이용할 수 있습니다. 권한을 제한한 전용 기기에서만 사용하세요.
 
 기기 모드는 작업마다 별도 대화를 열고 최대 600초 동안 한 번만 대기합니다. 기기 CLI의 인자에 입력이 나타나므로 단일 사용자 시스템에서만 사용하세요. 기기 연결 자체의 원격 명령 권한을 별도로 제한하세요. 기기 모드에서는 커넥터가 잠기며 폴더 접근을 요청할 수 없습니다. 진행 중인 커넥터 작업을 먼저 완료하거나 취소하고 전송 경로를 변경하세요. 이미 등록한 작업은 원래 경로에 고정됩니다. 재시작 시 미완료 기기 호출은 결과 불명으로 남겨 자동 중복 호출을 막습니다.
 
@@ -108,6 +138,8 @@ python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘
 ```json
 {"model":"musemation","role":"reviewer","prompt":"이 설계의 결함을 검토해 줘.","workspace":"none","ttl_seconds":3600}
 ```
+
+두 생성 경로에서 선택 헤더 `X-Muse-Transport`를 `connector` 또는 `gadget`으로 고정할 수 있습니다. 서버의 현재 전송 방식과 다르면 등록 전 HTTP 409 `muse_transport_changed`로 중단합니다.
 
 Chat Completions의 텍스트 요청 예시입니다.
 

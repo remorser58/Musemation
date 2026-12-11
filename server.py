@@ -75,12 +75,39 @@ def invalid_number(_):
     raise ValueError("invalid number")
 
 
+class ConnectionStatus:
+    """Observations for this run only. No credentials, job content or identity claims."""
+
+    def __init__(self, clock):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._worker = self._reply = None
+
+    def observe(self, action, result):
+        with self._lock:
+            self._worker = int(self._clock())
+            if (action == "report" and result.get("state") == "completed"
+                    and result.get("replay") is False):
+                self._reply = self._worker
+
+    def snapshot(self, transport):
+        with self._lock:
+            return {"transport":transport, "worker_seen_at":self._worker,
+                    "reply_seen_at":self._reply}
+
+
+def connection_status(store):
+    # The two listeners and the optional device loop share one in-memory ledger object.
+    return vars(store).setdefault("_connection_status", ConnectionStatus(store.clock))
+
+
 class Endpoint(ThreadingHTTPServer):
     request_queue_size = 32
     daemon_threads = True
 
     def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30):
         self.store, self.auth, self.owner = store, auth, owner
+        self.activity = connection_status(store)
         self.public_host, self.chat_wait = public_host, chat_wait
         self.slots = threading.BoundedSemaphore(32 if owner else 12)
         super().__init__(("127.0.0.1", port), Handler)
@@ -173,11 +200,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/mcp":
             require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
                     "unsupported_protocol")
-            result = worker.rpc(db, model, data)
+            result = worker.rpc(db, model, data, observe=self.server.activity.observe)
             return self.send(202 if result is None else 200, result)
         m = re.fullmatch(r"/work/(reserve|receive|report|workspace_(?:list|read|search|write))", self.path)
         require(m, "not_found", 404)
-        return self.send(200, worker.invoke(db, model, m.group(1), data))
+        result = worker.invoke(db, model, m.group(1), data)
+        self.server.activity.observe(m.group(1), result)
+        return self.send(200, result)
 
     def route_owner(self, data):
         db, path = self.server.store, self.path
@@ -187,6 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                     {"id":m, "object":"model", "created":0, "owned_by":"local"} for m in MODELS]})
             if path == "/v1/capabilities":
                 return self.send(200, {"transport":db.routes, "chat":"text_only",
+                    "connection":self.server.activity.snapshot(db.routes[MODELS[0]]),
                     "stream":"buffered_sse", "tools":False, "usage":False,
                     "chat_wait_seconds":self.server.chat_wait, "fallback":False,
                     "workspace":worker.workspace_mode(db), "quota_route":"provider_account_only",
@@ -198,6 +228,10 @@ class Handler(BaseHTTPRequestHandler):
             wait = int(m.group(2) or 0)
             require(wait <= 25, "invalid_wait")
             return self.send(200, db.get(m.group(1), wait))
+        if path in ("/v1/jobs", "/v1/chat/completions"):
+            expected = self.header("X-Muse-Transport", None)
+            require(expected is None or expected == db.routes["musemation"],
+                    "muse_transport_changed", 409)
         if path == "/v1/jobs":
             job, fresh = db.submit(self.header("Idempotency-Key"), data)
             return self.send(201 if fresh else 200, job)
@@ -259,7 +293,9 @@ def device_once(db, binary):
                 state, result = "uncertain", None
         except Exception:
             state, result = "uncertain", None
-    db.finish(model, job, ticket, state, result, "gadget")
+    receipt = db.finish(model, job, ticket, state, result, "gadget")
+    if state == "completed":
+        connection_status(db).observe("report", receipt)
     return True
 
 
@@ -269,6 +305,11 @@ def run(args, home):
         ws = Workspace(args.workspace, allow_write=args.allow_write) if args.workspace else None
         db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws,
                     caps={"musemation":args.muse_cap})
+        if getattr(args, "require_idle", False):
+            with db.tx(read_only=True) as conn:
+                if conn.execute("SELECT 1 FROM jobs WHERE state IN "
+                                "('queued','offered','running') LIMIT 1").fetchone():
+                    raise SystemExit("미완료 작업이 있어 자동 시작하지 않습니다.")
         owner = stack.enter_context(Endpoint(args.port, db, {"owner":auth["owner"]}, True,
                                              chat_wait=args.chat_wait))
         connector = stack.enter_context(Endpoint(args.worker_port, db, {m:auth[m] for m in MODELS},
@@ -298,6 +339,8 @@ def main():
     cmds = parser.add_subparsers(dest="command", required=True)
     cmds.add_parser("init", help="Create two local keys and the job ledger once.")
     serve = cmds.add_parser("serve", help="Run both local listeners in the foreground.")
+    serve.add_argument("--require-idle", action="store_true",
+                       help="Refuse startup if the ledger has unfinished jobs.")
     serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))
     serve.add_argument("--worker-port", type=int, default=8090)
     serve.add_argument("--workspace", help="Absolute project directory for explicitly scoped jobs.")
