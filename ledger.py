@@ -262,7 +262,7 @@ class Ledger:
                     "AND transport='connector'").fetchone():
                 raise RuntimeError("Finish or cancel the active Muse connector job before switching.")
             if db.execute("SELECT 1 FROM jobs WHERE state='running' AND transport='gadget'").fetchone():
-                db.execute("UPDATE hold SET reason='uncertain' WHERE model='musemation'")
+                self._route_hold(db, "musemation", "uncertain")
                 db.execute("""UPDATE jobs SET state='uncertain',ended_at=?,ticket=NULL
                               WHERE state='running' AND transport='gadget'""", (int(self.clock()),))
 
@@ -296,6 +296,12 @@ class Ledger:
     def worker_accounts(self, model):
         return self.accounts if self.routes[model] == "connector" else (DEFAULT_ACCOUNT,)
 
+    def exec_writes_project(self, model):
+        # A multi-account shell may leave a descendant behind. Keep the shared checkout writable
+        # only through synchronous file operations, which recheck the running account and ticket.
+        return (self.workspace is not None and self.workspace.allow_exec and self.routes[model] == "connector"
+                and len(self.worker_accounts(model)) == 1)
+
     @staticmethod
     def _enable_account_controls(db):
         if db.execute("PRAGMA user_version").fetchone()[0] == 2:
@@ -312,12 +318,27 @@ class Ledger:
                    "ON CONFLICT(account) DO UPDATE SET reason=excluded.reason WHERE excluded.reason<>'manual'",
                    (account, reason))
 
+    def _route_hold(self, db, model, reason):
+        """Set an operator or transport hold without overwriting the sole v2 worker's stop."""
+        if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+            current = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+            if current in PAUSES:
+                # A legacy uncertain record can also describe the route. Preserve the stop for default
+                # when a new route hold would otherwise replace that evidence.
+                self._enable_account_controls(db)
+                self._hold_account(db, DEFAULT_ACCOUNT, current)
+        db.execute("UPDATE hold SET reason=? WHERE model=? "
+                   "AND (reason IS NULL OR reason<>'manual' OR ?='manual')", (reason, model, reason))
+
     def _worker_hold(self, db, model, account, reason):
         if db.execute("PRAGMA user_version").fetchone()[0] == 2:
-            # Keep this release's single-worker stop visible to an older server and its route resume.
-            db.execute("UPDATE hold SET reason=? WHERE model=?", (reason, model))
-        else:
-            self._hold_account(db, account, reason)
+            current = db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0]
+            if current not in ("manual", "uncertain"):
+                # Only one hold: old servers can still read and resume the default worker.
+                db.execute("UPDATE hold SET reason=? WHERE model=?", (reason, model))
+                return
+            self._enable_account_controls(db)  # the existing route hold must survive this worker report
+        self._hold_account(db, account, reason)
 
     def _accounts(self, db, model, now):
         since = now - WINDOW
@@ -384,7 +405,10 @@ class Ledger:
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
-            db.execute("UPDATE hold SET reason=? WHERE model=?", ("manual" if pause else None, model))
+            if pause:
+                self._route_hold(db, model, "manual")
+            else:
+                db.execute("UPDATE hold SET reason=NULL WHERE model=?", (model,))
             return self._usage(db, model, now, self._accounts(db, model, now))
 
     def submit(self, key, data):
@@ -586,6 +610,9 @@ class Ledger:
             if self.profile is not None:
                 instructions = (self.profile.text + "\n\n# Assignment\n\n" + INTRO[row["role"]] + " "
                                 + self.profile.assignment(mode, reach))
+            if mode == "exec" and not self.exec_writes_project(model):
+                instructions += (" The shared project is read-only to shell commands. Use $TMPDIR for build "
+                                 "outputs, and workspace_edit or workspace_write to publish project changes.")
             return dict(id=id, deadline=row["deadline"], role=row["role"], workspace=mode,
                         instructions=instructions, input=row["prompt"])
 
@@ -603,6 +630,10 @@ class Ledger:
         except OSError:
             raise Problem(409, "workspace_unavailable") from None
         require(stat.S_ISDIR(st.st_mode), "workspace_unavailable", 409)
+        if access == "exec" and not self.exec_writes_project(model):
+            # A restart with only one account must not widen this job's command grant. Old
+            # readers also refuse this binding; legacy single-account digests stay the same.
+            return digest([ws.root, st.st_dev, st.st_ino, "scratch_writes"])
         return digest([ws.root, st.st_dev, st.st_ino])
 
     def _check_binding(self, row):
@@ -710,6 +741,7 @@ class Ledger:
                 params = {k:v for k,v in args.items() if k not in ("id", "ticket")}
                 try:
                     plan = self.workspace.plan(params, row["deadline"] - now)
+                    plan["project_writes"] = self.exec_writes_project(model)
                 except ValueError as err:
                     raise Problem(422, "workspace_rejected", str(err)) from None
                 run = db.execute("INSERT INTO runs(job,started_at,command,cwd,timeout) VALUES(?,?,?,?,?)",

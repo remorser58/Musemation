@@ -2,6 +2,7 @@
 All keys, requests, replies and project files in these tests are disposable."""
 import concurrent.futures as cf
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -169,6 +170,65 @@ class AccountLedgerTests(unittest.TestCase):
         self.assertIsNone(pool.accounts_view()["data"][0]["paused"])
         self.assertEqual(pool.accounts_view()["data"][0]["dispatches_5h"], 1)
 
+    def test_manual_route_and_worker_stops_survive_in_either_order_and_resume_separately(self):
+        for first in ("manual", "worker"):
+            for reason in ("login_required", "quota_exhausted", "uncertain"):
+                with self.subTest(first=first, reason=reason):
+                    path = self.home / (first + reason)
+                    store = Ledger(path, create=True, clock=lambda:self.now)
+                    if MODEL == "duetomation":
+                        store.set_plan_consent(True)
+                    job = store.submit("run", self.task)[0]["id"]
+                    queued = store.submit("later", self.task)[0]["id"]
+                    ticket = store.offer(MODEL)["ticket"]
+                    store.accept(MODEL, job, ticket)
+                    if first == "manual":
+                        store.control(MODEL, True)
+                    else:
+                        store.finish(MODEL, job, ticket, reason)
+                    with store.tx(read_only=True) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+                    if first == "manual":
+                        store.finish(MODEL, job, ticket, reason)
+                    else:
+                        store.control(MODEL, True)
+                    with store.tx(read_only=True) as db:
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+                    pooled = Ledger(path, accounts=POOL, clock=lambda:self.now)
+                    self.assertEqual(pooled.offer(MODEL, account="red"), {"available":False, "reason":"manual"})
+                    self.assertEqual(pooled.accounts_view()["data"][0]["paused"], reason)
+                    if first == "manual":
+                        pooled.control(MODEL, False)
+                        self.assertEqual(pooled.offer(MODEL)["reason"], reason)
+                        self.assertEqual(pooled.offer(MODEL, account="red")["id"], queued)
+                        pooled.account_control(DEFAULT_ACCOUNT, False)
+                    else:
+                        pooled.account_control(DEFAULT_ACCOUNT, False)
+                        self.assertEqual(pooled.offer(MODEL)["reason"], "manual")
+                        pooled.control(MODEL, False)
+                        self.assertEqual(pooled.offer(MODEL)["id"], queued)
+
+    def test_recovery_route_hold_keeps_earlier_manual_pause_after_gadget_restart_or_consent_revocation(self):
+        gadget = MODEL == "musemation"
+        store = Ledger(self.home / "recovery", create=True, **({"gadget":True} if gadget else {}))
+        if not gadget:
+            store.set_plan_consent(True)
+        job = store.submit("run", self.task)[0]["id"]
+        transport = "gadget" if gadget else "connector"
+        ticket = store.offer(MODEL, transport)["ticket"]
+        store.accept(MODEL, job, ticket, transport)
+        store.control(MODEL, True)
+        if gadget:
+            store.recover_gadget()
+        else:
+            store.set_plan_consent(False)
+            store.set_plan_consent(True)
+        self.assertEqual(store.quota()[MODEL]["paused"], "manual")
+        pooled = Ledger(store.path, accounts=POOL)
+        self.assertEqual(pooled.offer(MODEL, account="blue")["reason"], "manual")
+        pooled.control(MODEL, False)
+        self.assertIsNone(pooled.quota()[MODEL]["paused"])
+
     def test_pause_during_skill_read_fences_return_and_wrong_key_never_opens_the_file(self):
         self.db.submit("read", {**self.task, "account":"red"})
         args = self.reserve("red")
@@ -187,6 +247,23 @@ class AccountLedgerTests(unittest.TestCase):
         self.assertEqual(self.db.finish(MODEL, *args, "quota_exhausted", account="red")["state"],
                          "quota_exhausted")
         self.assertEqual(self.db.offer(MODEL, account="red")["reason"], "quota_exhausted")
+
+    def test_restart_with_a_single_worker_cannot_widen_a_pooled_command_grant(self):
+        project = self.home / "writable"
+        project.mkdir()
+        with patch("workspace.confinement", return_value=True):
+            workspace = Workspace(str(project), allow_write=True, allow_exec=True)
+        self.addCleanup(workspace.close)
+        self.db = self.open(workspace=workspace)
+        job, _ = self.db.submit("before-restart", {**self.task, "account":DEFAULT_ACCOUNT, "workspace":"exec"})
+        self.db = self.open(accounts=(DEFAULT_ACCOUNT,), workspace=workspace)
+        uid, ticket = self.reserve(DEFAULT_ACCOUNT)
+        self.assertEqual(uid, job["id"])
+        with self.assertRaisesRegex(Problem, "workspace changed"):
+            self.db.accept(MODEL, uid, ticket)
+        self.db = self.open(workspace=workspace)
+        received = self.db.accept(MODEL, uid, ticket)
+        self.assertIn("shared project is read-only", received["instructions"])
 
     def test_finished_job_fences_new_writers_until_its_command_has_stopped(self):
         # Hold the command just before it returns, after the job is reported to the owner.
@@ -348,17 +425,79 @@ class AccountAPITests(APIHarness):
         self.submit_to("red", "red-exec", "exec")
         self.submit_to("blue", "blue-exec", "exec")
         red = self.proof("red")
-        self.worker("receive", red, "account.red")
-        command = 'echo private > "$HOME/marker" && echo private > "$TMPDIR/marker" && echo shared > note'
+        task = self.worker("receive", red, "account.red")
+        self.assertIn("shared project is read-only to shell commands", task["instructions"])
+        self.assertFalse(self.call("/v1/capabilities")["exec"]["project_writes"])
+        command = 'echo private > "$HOME/marker" && echo private > "$TMPDIR/marker"'
         self.worker("workspace_exec", {**red, "command":command}, "account.blue", status=409)
         result = self.worker("workspace_exec", {**red, "command":command}, "account.red")
         self.assertEqual(result["exit_code"], 0)
+        denied = self.worker("workspace_exec", {**red, "command":"printf draft > note.txt"}, "account.red")
+        self.assertNotEqual(denied["exit_code"], 0)
+        self.assertFalse((project / "note.txt").exists())
+        self.worker("workspace_write", {**red, "path":"note.txt", "content":"shared\n", "create":True}, "account.red")
         self.worker("report", {**red, "outcome":"completed", "output":"done"}, "account.red")
         blue = self.proof("blue")
         self.worker("receive", blue, "account.blue")
-        inspect = 'test ! -e "$HOME/marker" && test ! -e "$TMPDIR/marker" && cat note'
+        inspect = 'test ! -e "$HOME/marker" && test ! -e "$TMPDIR/marker" && cat note.txt'
         result = self.worker("workspace_exec", {**blue, "command":inspect}, "account.blue")
         self.assertEqual((result["exit_code"], result["output"]), (0, "shared\n"))
+
+
+class CommandScratchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.project = self.home / "Project"
+        self.project.mkdir(mode=0o700)
+        self.inner = self.project / "temp"
+        self.inner.mkdir(mode=0o700)
+        self.outside = self.home / "owner-temp"
+        self.outside.mkdir(mode=0o700)
+        (self.project / "notes.txt").write_text("project text\n")
+
+    def check_private_scratch(self, host_tmp):
+        env = {"TMPDIR":str(host_tmp), "TEMP":str(self.outside), "TMP":str(self.outside)}
+        with patch.dict(os.environ, env), patch("tempfile.tempdir", str(host_tmp)), \
+                patch("workspace.confinement", return_value=True):
+            workspace = Workspace(str(self.project), allow_write=True, allow_exec=True)
+            self.addCleanup(workspace.close)
+            scratch = Path(workspace._scratch_folder())
+            self.assertTrue(scratch.parent.samefile(self.outside))
+            self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+            (scratch / "home" / "notes.txt").write_text("account draft\n")
+            (scratch / "tmp" / "draft.txt").write_text("account draft\n")
+            reader = Workspace(str(self.project))
+            self.assertEqual([row["path"] for row in reader.call("workspace_list", {})["entries"]],
+                             ["notes.txt", "temp"])
+            self.assertEqual(reader.call("workspace_list", {"path":"temp"})["entries"], [])
+            self.assertEqual(reader.call("workspace_search", {"query":"account draft"})["matches"], [])
+            self.assertEqual(reader.call("workspace_read", {"path":"notes.txt"})["content"], "project text\n")
+            workspace.close()
+            self.assertFalse(scratch.exists())
+
+    def test_project_and_nested_host_temp_do_not_contain_another_accounts_command_scratch(self):
+        for target in (self.project, self.inner):
+            with self.subTest(target=target.name):
+                self.check_private_scratch(target)
+
+    def test_case_alias_of_project_temp_is_the_same_directory(self):
+        alias = self.home / "PROJECT" / "TEMP"
+        if not alias.exists() or not alias.samefile(self.inner):
+            self.skipTest("requires a case-insensitive filesystem")
+        self.check_private_scratch(alias)
+
+    def test_unavailable_external_temp_fails_before_creating_scratch(self):
+        env = {"TMPDIR":str(self.inner), "TEMP":str(self.inner), "TMP":str(self.inner)}
+        access = os.access
+        def writable(path, mode):
+            return Path(path).is_relative_to(self.project) and access(path, mode)
+        with patch.dict(os.environ, env), patch("workspace.confinement", return_value=True), \
+                patch("workspace.os.access", side_effect=writable):
+            with self.assertRaisesRegex(ValueError, "exec_scratch_unavailable"):
+                Workspace(str(self.project), allow_write=True, allow_exec=True)
+        self.assertEqual(list(self.inner.iterdir()), [])
 
 
 class AccountKeyTests(unittest.TestCase):

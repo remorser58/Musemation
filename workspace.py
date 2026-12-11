@@ -123,6 +123,7 @@ REASONS = {
     "invalid_command": f"command must be non-empty text of at most {MAX_COMMAND} UTF-8 bytes without control "
                        "characters other than line feeds and tabs.",
     "invalid_timeout": f"timeout_seconds must be a whole number from {EXEC_SECONDS[0]} to {EXEC_SECONDS[1]}.",
+    "exec_scratch_unavailable": "Set TMPDIR to a writable owner-only directory outside the project.",
     "exec_failed": "The command could not be started. Nothing ran.",
 }
 
@@ -683,8 +684,8 @@ def _quoted(path):
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def profile(root, scratch, home, *, sockets=False, network=False, readable=(), protect=()):
-    """Rules for one command: read the system and the project, write the project and a scratch folder."""
+def profile(root, scratch, home, *, sockets=False, network=False, readable=(), protect=(), project_writes=True):
+    """Build the process sandbox. Every descendant inherits the same project write policy."""
     def paths(*items):
         return " ".join(f"(subpath {_quoted(item)})" for item in items)
     ancestors = set()
@@ -716,7 +717,7 @@ def profile(root, scratch, home, *, sockets=False, network=False, readable=(), p
         f'(literal "/dev/random") (literal "/dev/urandom") (literal "/dev/dtracehelper") (literal "/dev/stdin") {devices})',
         "(allow file-read-metadata " + " ".join(f"(literal {_quoted(p)})" for p in sorted(ancestors)) + ")",
         f"(allow file-read* {paths(root, scratch, *readable)})",
-        f"(allow file-write* {paths(root, scratch)})",
+        f"(allow file-write* {paths(root, scratch) if project_writes else paths(scratch)})",
         f"(allow file-write-data {devices})",
         '(allow file-ioctl (literal "/dev/null") (literal "/dev/zero"))',
         # Git runs what a .git folder or file configures, later and outside this sandbox, at any depth.
@@ -828,6 +829,7 @@ class Workspace:
         self.readable, self.protect, self.links = [], [], {}
         if allow_exec:
             _require(confinement(), "exec_unavailable")
+            self._scratch_parent()  # Do not advertise exec when private command storage is unavailable.
             for path in readable:
                 _require(type(path) is str and os.path.isabs(path) and os.path.isdir(path), "invalid_exec_read")
                 self.readable.append(os.path.realpath(path))
@@ -936,10 +938,34 @@ class Workspace:
             pass  # the working directory exists inside the project
         return {"command": command, "cwd": "/".join(parts) or ".", "timeout": max(1, min(seconds, budget))}
 
+    def _scratch_parent(self):
+        """Find a trusted temporary location outside the project before creating anything there."""
+        candidates = (os.getenv("TMPDIR"), os.getenv("TEMP"), os.getenv("TMP"), "/tmp", "/var/tmp")
+        for candidate in candidates:
+            if not candidate or not os.path.isabs(candidate):
+                continue
+            try:
+                path = os.path.realpath(candidate, strict=True)
+                info = os.stat(path)
+                # A private directory, or a system-owned sticky temp with a private mkdtemp child.
+                trusted = ((info.st_uid == os.getuid() and not info.st_mode & 0o077)
+                           or (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))
+                if not trusted or not stat.S_ISDIR(info.st_mode) or not os.access(path, os.W_OK | os.X_OK):
+                    continue
+                ancestor = path
+                while _identity(os.stat(ancestor)) != self._anchor:
+                    parent = os.path.dirname(ancestor)
+                    if parent == ancestor:
+                        return path
+                    ancestor = parent
+            except (OSError, ValueError):
+                continue
+        raise ValueError("exec_scratch_unavailable")
+
     def _scratch_folder(self):
         with _SCOPE:
             if self._scratch is None:
-                scratch = os.path.realpath(tempfile.mkdtemp(prefix="workspace-exec-"))
+                scratch = tempfile.mkdtemp(prefix="workspace-exec-", dir=self._scratch_parent())
                 try:
                     for name in ("home", "tmp"):
                         os.mkdir(os.path.join(scratch, name), 0o700)
@@ -974,7 +1000,8 @@ class Workspace:
                "LANG": "en_US.UTF-8", "TERM": "dumb", "SHELL": "/bin/sh", "NO_COLOR": "1",
                "USER": name, "LOGNAME": name, **({"SDKROOT": sdk} if sdk else {})}
         rules = profile(self.root, scratch, os.path.realpath(os.path.expanduser("~")), sockets=self.sockets,
-                        network=self.network, readable=self.readable, protect=self.protect)
+                        network=self.network, readable=self.readable, protect=self.protect,
+                        project_writes=plan.get("project_writes", True))
         cwd = self.root if plan["cwd"] == "." else os.path.join(self.root, *plan["cwd"].split("/"))
         started = time.monotonic()
         try:

@@ -116,8 +116,8 @@ HINTS = {
     "workspace_paused": "Dispatch is paused, so the workspace tools are closed. The owner resumes first.",
     "workspace_unavailable": "The project folder is missing or is no longer a folder. The owner restores it "
                              "or restarts the server with --workspace.",
-    "workspace_changed": "The server now serves another project folder than this job was granted. The job "
-                         "keeps no file access.",
+    "workspace_changed": "The project folder or the command write policy changed. Restore the original "
+                         "settings to finish this job, or submit a new authorized job.",
     "workspace_rejected": "The request was refused. Check the path and arguments against WORKSPACE.md.",
     "skill_not_found": "No such skill or file. Use a name from the profile's skill list and a path the "
                        "skill links to, relative to its folder.",
@@ -473,6 +473,7 @@ class Handler(BaseHTTPRequestHandler):
                     "workspace":worker.workspace_mode(db),
                     "omp_profile":db.profile.summary() if db.profile else None,
                     "exec":{"enabled":worker.workspace_mode(db) == "exec", "confinement":"sandbox-exec",
+                            "project_writes":db.exec_writes_project(MODELS[0]),
                             "network":"+".join(kind for kind, on in (
                                 ("internet", db.workspace and db.workspace.network),
                                 ("local_sockets", db.workspace and db.workspace.sockets)) if on) or "none",
