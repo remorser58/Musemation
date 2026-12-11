@@ -370,6 +370,8 @@ def main():
         root = Path(args.workspace)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             parser.error("Choose an existing absolute project directory without a symlink.")
+        if os.path.realpath(root) != os.path.normpath(root):
+            parser.error("Pass the resolved path without symlinked folders: " + os.path.realpath(root))
         forbidden = (home.resolve(), Path(__file__).resolve().parent)
         if any(root.resolve() == p or root.resolve() in p.parents or p in root.resolve().parents
                for p in forbidden):

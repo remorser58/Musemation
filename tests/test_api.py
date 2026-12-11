@@ -21,7 +21,8 @@ class APITests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        self.home = Path(td.name)
+        # macOS links /var to /private/var. Workspace roots must be resolved paths.
+        self.home = Path(td.name).resolve()
         self.auth = keys(self.home, True)
         self.db = Ledger(self.home / "store", create=True)
         self.model = "musemation"

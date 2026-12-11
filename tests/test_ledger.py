@@ -1,5 +1,6 @@
 import concurrent.futures as cf
 import tempfile
+import threading
 from pathlib import Path
 import unittest
 
@@ -213,3 +214,26 @@ class LedgerTests(unittest.TestCase):
         os.link(self.path,self.path.with_suffix(".linked"))
         with self.assertRaises(RuntimeError):
             self.db.quota()
+
+    def test_waiting_reader_wakes_on_the_finishing_commit(self):
+        job = self.submit()
+        _, ticket = self.reserve()
+        self.db.accept(self.model, job, ticket)
+        # With a 60 second slice only the commit notification can end the wait before join.
+        self.db.WAIT_SLICE = 60
+        entered = threading.Event()
+        original = self.db._changed.wait
+
+        def waiting(timeout=None):
+            entered.set()
+            return original(timeout)
+
+        self.db._changed.wait = waiting
+        result = {}
+        reader = threading.Thread(target=lambda: result.update(self.db.get(job, 25)), daemon=True)
+        reader.start()
+        self.assertTrue(entered.wait(5))
+        self.db.finish(self.model, job, ticket, "completed", "답변")
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual((result["state"], result["output"]), ("completed", "답변"))

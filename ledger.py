@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -63,8 +64,13 @@ def public(row):
 
 
 class Ledger:
+    # Upper bound of one wait for a job change. Writers in other processes cannot notify.
+    WAIT_SLICE = 1.0
+
     def __init__(self, path, *, gadget=False, caps=None, clock=time.time, create=False, workspace=None):
         self.workspace = workspace
+        self._changed = threading.Condition()
+        self._version = 0
         self.path, self.clock = Path(path).absolute(), clock
         if create:
             self.path.touch(0o600, exist_ok=False)
@@ -125,6 +131,14 @@ class Ledger:
             db.commit()
         finally:
             db.close()  # closes and rolls back on error
+        if not read_only:
+            self._committed()
+
+    def _committed(self):
+        # Every state transition commits through a write transaction. Waiting readers wake here.
+        with self._changed:
+            self._version += 1
+            self._changed.notify_all()
 
     def _expire(self, db, now):
         # A reservation carries no payload. Only this pre-delivery step may be retried.
@@ -220,6 +234,8 @@ class Ledger:
     def get(self, job_id, wait=0):
         until = time.monotonic() + wait
         while True:
+            with self._changed:
+                seen = self._version
             # Readers stay out of the write queue until a state transition is due.
             with self.tx(read_only=True) as db:
                 row = self._row(db, job_id)
@@ -227,6 +243,8 @@ class Ledger:
                 due = row["state"] not in FINAL and (
                     row["deadline"] <= now or
                     (row["state"] == "offered" and row["offer_until"] <= now))
+                next_due = (min(row["deadline"], row["offer_until"]) if row["state"] == "offered"
+                            else row["deadline"])
                 item = public(row)
             if due:
                 with self.tx() as db:
@@ -235,7 +253,11 @@ class Ledger:
             delay = until - time.monotonic()
             if item["state"] in FINAL or delay <= 0:
                 return item
-            time.sleep(min(.25, delay))
+            # A commit after the read above ends the wait at once. The bounded slice still
+            # observes a deadline that falls due and a writer in another process.
+            with self._changed:
+                if self._version == seen:
+                    self._changed.wait(min(delay, self.WAIT_SLICE, max(.01, next_due - self.clock() + .01)))
 
     def cancel(self, job_id):
         with self.tx() as db:

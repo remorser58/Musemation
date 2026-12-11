@@ -128,7 +128,7 @@ python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘
 |---|---|
 | `GET /models`, `GET /capabilities`, `GET /quota` | 로컬 설정 및 배정 상태를 확인합니다. 실계정 연결을 보증하지 않습니다. |
 | `POST /jobs` | 모델과 입력을 전달합니다. 기본 역할은 worker, 파일 접근은 none, 기한은 3600초입니다. |
-| `GET /jobs/{id}?wait=20` | 대기 인자를 생략하면 즉시 조회합니다. |
+| `GET /jobs/{id}?wait=20` | 대기 인자를 생략하면 즉시 조회합니다. 대기 중에 작업이 끝나면 남은 시간과 관계없이 바로 응답합니다. |
 | `POST /jobs/{id}/cancel` | 빈 JSON 객체로 취소합니다. |
 | `POST /chat/completions` | 전체 텍스트 이력의 마지막 user 메시지에 답합니다. 파일 권한은 없습니다. |
 | `POST /quota/musemation/pause`, `POST /quota/musemation/resume` | 빈 JSON 객체로 배정을 중지하거나 재개합니다. 종료된 작업은 재전송하지 않습니다. |
