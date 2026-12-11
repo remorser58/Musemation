@@ -33,8 +33,7 @@ MAX_DEPTH = 8
 # Where a command finds a skill: its folder is linked under this folder of the command's home, with
 # the / of a qualified name written as :, so no alias lies inside another.
 COMMAND_SKILLS = ".skills"
-# Staging files older than this belong to a build that stopped; newer ones may be another build's.
-STALE_SECONDS = 3600
+# A build's private staging file. One left by a build that stopped is harmless: setup ignores the name.
 STAGING = (".omp-profile-", ".tmp")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})?")
 _SEPARATORS = "._ -()"
@@ -186,15 +185,16 @@ def front_matter(text):
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         return {}
-    fields, key = {}, None
+    fields, key, block = {}, None, False
     for line in lines[1:]:
         if line.strip() == "---":
             break
         match = re.match(r"([A-Za-z][A-Za-z0-9_-]*):(.*)$", line)
         if match and not line[:1].isspace():
             key, value = match.group(1), match.group(2).strip()
-            fields[key] = "" if re.fullmatch(r"[>|][+-]?(\s+#.*)?", value) else _scalar(value)
-        elif key is not None and line.strip() and not line.lstrip().startswith("#"):
+            block = bool(re.fullmatch(r"[>|][+-]?(\s+#.*)?", value))
+            fields[key] = "" if block else _scalar(value)
+        elif key is not None and line.strip() and (block or not line.lstrip().startswith("#")):
             fields[key] = (fields[key] + " " + line.strip()).strip()
     return {k: " ".join(v.split()) for k, v in fields.items()}
 
@@ -282,19 +282,31 @@ def render(superkit, model, bun=None):
     return result
 
 
+def _servable(skills, path):
+    """Whether skill_read would serve this skill://<name>/<member> path."""
+    name, _, member = path.partition("/")
+    if name not in skills:
+        return False
+    try:
+        Profile({"skills": {name: skills[name]}, "roots": [], "text": ""}).read(name, member)
+    except (LookupError, ValueError):
+        return False
+    return True
+
+
 def compose(rendered, skills):
-    """The profile text: the preset as OMP wraps it for a subagent, then this connector's parts."""
+    """The profile text: the preset as OMP wraps it for a subagent, then this connector's parts, and
+    the decision procedures that skill_read would not serve."""
     parts = [f"<omp-model-preset>\n{rendered['opening']}{rendered['prompt']}{rendered['scope']}\n</omp-model-preset>"]
-    decisions = [(path, rule) for path, rule in rendered.get("decisions", [])
-                 if path.split("/", 1)[0] in skills
-                 and os.path.isfile(os.path.join(skills[path.split("/", 1)[0]]["dir"], path.split("/", 1)[1]))]
+    decisions = [(path, rule) for path, rule in rendered.get("decisions", []) if _servable(skills, path)]
+    unserved = [path for path, _ in rendered.get("decisions", []) if not _servable(skills, path)]
     if decisions:
         parts.append("<omp-decision-skills>\n" + DECISIONS + "\n" +
                      "\n".join(f"- skill://{path}: {rule}" for path, rule in decisions) + "\n</omp-decision-skills>")
     parts.append(TOOL_MAP)
     listed = [f"- {name}: {skill['description']}" for name, skill in skills.items() if skill["listed"]]
     parts.append(SKILLS + "\n<skills>\n" + "\n".join(listed) + "\n</skills>")
-    return "\n\n".join(parts), [path for path, _ in decisions]
+    return "\n\n".join(parts), [path for path, _ in decisions], unserved
 
 
 def _commit(path):
@@ -319,8 +331,9 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     superkit = os.path.realpath(os.path.expanduser(superkit))
     resolved, seen = [], set()
     for root in roots:
-        given = os.path.abspath(os.path.expanduser(root))
-        path = os.path.realpath(given)
+        given = os.path.expanduser(root)
+        path = os.path.realpath(given)  # links first, then .., as the shell would reach it
+        given = given if os.path.isabs(given) and ".." not in given.split("/") else path
         if not os.path.isdir(path):
             raise ProfileError(f"{path} is not a folder. Pass existing skill folders with --skills.")
         identity = tuple(_identity(os.stat(path)))
@@ -331,24 +344,21 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
         resolved.append({"path": path, "as": given, "id": list(identity)})
     rendered = render(superkit, model, bun)
     skills, skipped = scan([root["path"] for root in resolved])
-    text, decisions = compose(rendered, skills)
+    text, decisions, unserved = compose(rendered, skills)
     data = {"version": VERSION, "model": model, "preset": rendered["name"],
             "superkit": {"path": superkit, "commit": _commit(superkit)}, "roots": resolved,
             "skills": {name: {"dir": s["dir"], "id": s["id"], "listed": s["listed"]} for name, s in skills.items()},
-            "decisions": decisions, "decisions_missing": rendered.get("missing", []),
+            "decisions": decisions, "decisions_missing": rendered.get("missing", []) + unserved,
             "built_at": int(clock()), "text": text}
     data["sha256"] = _digest(data)
     raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(raw) > PROFILE_BYTES:
         raise ProfileError(f"The profile would be {len(raw)} bytes, over {PROFILE_BYTES}. Choose fewer skills.")
-    changed = [root["path"] for root in resolved if _folder_identity(root["path"]) != root["id"]]
+    folders = [(root["path"], root["id"]) for root in resolved] + [(s["dir"], s["id"]) for s in skills.values()]
+    changed = [path for path, identity in folders if _folder_identity(path) != identity]
     if changed:
-        raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed) + ". Build again.")
-    for name in os.listdir(home):
-        stale = os.path.join(home, name)
-        if (name.startswith(STAGING[0]) and name.endswith(STAGING[1])
-                and os.lstat(stale).st_mtime < clock() - STALE_SECONDS):
-            os.unlink(stale)  # left by a build that stopped
+        raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed[:5]) +
+                           ". Build again.")
     fd, temp = tempfile.mkstemp(dir=home, prefix=STAGING[0], suffix=STAGING[1])  # private, one per build
     try:
         with os.fdopen(fd, "wb") as fp:
@@ -372,6 +382,24 @@ def _folder_identity(path):
         return _identity(os.fstat(fd))
     finally:
         os.close(fd)
+
+
+def _ancestry(path):
+    """The identities of a folder and of every folder above it, as the file system sees them."""
+    chain, path = [], os.path.realpath(path)
+    while True:
+        chain.append(tuple(_identity(os.stat(path))))
+        parent = os.path.dirname(path)
+        if parent == path:
+            return chain
+        path = parent
+
+
+def overlaps(project, roots):
+    """Whether the project lies in a skill root or holds one, by folder identity, so that another
+    spelling of the same folder on a case-insensitive volume is the same folder."""
+    above = _ancestry(project)
+    return any(above[0] in _ancestry(root) or tuple(_identity(os.stat(root))) in above for root in roots)
 
 
 def _member(name):

@@ -665,8 +665,10 @@ def _link(base, parts, target):
                 pass
             try:
                 child = os.open(part, _DIR, dir_fd=fd)
-            except OSError:
-                return
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    return  # a link or a file is in the way: this alias is left out
+                raise
             os.close(fd)
             fd = child
         try:
@@ -842,9 +844,11 @@ class Workspace:
     def reach(self):
         """What a command's network reaches, said for the worker."""
         return {(False, False): "have no network",
-                (True, False): "may reach other hosts on the internet, but not this machine's own services",
+                (True, False): "may reach other hosts, on the internet and on the local network, but not "
+                               "this machine's own services",
                 (False, True): "may use this machine's local ports, but no other host",
-                (True, True): "may reach other hosts on the internet and this machine's local ports"}[
+                (True, True): "may reach other hosts, on the internet and on the local network, and this "
+                              "machine's local ports"}[
                     (self.network, self.sockets)]
 
     @property

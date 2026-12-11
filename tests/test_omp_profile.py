@@ -79,6 +79,8 @@ class Base(unittest.TestCase):
         skill(shipped / "programming", "programming", '"Strict practice."', hidden=True,
               files={"references/pre-edit.md": "# Pre-edit\n"})
         skill(shipped / "refactor", "refactor", "Shipped refactor.", hidden=True)
+        skill(shipped / "review-work", "review-work", "Review.", hidden=True,
+              files={"references/change-risk.md": "# Change risk\n"})
         self.agents = self.temp / ".agents" / "skills"
         search = self.agents / "insane-search"
         skill(search, "insane-search", ">\n  Reach blocked sites\n  by every method.",
@@ -112,14 +114,14 @@ class ProfileTests(Base):
     def test_front_matter_folds_blocks_and_unquotes_values(self):
         meta = omp_profile.front_matter('---\nname: x\ndescription: >\n  one\n  two\nquoted: "a \\"b\\"" # note\n'
                                         "single: 'it''s'\ndisable-model-invocation: true # owner-only\n"
-                                        "# a comment line\n---\nbody: no\n")
+                                        "# a comment line\nusage: |\n  # Heading in a block\n  text\n---\nbody: no\n")
         self.assertEqual(meta, {"name": "x", "description": "one two", "quoted": 'a "b"', "single": "it's",
-                                "disable-model-invocation": "true"})
+                                "disable-model-invocation": "true", "usage": "# Heading in a block text"})
         self.assertEqual(omp_profile.front_matter("no front matter"), {})
 
     def test_a_taken_name_is_prefixed_and_a_hidden_skill_stays_readable(self):
         skills, skipped = omp_profile.scan(self.roots)
-        self.assertEqual(list(skills), ["programming", "refactor", "insane-search", "agents/refactor"])
+        self.assertEqual(list(skills), ["programming", "refactor", "review-work", "insane-search", "agents/refactor"])
         self.assertEqual([name for name, s in skills.items() if s["listed"]], ["insane-search", "agents/refactor"])
         self.assertEqual(skills["insane-search"]["description"], "Reach blocked sites by every method.")
         self.assertEqual(sorted((Path(folder).name, why.split(";")[0]) for folder, why in skipped),
@@ -139,11 +141,11 @@ class ProfileTests(Base):
                                         "## Delegated execution\n</omp-model-preset>\n\n<omp-decision-skills>\n"))
         # A procedure is offered only when its skill can be read.
         self.assertIn("- skill://programming/references/pre-edit.md: Before editing source.", text)
-        self.assertNotIn("change-risk", text)
+        self.assertIn("- skill://review-work/references/change-risk.md: Before a wire change.", text)
         self.assertIn("<skills>\n- insane-search: Reach blocked sites by every method.\n"
                       "- agents/refactor: Agents refactor.\n</skills>", text)
         self.assertEqual((built.summary()["skills"], built.summary()["decisions"]),
-                         (2, ["programming/references/pre-edit.md"]))
+                         (2, ["review-work/references/change-risk.md", "programming/references/pre-edit.md"]))
         original = path.read_text()
 
         def stored(value, mode=0o600):
@@ -215,6 +217,13 @@ class ProfileTests(Base):
                               bun=str(self.temp / "no-bun"))
         with self.assertRaisesRegex(ProfileError, "named twice"):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots * 2)
+        # An owner's path through a link and up again means where the link leads, then up.
+        (self.temp / "away" / "deep").mkdir(parents=True)
+        os.symlink(self.temp / "away" / "deep", self.temp / "hop")
+        with mock.patch.object(omp_profile, "render", return_value=RENDERED), \
+                self.assertRaisesRegex(ProfileError, "is not a folder"):
+            omp_profile.build(str(self.home), str(self.kit), "known-model",
+                              [*self.roots, str(self.temp / "hop" / ".." / ".agents")])
         variant = self.agents.parent / "SKILLS"
         if variant.is_dir():  # a case-insensitive volume: the same folder by another spelling
             with self.assertRaisesRegex(ProfileError, "named twice"):
@@ -223,17 +232,17 @@ class ProfileTests(Base):
             self.built({**RENDERED, "prompt": "x" * omp_profile.PROFILE_BYTES})
         self.assertEqual(omp_profile.load(str(self.home)).summary(), built.summary())
         self.assertEqual([p.name for p in self.home.iterdir()], [omp_profile.FILE])
-        # A build that stopped long ago left its staging file; one that may still run keeps its own.
-        old, recent = self.home / ".omp-profile-old.tmp", self.home / ".omp-profile-new.tmp"
-        for path in (old, recent):
-            path.write_text("partial")
-        os.utime(old, (1, 1))
-        # A procedure whose file is gone is not offered; one the renderer missed is kept on record.
-        (self.kit / "skills/programming/references/pre-edit.md").unlink()
-        rebuilt = self.built({**RENDERED, "missing": ["change-risk"]})
-        self.assertEqual(sorted(p.name for p in self.home.iterdir()), sorted([omp_profile.FILE, recent.name]))
+        # A build that stopped left its staging file: another build never touches it (it may be live).
+        stopped = self.home / ".omp-profile-stopped.tmp"
+        stopped.write_text("partial")
+        # A procedure skill_read would not serve is not offered, and is on record with the one the
+        # renderer missed.
+        (self.kit / "skills/programming/references/pre-edit.md").write_bytes(b"\x00")
+        rebuilt = self.built({**RENDERED, "missing": ["decision-skills router"]})
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), sorted([omp_profile.FILE, stopped.name]))
         self.assertEqual((rebuilt.summary()["decisions"], rebuilt.summary()["decisions_missing"]),
-                         ([], ["change-risk"]))
+                         (["review-work/references/change-risk.md"],
+                          ["decision-skills router", "programming/references/pre-edit.md"]))
 
     @unittest.skipUnless(HAS_BUN, "needs bun")
     def test_the_superkits_own_code_renders_its_preset(self):
@@ -438,6 +447,8 @@ class ServedTests(Base):
                 proof = self.reserved(f"exec-{case}-{profiled is None}", "exec")
                 task = self.work("receive", proof)
                 self.assertIn(said, task["instructions"])
+                # An open network is not contradicted by a ban on external services.
+                self.assertEqual("external service" in task["instructions"], profiled is None and not network)
                 if network and not sockets and profiled:
                     # A skill's folder is at the path the profile names, inside the command's home.
                     run = self.work("workspace_exec", {**proof, "command": "head -2 ~/.skills/insane-search/SKILL.md"})
@@ -489,6 +500,34 @@ class CommandTests(Base):
                                "--port", "45671", "--worker-port", "45672")
         self.assertEqual(overlap.returncode, 1)
         self.assertIn("apart from the project folder", overlap.stderr)
+        roots = [str(self.kit / "skills"), str(self.agents)]
+        self.assertTrue(omp_profile.overlaps(str(self.kit), roots))                    # holds a root
+        self.assertTrue(omp_profile.overlaps(str(self.agents / "insane-search"), roots))  # inside one
+        self.assertFalse(omp_profile.overlaps(str(self.home), roots))
+        spelled = str(self.kit).upper()
+        if os.path.isdir(spelled):  # a case-insensitive volume: the same folder by another spelling
+            self.assertTrue(omp_profile.overlaps(spelled, roots))
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "needs this repository's history")
+    def test_the_earlier_digests_are_those_releases_specs(self):
+        found = set()
+        for commit in ("origin/main", "HEAD"):
+            log = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", commit, "--", "config.py"],
+                                 capture_output=True, text=True)
+            for revision in log.stdout.split():
+                folder = self.temp / revision
+                folder.mkdir(exist_ok=True)
+                archive = subprocess.run(["git", "-C", str(ROOT), "archive", revision], capture_output=True)
+                subprocess.run(["tar", "-x", "-C", str(folder)], input=archive.stdout, check=True)
+                spec = subprocess.run([sys.executable, "-B", "-I", "-c",
+                                       "import json,sys;sys.path.insert(0,'.');import config;"
+                                       "print(json.dumps(config.connector('connector.example.com')))"],
+                                      cwd=folder, capture_output=True, text=True)
+                if spec.returncode == 0:
+                    form = json.loads(spec.stdout)
+                    if form["info"]["version"] in ("0.2.0", "0.3.0"):
+                        found.add(connect.hashlib.sha256(connect.canonical(form, "HOST").encode()).hexdigest())
+        self.assertLessEqual(set(connect.EARLIER), found)
 
     def test_a_spec_an_earlier_release_generated_is_replaced_and_keeps_its_host(self):
         current = config.connector("connector.example.com")

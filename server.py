@@ -538,9 +538,7 @@ def run(args, home):
                 profile = omp_profile.load(str(home))
             except omp_profile.ProfileError as exc:
                 raise SystemExit(str(exc)) from None
-            project = os.path.realpath(args.workspace) if args.workspace else None
-            if project and any(root == project or root.startswith(project + "/") or project.startswith(root + "/")
-                               for root in profile.roots):
+            if args.workspace and omp_profile.overlaps(args.workspace, profile.roots):
                 # Commands write in the project. Skills they could change are not the owner's any more.
                 raise SystemExit("Keep the skill folders apart from the project folder: commands there could "
                                  "change the skills that later assignments follow. Choose other folders.")
@@ -603,6 +601,7 @@ def profile_command(args, home):
             shipped = [os.path.join(kit, "skills")] if os.path.isdir(os.path.join(kit, "skills")) else []
             extra = [p for p in args.skills if os.path.realpath(os.path.expanduser(p)) not in shipped]
             built, skipped, missing = omp_profile.build(str(home), kit, args.model, shipped + extra)
+            # A procedure the superkit names but the skills cannot serve is in missing too.
             for folder, why in skipped:
                 print("skipped", folder + ":", why, file=sys.stderr)
             for rule in missing:
