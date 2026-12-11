@@ -147,8 +147,8 @@ python3 -B connect.py --host muse.example.com --omp-profile
 - `--model`은 프리셋을 고를 OMP 모델 id입니다. superkit에는 Muse 전용 프리셋이 없습니다. 이 기기의 OMP 기본 모델을 쓰면 메인 세션과 같은 작업 방식이 됩니다. superkit에 그 모델의 프리셋이 없으면 빌드가 멈춥니다.
 - 스킬은 superkit의 `skills` 폴더를 먼저 읽고 `--skills` 폴더를 그 뒤에 읽습니다. 이름이 겹친 뒤쪽 스킬은 OMP처럼 `agents/refactor` 형태가 됩니다. `disable-model-invocation`이 켜진 스킬은 목록에서 빠지지만, 결정 절차처럼 경로로는 읽을 수 있습니다.
 - `serve --omp-profile` 또는 `connect.py --omp-profile`로 켭니다. `receive`의 `instructions`는 프로필 전문과 이번 작업의 권한 안내가 됩니다. MCP `initialize` 안내와 도구 목록에는 `skill_read`가 들어갑니다. `GET /v1/capabilities`의 `omp_profile`에서 모델, 프리셋, SHA-256, 스킬 수를 봅니다.
-- `skill_read`는 받은 작업이 실행 중일 때만 동작합니다. 스킬 폴더 안의 텍스트 파일만 읽고, 32 KiB가 넘는 파일은 `workspace_read`처럼 나눠 읽습니다. 숨김 이름, `secret`·`credential` 이름, 폴더 밖을 가리키는 링크는 `skill_rejected`로 거부합니다.
-- superkit이나 스킬을 바꾸면 다시 빌드하고 서버를 재시작하세요. 서버는 시작할 때 프로필의 SHA-256과 스킬 폴더를 확인합니다. 바뀌었거나 없으면 시작하지 않습니다.
+- `skill_read`는 받은 작업이 실행 중일 때만 동작합니다. 스킬 폴더 안의 텍스트 파일만 읽고, 32 KiB가 넘는 파일은 `workspace_read`처럼 나눠 읽습니다. `./resources/template.html`처럼 스킬이 쓰는 상대 경로를 그대로 받습니다. 스킬 안의 링크는 어디를 가리키든 거부합니다. 숨김 이름, `secret`·`credential` 이름, 텍스트가 아닌 파일도 `skill_rejected`로 거부합니다.
+- 스킬 파일의 내용은 읽을 때마다 지금 파일에서 읽습니다. 스킬을 더하거나 빼거나, 이름·설명을 바꾸거나, superkit을 갱신했다면 다시 빌드하고 서버를 재시작하세요. 서버는 시작할 때 프로필 파일 전체의 SHA-256, 그리고 루트와 스킬 폴더가 빌드 때 그 폴더인지(장치와 inode)를 확인합니다. 하나라도 다르면 시작하지 않습니다. 실행 중에 바뀐 스킬 폴더는 `skill_changed`로 거부합니다.
 - SUPER 목표와 오케스트레이션 정책은 넣지 않습니다. OMP도 그 정책을 메인 세션에만 줍니다. Muse는 리드 세션이 맡긴 작업 하나를 하는 서브에이전트입니다.
 - OMP의 `task`, `todo`, `eval`, 브라우저, 웹 도구는 커넥터에 없습니다. 스킬이 그런 도구를 요구하면 Muse는 자체 기능을 쓰거나, 하지 못한 일을 보고에 적습니다. 프로필을 켜면 Muse의 자체 검색·읽기 기능 사용을 허용합니다. 로그인, 결제, 게시, 메시지 전송은 계속 금지합니다.
 
@@ -160,8 +160,8 @@ python3 -B server.py serve --public-host muse.example.com --omp-profile \
 python3 -B client.py submit musemation 'insane-search로 이 글을 읽고 요약해 줘: https://example.com/post' --key read-01 --workspace exec
 ```
 
-- `--exec-network`는 명령이 외부 호스트에 접속하게 합니다. 그러면 명령이 읽을 수 있는 파일(프로젝트, 스킬 폴더, `--exec-read` 폴더)을 밖으로 보낼 수 있습니다. 자격 증명이 없는 작업 사본에서만 켜세요. 기본은 꺼져 있습니다.
-- 프로필을 켠 서버에서는 스킬 폴더가 명령의 읽기 범위에 들어갑니다. 그래서 스킬의 스크립트를 실행할 수 있습니다. 패키지는 프로젝트 안이나 `TMPDIR`이 가리키는 임시 폴더에만 설치됩니다(`pip install --target "$TMPDIR/py" curl_cffi`).
+- `--exec-network`는 명령이 다른 호스트에 접속하게 합니다. 이 기기의 루프백과 Unix 소켓은 계속 막힙니다. 명령이 읽을 수 있는 파일(프로젝트, 스킬 폴더, `--exec-read` 폴더)은 밖으로 보낼 수 있게 됩니다. 자격 증명이 없는 작업 사본에서만 켜세요. 기본은 꺼져 있습니다.
+- 프로필을 켠 서버에서는 스킬 폴더가 명령의 읽기 범위에 들어갑니다. 명령 안에서 `~/.skills/<이름>`이 그 스킬 폴더입니다. 홈 아래의 스킬 폴더는 `~/.agents/skills`처럼 원래 경로로도 닿습니다. 그래서 스킬에 적힌 명령을 그대로 실행할 수 있습니다. 패키지는 프로젝트 안이나 `TMPDIR`이 가리키는 임시 폴더에만 설치됩니다(`pip install --target "$TMPDIR/py" curl_cffi`).
 
 ## 소유자 HTTP API
 

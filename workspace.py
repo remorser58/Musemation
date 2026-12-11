@@ -699,13 +699,18 @@ def profile(root, scratch, home, *, sockets=False, network=False, readable=(), p
     ]
     if protect:
         rules += [f"(deny file-read* {paths(*protect)})", f"(deny file-write* {paths(*protect)})"]
+    if network:
+        # Other hosts. Not this machine's loopback, where local services answer without a key, and no
+        # Unix socket but the resolver's. The system's TLS checks ask this one agent.
+        rules += ['(allow network-outbound (remote ip "*:*"))',
+                  '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+                  '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
+                  '(deny network-outbound (remote ip "localhost:*"))']
     if sockets:
+        # After the network rules: a later rule wins, so this opens the loopback they close.
         rules += ['(allow network-bind (local ip "localhost:*"))',
                   '(allow network-inbound (local ip "localhost:*"))',
                   '(allow network-outbound (remote ip "localhost:*"))']
-    if network:
-        # Any host. The system's TLS checks ask this one agent; no other service is looked up.
-        rules += ["(allow network-outbound)", '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))']
     return "\n".join(rules) + "\n"
 
 
@@ -778,7 +783,7 @@ def idle(done, left):
 
 class Workspace:
     def __init__(self, root: str, allow_write=False, allow_exec=False, *, sockets=False, network=False,
-                 readable=(), protect=()):
+                 readable=(), protect=(), links=None):
         _require(type(root) is str and os.path.isabs(root) and not root.startswith("//")
                  and "\x00" not in root and ".." not in root.split("/"), "invalid_workspace_root")
         _require(all(type(flag) is bool for flag in (allow_write, allow_exec, sockets, network)))
@@ -794,7 +799,7 @@ class Workspace:
         except (OSError, UnicodeError):
             raise ValueError("invalid_workspace_root") from None
         self._scratch = None
-        self.readable, self.protect = [], []
+        self.readable, self.protect, self.links = [], [], {}
         if allow_exec:
             _require(confinement(), "exec_unavailable")
             for path in readable:
@@ -803,6 +808,20 @@ class Workspace:
             for path in protect:
                 _require(type(path) is str and os.path.isabs(path) and os.path.isdir(path), "invalid_exec_read")
                 self.protect.append(os.path.realpath(path))
+            # Folders the command's home links to, by their path below it. Made once, before any command.
+            for name, target in (links or {}).items():
+                _require(type(name) is str and type(target) is str and not name.startswith("/")
+                         and all(part and part not in (".", "..") for part in name.split("/"))
+                         and os.path.isabs(target) and os.path.isdir(target), "invalid_exec_read")
+                self.links[name] = os.path.realpath(target)
+
+    def reach(self):
+        """What a command's network reaches, said for the worker."""
+        return {(False, False): "have no network",
+                (True, False): "may reach other hosts on the internet, but not this machine's own services",
+                (False, True): "may use this machine's local ports, but no other host",
+                (True, True): "may reach other hosts on the internet and this machine's local ports"}[
+                    (self.network, self.sockets)]
 
     @property
     def grant(self):
@@ -895,6 +914,12 @@ class Workspace:
                 self._scratch = os.path.realpath(tempfile.mkdtemp(prefix="workspace-exec-"))
                 for name in ("home", "tmp"):
                     os.mkdir(os.path.join(self._scratch, name), 0o700)
+                # Only now, while no command has run: later the server must not follow what one left here.
+                for name, target in self.links.items():
+                    path = os.path.join(self._scratch, "home", *name.split("/"))
+                    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                    if not os.path.lexists(path):
+                        os.symlink(target, path)
             return self._scratch
 
     def run(self, plan: dict, guard=idle, wake=lambda: None) -> dict:

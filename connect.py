@@ -73,8 +73,10 @@ def verify_file(path):
         raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
 
 
-def fragment_update(path, data, *, preserve=False):
-    """Validate both files before writing either. Only generated values may change."""
+def fragment_update(path, data, *, preserve=False, alternates=()):
+    """Validate both files before writing either. Only generated values may change: the host, the
+    version, and the parts of the other profile mode (alternates: the other forms this version
+    makes). preserve keeps the saved host."""
     if not os.path.lexists(path):
         return True, None
     verify_file(path)
@@ -83,6 +85,15 @@ def fragment_update(path, data, *, preserve=False):
             raise ValueError
         raw = path.read_bytes()
         old = client.decode(raw)
+        forms = [data]
+        if path.name != "omp.json":
+            url = old["servers"][0]["url"]
+            if not url.startswith("https://") or not valid_host(url[8:]):
+                raise ValueError
+            forms += list(alternates)
+            if preserve:
+                for form in forms:
+                    form["servers"][0]["url"] = url
         if old == data:
             return False, raw
         if path.name == "omp.json":
@@ -93,13 +104,11 @@ def fragment_update(path, data, *, preserve=False):
                 raise ValueError
             env.update(data["mcpServers"][MODEL]["env"])
         else:
-            url = old["servers"][0]["url"]
-            if not url.startswith("https://") or not valid_host(url[8:]):
-                raise ValueError
             old["servers"][0]["url"] = data["servers"][0]["url"]
-        if json.dumps(old, sort_keys=True) != json.dumps(data, sort_keys=True):
+            old["info"]["version"] = data["info"]["version"]
+        if json.dumps(old, sort_keys=True) not in {json.dumps(form, sort_keys=True) for form in forms}:
             raise ValueError
-        return not preserve, raw
+        return True, raw
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise SystemExit(f"{path.name}이 변경되었거나 잘못된 형식입니다. 원본을 보존하고 중지합니다.") from None
 
@@ -146,14 +155,16 @@ def prepare(home, host, profiled=False):
                 raise SystemExit("미완료 작업이 있어 중지합니다. 기존 작업의 상태를 먼저 확인하세요.")
         omp = home / "omp.json", config.omp()
         spec = home / "connector.openapi.json", config.connector(host or "connector.example.com", skills=profiled)
+        other = config.connector(host or "connector.example.com", skills=not profiled)
         change_omp, old_omp = fragment_update(*omp)
-        change_spec, old_spec = fragment_update(*spec, preserve=host is None)
+        change_spec, old_spec = fragment_update(*spec, preserve=host is None, alternates=[other])
         if change_omp:
             publish(*omp, old_omp)
         if change_spec:
             publish(*spec, old_spec)
         if host is None and old_spec is not None:
-            print("기존 커넥터 명세를 보존했습니다. 저장된 호스트는 이번 실행에 적용하지 않습니다.", spec[0])
+            print("기존 커넥터 명세를 보존했습니다." if not change_spec else "저장된 호스트로 커넥터 명세를 갱신했습니다.",
+                  "저장된 호스트는 이번 실행에 적용하지 않습니다.", spec[0])
         elif host is not None:
             print("커넥터 명세", spec[0])
         else:

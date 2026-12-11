@@ -544,8 +544,9 @@ def run(args, home):
                 # Commands never read or change the server's own keys and ledger.
                 ws = Workspace(args.workspace, allow_write=args.allow_write, allow_exec=args.allow_exec,
                                sockets=args.exec_sockets, network=args.exec_network,
-                               # Commands may run the scripts of the profile's skills.
-                               readable=[*args.exec_read, *(profile.roots if profile else ())],
+                               # Commands may run the scripts of the profile's skills, by the paths they use.
+                               readable=[*args.exec_read, *(profile.folders() if profile else ())],
+                               links=profile.links(str(Path.home().resolve())) if profile else None,
                                protect=[str(home.resolve()), *args.exec_deny])
             except ValueError as exc:
                 raise SystemExit(workspace.REASONS.get(str(exc), str(exc))) from None
@@ -595,9 +596,12 @@ def profile_command(args, home):
             kit = os.path.realpath(os.path.expanduser(args.superkit))
             shipped = [os.path.join(kit, "skills")] if os.path.isdir(os.path.join(kit, "skills")) else []
             extra = [p for p in args.skills if os.path.realpath(os.path.expanduser(p)) not in shipped]
-            built, skipped = omp_profile.build(str(home), kit, args.model, shipped + extra)
+            built, skipped, missing = omp_profile.build(str(home), kit, args.model, shipped + extra)
             for folder, why in skipped:
                 print("skipped", folder + ":", why, file=sys.stderr)
+            for rule in missing:
+                print(f"warning: the superkit's {rule} decision procedure could not be read; the profile "
+                      "goes without it. Update Musemation and Duetomation for this superkit.", file=sys.stderr)
             print(json.dumps({**built.summary(), "roots":built.roots}, ensure_ascii=False))
             return
         loaded = omp_profile.load(str(home))

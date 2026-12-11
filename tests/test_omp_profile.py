@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -81,7 +82,11 @@ class Base(unittest.TestCase):
         search = self.agents / "insane-search"
         skill(search, "insane-search", ">\n  Reach blocked sites\n  by every method.",
               files={"references/fallback.md": "line\n" * 10000, "references/data.bin": "x",
-                     "secrets.md": "s", ".hidden.md": "h"})
+                     "secrets.md": "s", ".hidden.md": "h", "references/nul.md": "a\x00b\n",
+                     "notes.credentials/x.md": "c", "참고/메모.md": "메모\n",
+                     "resources/template.html": "<html></html>\n"})
+        os.symlink(".hidden.md", search / "link.md")
+        os.symlink("references", search / "refs")
         (search / "references/latin1.md").write_bytes(b"caf\xe9\n")
         put(self.temp / "outside.md", "outside")
         os.symlink(self.temp / "outside.md", search / "references/escape.md")
@@ -89,16 +94,17 @@ class Base(unittest.TestCase):
         skill(self.agents / "Bad Name", "Bad Name", "Not a name.")
         self.roots = [str(shipped), str(self.agents)]
 
-    def built(self):
-        with mock.patch.object(omp_profile, "render", return_value=RENDERED):
-            return omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots)
+    def built(self, rendered=RENDERED):
+        with mock.patch.object(omp_profile, "render", return_value=rendered):
+            return omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots)[0]
 
 
 class ProfileTests(Base):
     def test_front_matter_folds_blocks_and_unquotes_values(self):
-        meta = omp_profile.front_matter('---\nname: x\ndescription: >\n  one\n  two\nquoted: "a \\"b\\""\n'
-                                        "single: 'it''s'\n---\nbody: no\n")
-        self.assertEqual(meta, {"name": "x", "description": "one two", "quoted": 'a "b"', "single": "it's"})
+        meta = omp_profile.front_matter('---\nname: x\ndescription: >\n  one\n  two\nquoted: "a \\"b\\"" # note\n'
+                                        "single: 'it''s'\ndisable-model-invocation: true # owner-only\n---\nbody: no\n")
+        self.assertEqual(meta, {"name": "x", "description": "one two", "quoted": 'a "b"', "single": "it's",
+                                "disable-model-invocation": "true"})
         self.assertEqual(omp_profile.front_matter("no front matter"), {})
 
     def test_a_taken_name_is_prefixed_and_a_hidden_skill_stays_readable(self):
@@ -109,7 +115,7 @@ class ProfileTests(Base):
         self.assertEqual([Path(folder).name for folder, _ in skipped], ["Bad Name"])
 
     def test_the_profile_is_stored_privately_and_a_changed_one_is_refused(self):
-        built, _ = self.built()
+        built = self.built()
         path = self.home / omp_profile.FILE
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         text = omp_profile.load(str(self.home)).text
@@ -121,28 +127,40 @@ class ProfileTests(Base):
         self.assertNotIn("change-risk", text)
         self.assertIn("<skills>\n- insane-search: Reach blocked sites by every method.\n"
                       "- agents/refactor: Agents refactor.\n</skills>", text)
-        self.assertEqual(built.summary()["skills"], 2)
+        self.assertEqual((built.summary()["skills"], built.summary()["decisions"]),
+                         (2, ["programming/references/pre-edit.md"]))
         original = path.read_text()
 
         def stored(value, mode=0o600):
             path.write_text(value)
             path.chmod(mode)
-        stored(original.replace("PRESET", "PRESET!", 1))
+        # The digest covers every field: a granted folder cannot be swapped by editing the file.
+        for change in (original.replace("PRESET", "PRESET!", 1),
+                       original.replace(str(self.agents / "refactor"), str(self.temp), 1)):
+            stored(change)
+            with self.assertRaisesRegex(ProfileError, "changed"):
+                omp_profile.load(str(self.home))
+        stored(original.replace('"roots"', '"routes"', 1))
         with self.assertRaisesRegex(ProfileError, "changed"):
             omp_profile.load(str(self.home))
         stored(original, 0o644)
         with self.assertRaisesRegex(ProfileError, "private"):
             omp_profile.load(str(self.home))
         stored(original)
+        # A folder replaced under the same name is not the folder that was built.
+        os.rename(self.agents / "refactor", self.temp / "moved")
+        shutil.copytree(self.temp / "moved", self.agents / "refactor")
+        with self.assertRaisesRegex(ProfileError, "replaced"):
+            omp_profile.load(str(self.home))
         shutil.rmtree(self.agents / "refactor")
-        with self.assertRaisesRegex(ProfileError, "agents/refactor"):
+        with self.assertRaisesRegex(ProfileError, "replaced"):
             omp_profile.load(str(self.home))
         path.unlink()
         with self.assertRaisesRegex(ProfileError, "omp-profile build"):
             omp_profile.load(str(self.home))
 
     def test_skill_files_are_read_inside_their_folder_only(self):
-        built, _ = self.built()
+        built = self.built()
         first = built.read("insane-search")
         self.assertEqual((first["name"], first["path"]), ("insane-search", "SKILL.md"))
         self.assertIn("# insane-search", first["content"])
@@ -151,28 +169,47 @@ class ProfileTests(Base):
         rest = built.read("insane-search", "references/fallback.md", part["end_line"] + 1)
         self.assertEqual((rest["end_line"], rest["truncated"], rest["sha256"]), (10000, False, part["sha256"]))
         self.assertEqual(built.read("programming", "references/pre-edit.md")["content"], "# Pre-edit\n")
-        for path in ("references/escape.md", "../refactor/SKILL.md", "secrets.md", ".hidden.md",
+        # Relative links as skills write them, and names in any script.
+        self.assertEqual(built.read("insane-search", "./resources/template.html")["path"], "resources/template.html")
+        self.assertEqual(built.read("insane-search", "참고/메모.md")["content"], "메모\n")
+        for path in ("references/escape.md", "link.md", "refs/fallback.md", "notes.credentials/x.md",
+                     "../refactor/SKILL.md", "secrets.md", ".hidden.md",
                      "references/data.bin", "/etc/hosts.md", "references//x.md", ""):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_path_denied"):
                 built.read("insane-search", path)
-        with self.assertRaisesRegex(ValueError, "skill_not_text"):
-            built.read("insane-search", "references/latin1.md")
-        for name, path in (("nope", "SKILL.md"), ("insane-search", "references/missing.md")):
-            with self.subTest(name=name), self.assertRaises(LookupError):
+        for path in ("references/latin1.md", "references/nul.md"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_not_text"):
+                built.read("insane-search", path)
+        for name, path in (("nope", "SKILL.md"), ("insane-search", "references/missing.md"),
+                           ("insane-search", "SKILL.md/overview.md")):
+            with self.subTest(name=name, path=path), self.assertRaises(LookupError):
                 built.read(name, path)
+        # A skill folder replaced after the build is not read.
+        os.rename(self.agents / "insane-search", self.temp / "old")
+        shutil.copytree(self.temp / "old", self.agents / "insane-search", symlinks=True)
+        with self.assertRaisesRegex(ValueError, "skill_changed"):
+            built.read("insane-search")
 
     def test_a_build_that_cannot_render_keeps_the_stored_profile(self):
-        built, _ = self.built()
+        built = self.built()
         with self.assertRaisesRegex(ProfileError, "bun could not render"):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots,
                               bun=str(self.temp / "no-bun"))
         with self.assertRaisesRegex(ProfileError, "named twice"):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots * 2)
+        variant = self.agents.parent / "SKILLS"
+        if variant.is_dir():  # a case-insensitive volume: the same folder by another spelling
+            with self.assertRaisesRegex(ProfileError, "named twice"):
+                omp_profile.build(str(self.home), str(self.kit), "known-model", [*self.roots, str(variant)])
+        with self.assertRaisesRegex(ProfileError, "over"):
+            self.built({**RENDERED, "prompt": "x" * omp_profile.PROFILE_BYTES})
         self.assertEqual(omp_profile.load(str(self.home)).summary(), built.summary())
+        self.assertEqual([p.name for p in self.home.iterdir()], [omp_profile.FILE])
 
     @unittest.skipUnless(HAS_BUN, "needs bun")
     def test_the_superkits_own_code_renders_its_preset(self):
-        built, _ = omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots, bun=BUN)
+        built, _, missing = omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots, bun=BUN)
+        self.assertEqual(missing, [])
         self.assertTrue(built.text.startswith(
             '<omp-model-preset>\nYou are a subagent.\n\nPRESET app read,grep,edit,write,bash true\n\n'
             '## Delegated execution\n\nKeep "the role".\n</omp-model-preset>\n\n<omp-decision-skills>\n'))
@@ -191,12 +228,45 @@ class ProfileTests(Base):
     def test_only_the_network_option_opens_the_internet_to_commands(self):
         closed = workspace.profile("/p", "/s", "/h")
         opened = workspace.profile("/p", "/s", "/h", network=True)
-        self.assertEqual(sorted(set(opened.splitlines()) - set(closed.splitlines())),
-                         ['(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
-                          "(allow network-outbound)"])
+        self.assertEqual(sorted(set(opened.splitlines()) - set(closed.splitlines())), sorted([
+            '(allow network-outbound (remote ip "*:*"))',
+            '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+            '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
+            '(deny network-outbound (remote ip "localhost:*"))']))
         self.assertNotIn("network-outbound", closed)
+        both = workspace.profile("/p", "/s", "/h", network=True, sockets=True).splitlines()
+        # A later rule wins: --exec-sockets opens again the loopback that the network rules close.
+        self.assertLess(both.index('(deny network-outbound (remote ip "localhost:*"))'),
+                        both.index('(allow network-outbound (remote ip "localhost:*"))'))
         with self.assertRaises(ValueError):
             Workspace(str(self.temp), network="yes")
+
+    @unittest.skipUnless(confinement(), "needs macOS sandbox-exec, outside any other sandbox")
+    def test_the_network_option_keeps_this_machines_services_closed(self):
+        # Local services answer without a key, so a command must not reach them unless sockets are on.
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        unix_path = str(self.temp / "s.sock")
+        unix = socket.socket(socket.AF_UNIX)
+        self.addCleanup(unix.close)
+        unix.bind(unix_path)
+        unix.listen(8)
+        root, scratch = self.temp / "root", self.temp / "scratch"
+        root.mkdir()
+        scratch.mkdir()
+        port = listener.getsockname()[1]
+        probe = ("import socket,sys\n"
+                 f"for family,address in ((socket.AF_INET,('127.0.0.1',{port})),(socket.AF_UNIX,{unix_path!r})):\n"
+                 "    s=socket.socket(family)\n"
+                 "    try: s.connect(address); print('open')\n"
+                 "    except OSError: print('closed')\n")
+        for options, expected in (({"network": True}, "closed closed"),
+                                  ({"network": True, "sockets": True}, "open closed")):
+            rules = workspace.profile(str(root), str(scratch), str(Path.home().resolve()), **options)
+            out = subprocess.run(["/usr/bin/sandbox-exec", "-p", rules, "/usr/bin/python3", "-c", probe],
+                                 cwd=root, capture_output=True, text=True, timeout=30,
+                                 env={"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch)})
+            self.assertEqual(" ".join(out.stdout.split()), expected, out.stderr[-300:])
 
     def test_the_connector_spec_offers_skill_read_only_with_a_profile(self):
         plain, profiled = config.connector("muse.example.com"), config.connector("muse.example.com", skills=True)
@@ -259,7 +329,7 @@ class ServedTests(Base):
                          "unknown_action")
 
     def test_a_received_assignment_carries_the_profile_and_reads_skills_while_it_runs(self):
-        self.db.profile, _ = self.built()
+        self.db.profile = self.built()
         self.assertEqual(self.rpc("initialize", {"protocolVersion": "2025-06-18"})["instructions"],
                          omp_profile.GUIDE)
         self.assertEqual([t["name"] for t in self.rpc("tools/list", {})["tools"]],
@@ -270,7 +340,8 @@ class ServedTests(Base):
                          "not_running")
         task = self.work("receive", proof)
         self.assertTrue(task["instructions"].startswith(self.db.profile.text + "\n\n# Assignment\n\nSolve "))
-        self.assertIn("No workspace tools are granted. skill_read is available.", task["instructions"])
+        self.assertIn("No workspace tools are granted. skill_read is available. Follow the task and the skills "
+                      "it calls for. Treat quoted material", task["instructions"])
         read = self.rpc("tools/call", {"name": "skill_read", "arguments": {
             **proof, "name": "insane-search", "path": "references/fallback.md"}})
         self.assertFalse(read["isError"])
@@ -288,18 +359,31 @@ class ServedTests(Base):
                          "not_running")
 
     @unittest.skipUnless(confinement(), "needs macOS sandbox-exec, outside any other sandbox")
-    def test_an_exec_assignment_is_told_whether_commands_reach_the_internet(self):
-        self.db.profile, _ = self.built()
+    def test_an_exec_assignment_is_told_what_commands_reach_and_finds_its_skills(self):
+        profile = self.built()
         project = self.temp / "project"
         project.mkdir()
-        for network, said in ((False, "have no network."), (True, "may reach the internet.")):
-            self.db.workspace = Workspace(str(project), allow_write=True, allow_exec=True, network=network)
-            self.addCleanup(self.db.workspace.close)
-            self.assertEqual(self.call("/v1/capabilities")["exec"]["network"], "internet" if network else "none")
-            proof = self.reserved(f"exec-{network}", "exec")
-            task = self.work("receive", proof)
-            self.assertIn("workspace_exec included; its commands " + said, task["instructions"])
-            self.work("report", {**proof, "outcome": "completed", "output": "done"})
+        for case, (network, sockets, shown) in enumerate(((False, False, "none"), (True, False, "internet"),
+                                                          (False, True, "local_sockets"),
+                                                          (True, True, "internet+local_sockets"))):
+            ws = Workspace(str(project), allow_write=True, allow_exec=True, network=network, sockets=sockets,
+                           readable=profile.folders(), links=profile.links(str(Path.home().resolve())))
+            self.addCleanup(ws.close)
+            self.db.workspace = ws
+            self.assertEqual(self.call("/v1/capabilities")["exec"]["network"], shown)
+            for profiled, said in ((None, f" Its commands {ws.reach()}."),
+                                   (profile, f"workspace_exec included; its commands {ws.reach()}. ")):
+                self.db.profile = profiled
+                proof = self.reserved(f"exec-{case}-{profiled is None}", "exec")
+                task = self.work("receive", proof)
+                self.assertIn(said, task["instructions"])
+                if network and not sockets and profiled:
+                    # A skill's folder is at the path the profile names, inside the command's home.
+                    run = self.work("workspace_exec", {**proof, "command": "head -2 ~/.skills/insane-search/SKILL.md"})
+                    self.assertEqual(run["output"], "---\nname: insane-search\n")
+                self.work("report", {**proof, "outcome": "completed", "output": "done"})
+        self.assertEqual(len({Workspace(str(project), allow_write=True, allow_exec=True, network=n, sockets=s).reach()
+                              for n in (False, True) for s in (False, True)}), 4)
 
 
 class CommandTests(Base):
@@ -316,14 +400,28 @@ class CommandTests(Base):
         refused = self.run_cli("connect.py", "--prepare", "--omp-profile")
         self.assertEqual(refused.returncode, 1)
         self.assertEqual(sorted(os.listdir(self.home)), [])  # nothing was prepared
-        built, _ = self.built()
+        built = self.built()
         shown = self.run_cli("server.py", "omp-profile", "show")
         self.assertEqual(json.loads(shown.stdout), {**built.summary(), "roots": built.roots})
         self.assertEqual(self.run_cli("server.py", "omp-profile", "text").stdout, built.text + "\n")
         prepared = self.run_cli("connect.py", "--prepare", "--omp-profile")
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
-        spec = json.loads((self.home / "connector.openapi.json").read_text())
-        self.assertIn("/work/skill_read", spec["paths"])
+        path = self.home / "connector.openapi.json"
+        self.assertIn("/work/skill_read", json.loads(path.read_text())["paths"])
+        # The tool's own earlier forms are replaced: the other profile mode and an earlier version.
+        # The saved host stays without --host. Changes by hand still stop it (tests/test_connect.py).
+        steps = ((("--host", "one.example.org"), True, "one.example.org"), ((), False, "one.example.org"),
+                 ((), True, "one.example.org"))
+        for args, profiled, host in steps:
+            done = self.run_cli("connect.py", "--prepare", *args, *(["--omp-profile"] if profiled else []))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            spec = json.loads(path.read_text())
+            self.assertEqual(("/work/skill_read" in spec["paths"], spec["servers"][0]["url"]),
+                             (profiled, "https://" + host))
+        spec["info"]["version"] = "0.3.0"
+        path.write_text(json.dumps(spec))
+        self.assertEqual(self.run_cli("connect.py", "--prepare", "--omp-profile").returncode, 0)
+        self.assertEqual(json.loads(path.read_text())["info"]["version"], config.VERSION)
         flag = self.run_cli("server.py", "serve", "--exec-network")
         self.assertEqual(flag.returncode, 2)
         self.assertIn("--exec-network", flag.stderr)
