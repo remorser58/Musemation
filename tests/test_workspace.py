@@ -428,12 +428,25 @@ class WorkspaceTests(TestCase):
         self.assertEqual(self.file.stat().st_size, MAX_LARGE - 10)
 
     def test_a_folder_is_not_moved_into_itself_under_another_spelling(self):
-        for name, inside in (("m", "M/inner"), ("café", "cafe\u0301/inner")):
+        for name, alias in (("m", "M"), ("café", "cafe\u0301")):
             self.rw.call("workspace_mkdir", {"path": name})
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "^move_into_itself$"):
-                self.rw.call("workspace_move", {"path": name, "to": inside})
+            # Where the volume ignores case and composition the other spelling is the same folder;
+            # elsewhere it names nothing.
+            code = "move_into_itself" if (self.root / alias).exists() else "not_found"
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"^{code}$"):
+                self.rw.call("workspace_move", {"path": name, "to": alias + "/inner"})
         self.assertEqual(self.rw.call("workspace_move", {"path": "m", "to": "M"})["moved"], "directory")
         self.assertIn("M", os.listdir(self.root))  # a change of case alone is a rename
+        self.assertNotIn("m", os.listdir(self.root))
+
+    def test_a_folder_moves_into_another_folder_whose_name_differs_only_in_case(self):
+        self.rw.call("workspace_mkdir", {"path": "m"})
+        try:
+            (self.root / "M").mkdir()
+        except FileExistsError:
+            self.skipTest("requires a case-sensitive filesystem")
+        self.assertEqual(self.rw.call("workspace_move", {"path": "m", "to": "M/inner"})["moved"], "directory")
+        self.assertEqual(os.listdir(self.root / "M"), ["inner"])
         self.assertNotIn("m", os.listdir(self.root))
 
     def test_a_folder_is_moved_only_where_its_files_stay_reachable(self):

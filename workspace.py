@@ -527,9 +527,12 @@ def _rename(origin, name, destination, target):
         raise OSError(code, os.strerror(code))
 
 
-def _folded(parts):
-    """Names as a case-insensitive volume compares them."""
-    return [unicodedata.normalize("NFC", part).casefold() for part in parts]
+def _within(base, target, depth, info, device):
+    """Whether `target` lies in the folder `info` describes, under whatever spelling the volume accepts."""
+    if len(target) <= depth:
+        return False
+    with _walk(base, target[:depth], device) as ancestor:
+        return _identity(os.fstat(ancestor)) == _identity(info)
 
 
 def _move(base, source, target, args, device):
@@ -539,8 +542,8 @@ def _move(base, source, target, args, device):
         if stat.S_ISDIR(info.st_mode):
             _require("expected_sha256" not in args)
             _require(info.st_dev == device, "mount_denied")
-            _require(target[:len(source)] != source and not (
-                len(target) > len(source) and _folded(target[:len(source)]) == _folded(source)), "move_into_itself")
+            _require(target[:len(source)] != source and not _within(base, target, len(source), info, device),
+                     "move_into_itself")
             # Moving a folder moves what is in it. Only what the tools could move one by one goes along.
             with _walk(origin, source[-1:], device) as folder:
                 _served(folder, device, args["to"])
