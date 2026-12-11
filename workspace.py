@@ -653,6 +653,30 @@ def _developer():
     return _DEVELOPER
 
 
+def _link(base, parts, target):
+    """Make parts below the folder base a link to target, creating real folders on the way. A link or
+    a file already on the way, or at the end, leaves this one out: nothing is followed."""
+    fd = os.dup(base)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                child = os.open(part, _DIR, dir_fd=fd)
+            except OSError:
+                return
+            os.close(fd)
+            fd = child
+        try:
+            os.symlink(target, parts[-1], dir_fd=fd)
+        except FileExistsError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def _quoted(path):
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -911,15 +935,22 @@ class Workspace:
     def _scratch_folder(self):
         with _SCOPE:
             if self._scratch is None:
-                self._scratch = os.path.realpath(tempfile.mkdtemp(prefix="workspace-exec-"))
-                for name in ("home", "tmp"):
-                    os.mkdir(os.path.join(self._scratch, name), 0o700)
-                # Only now, while no command has run: later the server must not follow what one left here.
-                for name, target in self.links.items():
-                    path = os.path.join(self._scratch, "home", *name.split("/"))
-                    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                    if not os.path.lexists(path):
-                        os.symlink(target, path)
+                scratch = os.path.realpath(tempfile.mkdtemp(prefix="workspace-exec-"))
+                try:
+                    for name in ("home", "tmp"):
+                        os.mkdir(os.path.join(scratch, name), 0o700)
+                    # Only now, while no command has run, and never through a link: the server writes
+                    # nothing outside the scratch folder, whatever the links are called.
+                    home = os.open(os.path.join(scratch, "home"), _DIR)
+                    try:
+                        for name, target in sorted(self.links.items()):
+                            _link(home, name.split("/"), target)
+                    finally:
+                        os.close(home)
+                except BaseException:
+                    shutil.rmtree(scratch, ignore_errors=True)
+                    raise
+                self._scratch = scratch
             return self._scratch
 
     def run(self, plan: dict, guard=idle, wake=lambda: None) -> dict:

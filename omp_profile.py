@@ -20,7 +20,7 @@ import unicodedata
 import workspace
 
 FILE = "omp-profile.json"
-VERSION = 2
+VERSION = 3
 # The OMP tools this connector stands in for. The preset is rendered for exactly these.
 OMP_TOOLS = ("read", "grep", "edit", "write", "bash")
 TEXT = frozenset("""md markdown txt rst py sh bash zsh js mjs cjs ts tsx jsx json jsonl yaml yml toml ini cfg
@@ -30,10 +30,15 @@ SKILL_BYTES = 256 * 1024
 PROFILE_BYTES = 4 * 1024 * 1024
 MAX_SKILLS = 1000
 MAX_DEPTH = 8
-# Where a command finds a skill: its folder is linked under this folder of the command's home.
+# Where a command finds a skill: its folder is linked under this folder of the command's home, with
+# the / of a qualified name written as :, so no alias lies inside another.
 COMMAND_SKILLS = ".skills"
+# Staging files older than this belong to a build that stopped; newer ones may be another build's.
+STALE_SECONDS = 3600
+STAGING = (".omp-profile-", ".tmp")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})?")
-_SECRET = re.compile(r"(^|[._ -])(secrets?|credentials?)([._ -]|$)", re.I)
+_SEPARATORS = "._ -()"
+_SECRET = re.compile(r"(^|[._ ()-])(secrets?|credentials?)([._ ()-]|$)", re.I)
 _BINARY = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 REASONS = {
     "skill_path_denied": "Use a relative path to a text file inside the skill folder, as the skill links it, "
@@ -57,7 +62,7 @@ You work as a delegated worker of the owner's lead session, through this connect
 - Reading skill://<name>/<path>: skill_read with name and path. Without a path it reads SKILL.md.
 - The completion protocol: report, once, with the final text.
 
-Each call needs the assignment's id and ticket. The assignment below says which of these its grant allows; the others are refused. In workspace_exec, a skill's folder is ~/{COMMAND_SKILLS}/<name>, and a skill folder under the owner's home keeps its ~ path, so a skill's own commands work as written. OMP's task, todo, eval, ask, browser and web tools do not exist here. When a skill calls for one, use your own built-in abilities if you have them; otherwise finish the rest and say in report what was not done."""
+Each call needs the assignment's id and ticket. The assignment below says which of these its grant allows; the others are refused. In workspace_exec, a skill's folder is ~/{COMMAND_SKILLS}/<name>, with a / in the name written as :, and a skill folder under the owner's home keeps its ~ path, so a skill's own commands work as written. Commands write only in the project folder and in $TMPDIR; put temporary files in $TMPDIR, not /tmp. OMP's task, todo, eval, ask, browser and web tools do not exist here. When a skill calls for one, use your own built-in abilities if you have them; otherwise finish the rest and say in report what was not done."""
 SKILLS = """# Skills
 
 When a skill matches the task, read it with skill_read before acting, then the files it links as needed."""
@@ -85,7 +90,7 @@ if (await source.exists()) {
   const preEdit = literal(text, String.raw`const ordinaryPreEdit\s*=\s*`);
   if (risk) decisions.push(["review-work/references/change-risk.md", risk]); else missing.push("change-risk");
   if (edit && preEdit) decisions.push([preEdit, edit]); else missing.push("pre-edit");
-}
+} else missing.push("decision-skills router");
 console.log(JSON.stringify(preset ? { name: preset.name, prompt: preset.prompt, opening, scope, decisions, missing }
                                   : { name: null }));
 """
@@ -114,6 +119,8 @@ def _read_at(fd, name, limit):
     file = os.open(name, workspace._READ, dir_fd=fd)
     try:
         info = os.fstat(file)
+        if info.st_nlink != 1:
+            raise ValueError("skill_path_denied")  # another name for a file elsewhere
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("skill_not_text")
         with os.fdopen(os.dup(file), "rb") as fp:
@@ -123,6 +130,21 @@ def _read_at(fd, name, limit):
     if len(data) > limit:
         raise ValueError("skill_not_text")
     return data
+
+
+def _text(data):
+    """Skill text: UTF-8 without control bytes other than tab and line ends."""
+    try:
+        content = data.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("skill_not_text") from None
+    if _BINARY.search(content):
+        raise ValueError("skill_not_text")
+    return content
+
+
+def _inside(path, roots):
+    return any(path == root or path.startswith(root + "/") for root in roots)
 
 
 def _member_bytes(folder, parts):
@@ -172,7 +194,7 @@ def front_matter(text):
         if match and not line[:1].isspace():
             key, value = match.group(1), match.group(2).strip()
             fields[key] = "" if re.fullmatch(r"[>|][+-]?(\s+#.*)?", value) else _scalar(value)
-        elif key is not None and line.strip():
+        elif key is not None and line.strip() and not line.lstrip().startswith("#"):
             fields[key] = (fields[key] + " " + line.strip()).strip()
     return {k: " ".join(v.split()) for k, v in fields.items()}
 
@@ -180,8 +202,9 @@ def front_matter(text):
 def scan(roots):
     """Skills in the roots, the first root first, and the folders skipped with why.
 
-    Each skill is the folder whose SKILL.md was read, with its identity. A later skill whose name is
-    taken is named <root label>/<name>, as OMP does. A skill whose front matter sets
+    Each skill is the folder whose SKILL.md was read, with its identity, inside one of the roots: an
+    entry that links elsewhere is skipped, so only folders the owner chose are granted. A later skill
+    whose name is taken is named <root label>/<name>, as OMP does. A skill whose front matter sets
     disable-model-invocation stays readable but is not listed."""
     skills, skipped = {}, []
     for root in roots:
@@ -190,17 +213,22 @@ def scan(roots):
             if entry.startswith("."):
                 continue
             folder = os.path.realpath(os.path.join(root, entry))
+            if not _inside(folder, roots):
+                if os.path.isfile(os.path.join(folder, "SKILL.md")):
+                    skipped.append((os.path.join(root, entry), "it links outside the chosen skill folders; "
+                                    "add its folder with --skills"))
+                continue
             try:
                 fd = _directory(folder)
             except OSError:
                 continue  # not a folder
             try:
                 identity = _identity(os.fstat(fd))
-                meta = front_matter(_read_at(fd, "SKILL.md", SKILL_BYTES).decode("utf-8"))
+                meta = front_matter(_text(_read_at(fd, "SKILL.md", SKILL_BYTES)))
             except FileNotFoundError:
                 continue
             except (OSError, ValueError):
-                skipped.append((folder, "SKILL.md is not UTF-8 text of at most 256 KiB"))
+                skipped.append((folder, "SKILL.md is not a regular UTF-8 text file of at most 256 KiB"))
                 continue
             finally:
                 os.close(fd)
@@ -257,7 +285,9 @@ def render(superkit, model, bun=None):
 def compose(rendered, skills):
     """The profile text: the preset as OMP wraps it for a subagent, then this connector's parts."""
     parts = [f"<omp-model-preset>\n{rendered['opening']}{rendered['prompt']}{rendered['scope']}\n</omp-model-preset>"]
-    decisions = [(path, rule) for path, rule in rendered.get("decisions", []) if path.split("/", 1)[0] in skills]
+    decisions = [(path, rule) for path, rule in rendered.get("decisions", [])
+                 if path.split("/", 1)[0] in skills
+                 and os.path.isfile(os.path.join(skills[path.split("/", 1)[0]]["dir"], path.split("/", 1)[1]))]
     if decisions:
         parts.append("<omp-decision-skills>\n" + DECISIONS + "\n" +
                      "\n".join(f"- skill://{path}: {rule}" for path, rule in decisions) + "\n</omp-decision-skills>")
@@ -289,26 +319,37 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     superkit = os.path.realpath(os.path.expanduser(superkit))
     resolved, seen = [], set()
     for root in roots:
-        path = os.path.realpath(os.path.expanduser(root))
+        given = os.path.abspath(os.path.expanduser(root))
+        path = os.path.realpath(given)
         if not os.path.isdir(path):
             raise ProfileError(f"{path} is not a folder. Pass existing skill folders with --skills.")
         identity = tuple(_identity(os.stat(path)))
         if identity in seen:
             raise ProfileError(f"A skill folder is named twice: {path}.")
         seen.add(identity)
-        resolved.append({"path": path, "id": list(identity)})
+        # "as": the path as the owner gave it, which skills may write with ~.
+        resolved.append({"path": path, "as": given, "id": list(identity)})
     rendered = render(superkit, model, bun)
     skills, skipped = scan([root["path"] for root in resolved])
     text, decisions = compose(rendered, skills)
     data = {"version": VERSION, "model": model, "preset": rendered["name"],
             "superkit": {"path": superkit, "commit": _commit(superkit)}, "roots": resolved,
             "skills": {name: {"dir": s["dir"], "id": s["id"], "listed": s["listed"]} for name, s in skills.items()},
-            "decisions": decisions, "built_at": int(clock()), "text": text}
+            "decisions": decisions, "decisions_missing": rendered.get("missing", []),
+            "built_at": int(clock()), "text": text}
     data["sha256"] = _digest(data)
     raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(raw) > PROFILE_BYTES:
         raise ProfileError(f"The profile would be {len(raw)} bytes, over {PROFILE_BYTES}. Choose fewer skills.")
-    fd, temp = tempfile.mkstemp(dir=home, prefix=".omp-profile-", suffix=".tmp")  # private, one per build
+    changed = [root["path"] for root in resolved if _folder_identity(root["path"]) != root["id"]]
+    if changed:
+        raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed) + ". Build again.")
+    for name in os.listdir(home):
+        stale = os.path.join(home, name)
+        if (name.startswith(STAGING[0]) and name.endswith(STAGING[1])
+                and os.lstat(stale).st_mtime < clock() - STALE_SECONDS):
+            os.unlink(stale)  # left by a build that stopped
+    fd, temp = tempfile.mkstemp(dir=home, prefix=STAGING[0], suffix=STAGING[1])  # private, one per build
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(raw)
@@ -318,13 +359,26 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     except BaseException:
         os.unlink(temp)
         raise
-    return Profile(data), skipped, rendered.get("missing", [])
+    return Profile(data), skipped, data["decisions_missing"]
+
+
+def _folder_identity(path):
+    """The identity of a resolved folder reached without following any link, or None."""
+    try:
+        fd = _directory(path)
+    except OSError:
+        return None
+    try:
+        return _identity(os.fstat(fd))
+    finally:
+        os.close(fd)
 
 
 def _member(name):
     plain = unicodedata.normalize("NFC", name)
     return (0 < len(plain) <= 128 and (plain[0].isalnum() or plain[0] == "_") and ".." not in plain
-            and all(c.isalnum() or c in " _-.()" for c in plain) and not _SECRET.search(plain))
+            and all(c.isalnum() or unicodedata.category(c).startswith("M") or c in _SEPARATORS for c in plain)
+            and not _SECRET.search(plain))
 
 
 class Profile:
@@ -340,22 +394,23 @@ class Profile:
         return {"model": data["model"], "preset": data["preset"], "sha256": data["sha256"],
                 "superkit_commit": data["superkit"]["commit"], "built_at": data["built_at"],
                 "skills": sum(1 for skill in data["skills"].values() if skill["listed"]),
-                "decisions": list(data["decisions"]), "text_bytes": len(self.text.encode("utf-8"))}
+                "decisions": list(data["decisions"]), "decisions_missing": list(data["decisions_missing"]),
+                "text_bytes": len(self.text.encode("utf-8"))}
 
     def folders(self):
-        """What commands may read: the roots, and skill folders that live outside them."""
-        inside = lambda path: any(path == root or path.startswith(root + "/") for root in self.roots)
-        return self.roots + [folder for folder in self.skills.values() if not inside(folder)]
+        """What commands may read: the roots. Every skill lies inside one."""
+        return list(self.roots)
 
     def links(self, home):
-        """Folders a command's home links to, so skill paths work in commands: each skill under
-        COMMAND_SKILLS, and each skill folder under the owner's home at its ~ path."""
+        """Folders a command's home links to, so skill paths work in commands: each root under the
+        owner's home at its ~ path, as given and as resolved, and each skill under COMMAND_SKILLS."""
         links = {}
-        for root in self.roots:
-            if root.startswith(home + "/"):
-                links[os.path.relpath(root, home)] = root
+        for root in self.data["roots"]:
+            for path in (root["as"], root["path"]):
+                if path.startswith(home + "/"):
+                    links.setdefault(os.path.relpath(path, home), root["path"])
         for name, folder in self.skills.items():
-            links.setdefault(COMMAND_SKILLS + "/" + name, folder)
+            links.setdefault(COMMAND_SKILLS + "/" + name.replace("/", ":"), folder)
         return links
 
     @staticmethod
@@ -390,17 +445,13 @@ class Profile:
             if _identity(os.fstat(folder)) != skill["id"]:
                 raise ValueError("skill_changed")
             data = _member_bytes(folder, parts)
-            content = data.decode("utf-8")
+            content = _text(data)
         except (FileNotFoundError, NotADirectoryError):
             raise LookupError(path) from None
         except OSError as exc:
             raise ValueError("skill_path_denied" if exc.errno == errno.ELOOP else "skill_not_text") from None
-        except UnicodeError:
-            raise ValueError("skill_not_text") from None
         finally:
             os.close(folder)
-        if _BINARY.search(content):
-            raise ValueError("skill_not_text")
         whole = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "content": content}
         return {"name": name, **workspace._window("/".join(parts), whole, {"start_line": start_line})}
 
@@ -409,8 +460,9 @@ def _valid(data):
     try:
         return (isinstance(data, dict) and data.get("version") == VERSION and isinstance(data.get("text"), str)
                 and isinstance(data.get("superkit"), dict) and isinstance(data.get("decisions"), list)
-                and all(isinstance(r, dict) and isinstance(r["path"], str) and len(r["id"]) == 2
-                        for r in data["roots"])
+                and isinstance(data.get("decisions_missing"), list)
+                and all(isinstance(r, dict) and isinstance(r["path"], str) and isinstance(r["as"], str)
+                        and len(r["id"]) == 2 for r in data["roots"])
                 and isinstance(data.get("skills"), dict)
                 and all(isinstance(s, dict) and isinstance(s["dir"], str) and len(s["id"]) == 2
                         for s in data["skills"].values())
@@ -431,11 +483,14 @@ def load(home):
         raise ProfileError(f"{path} cannot be opened ({exc}). Build it again.") from None
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o177
                 or info.st_size > PROFILE_BYTES):
             raise ProfileError(f"{path} must be your private regular file (0600). Build it again.")
         with os.fdopen(os.dup(fd), "rb") as fp:
-            data = json.loads(fp.read(PROFILE_BYTES + 1).decode("utf-8"))
+            raw = fp.read(PROFILE_BYTES + 1)
+        if len(raw) > PROFILE_BYTES:
+            raise ValueError("it grew past the limit while being read")
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise ProfileError(f"{path} cannot be read ({exc}). Build it again.") from None
     finally:
@@ -444,14 +499,8 @@ def load(home):
         raise ProfileError(f"{path} was changed or comes from another version. Build it again.")
     folders = [(root["path"], root["id"]) for root in data["roots"]] + \
               [(skill["dir"], skill["id"]) for skill in data["skills"].values()]
-    changed = []
-    for folder, identity in folders:
-        try:
-            info = os.lstat(folder)
-            if not stat.S_ISDIR(info.st_mode) or _identity(info) != identity:
-                changed.append(folder)
-        except OSError:
-            changed.append(folder)
+    # Reached as skill_read reaches them: no link anywhere on the way.
+    changed = [folder for folder, identity in folders if _folder_identity(folder) != identity]
     if changed:
         raise ProfileError("Skill folders are gone or were replaced: " + ", ".join(changed[:5]) +
                            ". Build the profile again.")

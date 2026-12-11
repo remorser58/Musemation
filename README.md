@@ -138,14 +138,14 @@ Muse가 받는 작업마다 이 기기의 OMP 모델 프롬프트, superkit의 �
 ```sh
 # 설치된 superkit(~/.omp/omp-ulw)이 자기 코드로 프리셋을 만듭니다. bun이 필요합니다.
 python3 -B server.py omp-profile build --model claude-fable-5-2 --skills ~/.agents/skills
-python3 -B server.py omp-profile show   # 모델, 프리셋, SHA-256, 스킬 수, 스킬 폴더
+python3 -B server.py omp-profile show   # 모델, 프리셋, SHA-256, 스킬 수, 결정 절차, 스킬 폴더
 python3 -B server.py omp-profile text   # Muse가 받는 전문
 python3 -B connect.py --host muse.example.com --omp-profile
 ```
 
 - 프로필은 `~/.musemation/omp-profile.json`에 소유자 전용(0600)으로 저장됩니다. 들어가는 순서는 OMP가 서브에이전트에게 주는 모델 프리셋(`<omp-model-preset>`), superkit의 결정 절차(`<omp-decision-skills>`), OMP 도구와 커넥터 도구의 대응표, 스킬 목록입니다.
 - `--model`은 프리셋을 고를 OMP 모델 id입니다. superkit에는 Muse 전용 프리셋이 없습니다. 이 기기의 OMP 기본 모델을 쓰면 메인 세션과 같은 작업 방식이 됩니다. superkit에 그 모델의 프리셋이 없으면 빌드가 멈춥니다.
-- 스킬은 superkit의 `skills` 폴더를 먼저 읽고 `--skills` 폴더를 그 뒤에 읽습니다. 이름이 겹친 뒤쪽 스킬은 OMP처럼 `agents/refactor` 형태가 됩니다. `disable-model-invocation`이 켜진 스킬은 목록에서 빠지지만, 결정 절차처럼 경로로는 읽을 수 있습니다.
+- 스킬은 superkit의 `skills` 폴더를 먼저 읽고 `--skills` 폴더를 그 뒤에 읽습니다. 이름이 겹친 뒤쪽 스킬은 OMP처럼 `agents/refactor` 형태가 됩니다. `disable-model-invocation`이 켜진 스킬은 목록에서 빠지지만, 결정 절차처럼 경로로는 읽을 수 있습니다. 고른 폴더 밖으로 이어지는 링크로 들어온 스킬은 건너뜁니다. 그 스킬의 폴더를 `--skills`로 직접 지정하세요. superkit의 결정 절차를 읽지 못하면 빌드가 경고하고 `show`의 `decisions_missing`에 남깁니다.
 - `serve --omp-profile` 또는 `connect.py --omp-profile`로 켭니다. `receive`의 `instructions`는 프로필 전문과 이번 작업의 권한 안내가 됩니다. MCP `initialize` 안내와 도구 목록에는 `skill_read`가 들어갑니다. `GET /v1/capabilities`의 `omp_profile`에서 모델, 프리셋, SHA-256, 스킬 수를 봅니다.
 - `skill_read`는 받은 작업이 실행 중일 때만 동작합니다. 스킬 폴더 안의 텍스트 파일만 읽고, 32 KiB가 넘는 파일은 `workspace_read`처럼 나눠 읽습니다. `./resources/template.html`처럼 스킬이 쓰는 상대 경로를 그대로 받습니다. 스킬 안의 링크는 어디를 가리키든 거부합니다. 숨김 이름, `secret`·`credential` 이름, 텍스트가 아닌 파일도 `skill_rejected`로 거부합니다.
 - 스킬 파일의 내용은 읽을 때마다 지금 파일에서 읽습니다. 스킬을 더하거나 빼거나, 이름·설명을 바꾸거나, superkit을 갱신했다면 다시 빌드하고 서버를 재시작하세요. 서버는 시작할 때 프로필 파일 전체의 SHA-256, 그리고 루트와 스킬 폴더가 빌드 때 그 폴더인지(장치와 inode)를 확인합니다. 하나라도 다르면 시작하지 않습니다. 실행 중에 바뀐 스킬 폴더는 `skill_changed`로 거부합니다.
@@ -161,7 +161,8 @@ python3 -B client.py submit musemation 'insane-search로 이 글을 읽고 요�
 ```
 
 - `--exec-network`는 명령이 다른 호스트에 접속하게 합니다. 이 기기의 루프백과 Unix 소켓은 계속 막힙니다. 명령이 읽을 수 있는 파일(프로젝트, 스킬 폴더, `--exec-read` 폴더)은 밖으로 보낼 수 있게 됩니다. 자격 증명이 없는 작업 사본에서만 켜세요. 기본은 꺼져 있습니다.
-- 프로필을 켠 서버에서는 스킬 폴더가 명령의 읽기 범위에 들어갑니다. 명령 안에서 `~/.skills/<이름>`이 그 스킬 폴더입니다. 홈 아래의 스킬 폴더는 `~/.agents/skills`처럼 원래 경로로도 닿습니다. 그래서 스킬에 적힌 명령을 그대로 실행할 수 있습니다. 패키지는 프로젝트 안이나 `TMPDIR`이 가리키는 임시 폴더에만 설치됩니다(`pip install --target "$TMPDIR/py" curl_cffi`).
+- 프로필을 켠 서버에서는 스킬 폴더가 명령의 읽기 범위에 들어갑니다. 명령 안에서 `~/.skills/<이름>`이 그 스킬 폴더입니다. 이름의 `/`는 `:`로 씁니다(`~/.skills/agents:refactor`). 홈 아래의 스킬 폴더는 `~/.agents/skills`처럼 원래 경로로도 닿습니다. 그래서 스킬에 적힌 명령을 그대로 실행할 수 있습니다. 명령은 프로젝트와 `$TMPDIR`에만 씁니다. 스킬이 `/tmp`에 쓰라고 하면 `$TMPDIR`로 바꿔 실행해야 합니다.
+- 스킬 폴더가 프로젝트 폴더 안에 있거나 프로젝트 폴더를 품고 있으면 서버가 시작하지 않습니다. 명령이 스킬을 고쳐 다음 작업이 따를 지시를 바꿀 수 있기 때문입니다. 패키지는 프로젝트 안이나 `TMPDIR`이 가리키는 임시 폴더에만 설치됩니다(`pip install --target "$TMPDIR/py" curl_cffi`).
 
 ## 소유자 HTTP API
 

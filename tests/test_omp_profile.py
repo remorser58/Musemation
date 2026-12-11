@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import config
+import connect
 import omp_profile
 from omp_profile import ProfileError
 import worker
@@ -87,9 +88,17 @@ class Base(unittest.TestCase):
                      "resources/template.html": "<html></html>\n"})
         os.symlink(".hidden.md", search / "link.md")
         os.symlink("references", search / "refs")
+        put(search / "notes (credentials).md", "c")
+        put(search / "नमस्ते.md", "namaste\n")
+        # A skill installed elsewhere and linked into a root is not a folder the owner chose.
+        skill(self.temp / "elsewhere" / "linked", "linked", "Linked from outside.")
+        os.symlink(self.temp / "elsewhere" / "linked", self.agents / "linked")
+        skill(self.agents / "binary", "binary", "Has a NUL.")
+        put(self.agents / "binary" / "SKILL.md", "---\nname: binary\n---\n\x00\n")
         (search / "references/latin1.md").write_bytes(b"caf\xe9\n")
         put(self.temp / "outside.md", "outside")
         os.symlink(self.temp / "outside.md", search / "references/escape.md")
+        os.link(self.temp / "outside.md", search / "hard.md")
         skill(self.agents / "refactor", "refactor", "Agents refactor.")
         skill(self.agents / "Bad Name", "Bad Name", "Not a name.")
         self.roots = [str(shipped), str(self.agents)]
@@ -102,7 +111,8 @@ class Base(unittest.TestCase):
 class ProfileTests(Base):
     def test_front_matter_folds_blocks_and_unquotes_values(self):
         meta = omp_profile.front_matter('---\nname: x\ndescription: >\n  one\n  two\nquoted: "a \\"b\\"" # note\n'
-                                        "single: 'it''s'\ndisable-model-invocation: true # owner-only\n---\nbody: no\n")
+                                        "single: 'it''s'\ndisable-model-invocation: true # owner-only\n"
+                                        "# a comment line\n---\nbody: no\n")
         self.assertEqual(meta, {"name": "x", "description": "one two", "quoted": 'a "b"', "single": "it's",
                                 "disable-model-invocation": "true"})
         self.assertEqual(omp_profile.front_matter("no front matter"), {})
@@ -112,7 +122,12 @@ class ProfileTests(Base):
         self.assertEqual(list(skills), ["programming", "refactor", "insane-search", "agents/refactor"])
         self.assertEqual([name for name, s in skills.items() if s["listed"]], ["insane-search", "agents/refactor"])
         self.assertEqual(skills["insane-search"]["description"], "Reach blocked sites by every method.")
-        self.assertEqual([Path(folder).name for folder, _ in skipped], ["Bad Name"])
+        self.assertEqual(sorted((Path(folder).name, why.split(";")[0]) for folder, why in skipped),
+                         [("Bad Name", "its name is not lower-case letters, digits, '.', '_' or '-'"),
+                          ("binary", "SKILL.md is not a regular UTF-8 text file of at most 256 KiB"),
+                          ("linked", "it links outside the chosen skill folders")])
+        self.assertEqual(omp_profile.Profile({"roots": [], "skills": {}, "text": "", "data": None} | {
+            "roots": [{"path": r, "as": r, "id": [0, 0]} for r in self.roots]}).folders(), self.roots)
 
     def test_the_profile_is_stored_privately_and_a_changed_one_is_refused(self):
         built = self.built()
@@ -143,9 +158,10 @@ class ProfileTests(Base):
         stored(original.replace('"roots"', '"routes"', 1))
         with self.assertRaisesRegex(ProfileError, "changed"):
             omp_profile.load(str(self.home))
-        stored(original, 0o644)
-        with self.assertRaisesRegex(ProfileError, "private"):
-            omp_profile.load(str(self.home))
+        for mode in (0o644, 0o700):
+            stored(original, mode)
+            with self.assertRaisesRegex(ProfileError, "private"):
+                omp_profile.load(str(self.home))
         stored(original)
         # A folder replaced under the same name is not the folder that was built.
         os.rename(self.agents / "refactor", self.temp / "moved")
@@ -172,7 +188,9 @@ class ProfileTests(Base):
         # Relative links as skills write them, and names in any script.
         self.assertEqual(built.read("insane-search", "./resources/template.html")["path"], "resources/template.html")
         self.assertEqual(built.read("insane-search", "참고/메모.md")["content"], "메모\n")
+        self.assertEqual(built.read("insane-search", "नमस्ते.md")["content"], "namaste\n")
         for path in ("references/escape.md", "link.md", "refs/fallback.md", "notes.credentials/x.md",
+                     "notes (credentials).md", "hard.md",
                      "../refactor/SKILL.md", "secrets.md", ".hidden.md",
                      "references/data.bin", "/etc/hosts.md", "references//x.md", ""):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_path_denied"):
@@ -205,6 +223,17 @@ class ProfileTests(Base):
             self.built({**RENDERED, "prompt": "x" * omp_profile.PROFILE_BYTES})
         self.assertEqual(omp_profile.load(str(self.home)).summary(), built.summary())
         self.assertEqual([p.name for p in self.home.iterdir()], [omp_profile.FILE])
+        # A build that stopped long ago left its staging file; one that may still run keeps its own.
+        old, recent = self.home / ".omp-profile-old.tmp", self.home / ".omp-profile-new.tmp"
+        for path in (old, recent):
+            path.write_text("partial")
+        os.utime(old, (1, 1))
+        # A procedure whose file is gone is not offered; one the renderer missed is kept on record.
+        (self.kit / "skills/programming/references/pre-edit.md").unlink()
+        rebuilt = self.built({**RENDERED, "missing": ["change-risk"]})
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), sorted([omp_profile.FILE, recent.name]))
+        self.assertEqual((rebuilt.summary()["decisions"], rebuilt.summary()["decisions_missing"]),
+                         ([], ["change-risk"]))
 
     @unittest.skipUnless(HAS_BUN, "needs bun")
     def test_the_superkits_own_code_renders_its_preset(self):
@@ -319,6 +348,38 @@ class ServedTests(Base):
         offer = self.work("reserve", {})
         return {k: offer[k] for k in ("id", "ticket")}
 
+    def test_a_skill_read_across_a_cancel_is_not_returned(self):
+        self.db.profile = self.built()
+        proof = self.reserved("cancelled-read")
+        self.work("receive", proof)
+        real = self.db.profile.read
+
+        def read(*args):
+            self.call(f"/v1/jobs/{proof['id']}/cancel", {})  # the owner cancels while the file is read
+            return real(*args)
+        with mock.patch.object(self.db.profile, "read", read):
+            # The cancel withdrew the ticket: the second check refuses, and no file text goes out.
+            refused = self.work("skill_read", {**proof, "name": "insane-search"}, 409)
+            self.assertEqual(list(refused), ["error"])
+            self.assertEqual(refused["error"]["code"], "stale_or_wrong_ticket")
+        self.assertEqual(self.work("skill_read", {**proof, "name": "x" * 130}, 400)["error"]["code"],
+                         "invalid_arguments")
+
+    @unittest.skipUnless(confinement(), "needs macOS sandbox-exec, outside any other sandbox")
+    def test_command_home_links_never_write_outside_the_scratch_folder(self):
+        # A root kept at ~/.skills would put the skill aliases inside it, if links were followed.
+        outer, inner = self.temp / "outer", self.temp / "inner"
+        outer.mkdir()
+        inner.mkdir()
+        project = self.temp / "project"
+        project.mkdir()
+        ws = Workspace(str(project), allow_write=True, allow_exec=True,
+                       links={".skills": str(outer), ".skills/x": str(inner), "a:b": str(inner)})
+        self.addCleanup(ws.close)
+        home = Path(ws._scratch_folder()) / "home"
+        self.assertEqual((os.readlink(home / ".skills"), os.readlink(home / "a:b")), (str(outer), str(inner)))
+        self.assertEqual(list(outer.iterdir()), [])
+
     def test_without_a_profile_the_connector_is_unchanged(self):
         self.assertEqual(self.rpc("initialize", {"protocolVersion": "2025-06-18"})["instructions"], worker.GUIDE)
         self.assertEqual([t["name"] for t in self.rpc("tools/list", {})["tools"]], ["reserve", "receive", "report"])
@@ -418,10 +479,37 @@ class CommandTests(Base):
             spec = json.loads(path.read_text())
             self.assertEqual(("/work/skill_read" in spec["paths"], spec["servers"][0]["url"]),
                              (profiled, "https://" + host))
+        # A version edited by hand is the owner's, not a form any release generated.
         spec["info"]["version"] = "0.3.0"
         path.write_text(json.dumps(spec))
-        self.assertEqual(self.run_cli("connect.py", "--prepare", "--omp-profile").returncode, 0)
-        self.assertEqual(json.loads(path.read_text())["info"]["version"], config.VERSION)
+        self.assertEqual(self.run_cli("connect.py", "--prepare", "--omp-profile").returncode, 1)
+        self.assertEqual(json.loads(path.read_text())["info"]["version"], "0.3.0")
+        # A skill folder inside the project could be changed by its commands: the server does not start.
+        overlap = self.run_cli("server.py", "serve", "--omp-profile", "--workspace", str(self.kit),
+                               "--port", "45671", "--worker-port", "45672")
+        self.assertEqual(overlap.returncode, 1)
+        self.assertIn("apart from the project folder", overlap.stderr)
+
+    def test_a_spec_an_earlier_release_generated_is_replaced_and_keeps_its_host(self):
+        current = config.connector("connector.example.com")
+        earlier = json.loads(json.dumps(current))
+        earlier["info"]["version"], earlier["info"]["description"] = "0.2.0", "An earlier guide."
+        earlier["servers"][0]["url"] = "https://saved.example.org"
+        path = self.temp / "connector.openapi.json"
+        for spec, known, outcome in ((earlier, True, "replaced"), (earlier, False, "kept"),
+                                     ({**earlier, "openapi": True}, True, "kept")):
+            path.write_text(json.dumps(spec))
+            path.chmod(0o600)
+            digest = connect.hashlib.sha256(connect.canonical(earlier, "HOST").encode()).hexdigest()
+            with self.subTest(known=known, spec=spec.get("openapi")), \
+                    mock.patch.object(connect, "EARLIER", frozenset({digest} if known else ())):
+                data = config.connector("connector.example.com")
+                if outcome == "kept":
+                    with self.assertRaises(SystemExit):
+                        connect.fragment_update(path, data, preserve=True)
+                else:
+                    self.assertEqual(connect.fragment_update(path, data, preserve=True)[0], True)
+                    self.assertEqual(data["servers"][0]["url"], "https://saved.example.org")
         flag = self.run_cli("server.py", "serve", "--exec-network")
         self.assertEqual(flag.returncode, 2)
         self.assertIn("--exec-network", flag.stderr)

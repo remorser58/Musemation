@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from workspace import LEVEL, allows
+from workspace import LEVEL, MAX_PATH, allows
 
 MODELS = ("musemation",)
 ROLES = ("worker", "researcher", "reviewer")
@@ -483,22 +483,28 @@ class Ledger:
                 raise Problem(422, "workspace_rejected", str(err)) from None
 
     def read_skill(self, model, args):
-        """A file of a skill in the owner's profile, for a running assignment. The bounded read stays in
-        the transaction, so a cancel, report or expiry orders before it or after it."""
+        """A file of a skill in the owner's profile, for a running assignment. The file is read outside
+        the transaction, so a slow volume never holds the ledger. The grant is checked before and again
+        after: a file read across a cancel, report, expiry or withdrawn consent is not returned."""
         require(self.profile is not None, "unknown_action", 404)
         name, path, start = args.get("name"), args.get("path", "SKILL.md"), args.get("start_line")
-        require(type(name) is str and type(path) is str and (start is None or type(start) is int),
-                "invalid_arguments")
-        with self.tx() as db:
-            self._expire(db, int(self.clock()))
-            row = self._proof(db, model, "connector", args.get("id"), args.get("ticket"))
-            require(row["state"] == "running", "not_running", 409)
-            try:
-                return self.profile.read(name, path, start)
-            except LookupError:
-                raise Problem(404, "skill_not_found") from None
-            except ValueError as err:
-                raise Problem(422, "skill_rejected", str(err)) from None
+        require(type(name) is str and len(name) <= 129 and type(path) is str and len(path) <= MAX_PATH
+                and (start is None or type(start) is int), "invalid_arguments")
+
+        def running():
+            with self.tx() as db:
+                self._expire(db, int(self.clock()))
+                row = self._proof(db, model, "connector", args.get("id"), args.get("ticket"))
+                require(row["state"] == "running", "not_running", 409)
+        running()
+        try:
+            result = self.profile.read(name, path, start)
+        except LookupError:
+            raise Problem(404, "skill_not_found") from None
+        except ValueError as err:
+            raise Problem(422, "skill_rejected", str(err)) from None
+        running()
+        return result
 
     def _may_run(self, job_id, ticket):
         """Whether a command of this job may go on: still running under its ticket, in time, not paused."""

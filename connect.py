@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import http.client
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -73,9 +74,24 @@ def verify_file(path):
         raise SystemExit("본인 전용 일반 파일만 사용하세요. 링크는 허용하지 않습니다.")
 
 
+# Connector specs that earlier releases generated (0.2.0 and 0.3.0): the SHA-256 of each canonical form,
+# with its host written as HOST. These, and what this release generates, are replaced without asking.
+EARLIER = frozenset((
+    "f7bfc3e10dd9aef844dcc9328841634919c2a02f067762ee392f3bd5aefc427c",
+    "b94e53e7e3404fec00c0fc0eb821916bee1f04a0fda5a501a282b288a1ad82df",
+))
+
+
+def canonical(spec, host=None):
+    """Type-sensitive JSON of a spec, with its host replaced when one is given."""
+    if host is not None:
+        spec = {**spec, "servers": [{**spec["servers"][0], "url": "https://" + host}, *spec["servers"][1:]]}
+    return json.dumps(spec, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def fragment_update(path, data, *, preserve=False, alternates=()):
-    """Validate both files before writing either. Only generated values may change: the host, the
-    version, and the parts of the other profile mode (alternates: the other forms this version
+    """Validate both files before writing either. Only generated values may change: the host, and a
+    whole spec this release or an earlier one generated (alternates: the other forms this release
     makes). preserve keeps the saved host."""
     if not os.path.lexists(path):
         return True, None
@@ -94,7 +110,7 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
             if preserve:
                 for form in forms:
                     form["servers"][0]["url"] = url
-        if old == data:
+        if canonical(old) == canonical(data):
             return False, raw
         if path.name == "omp.json":
             env = old["mcpServers"][MODEL]["env"]
@@ -103,10 +119,10 @@ def fragment_update(path, data, *, preserve=False, alternates=()):
                     or not 1 <= int(env[ENV+"_PORT"]) <= 65535):
                 raise ValueError
             env.update(data["mcpServers"][MODEL]["env"])
-        else:
-            old["servers"][0]["url"] = data["servers"][0]["url"]
-            old["info"]["version"] = data["info"]["version"]
-        if json.dumps(old, sort_keys=True) not in {json.dumps(form, sort_keys=True) for form in forms}:
+            if canonical(old) != canonical(data):
+                raise ValueError
+        elif (canonical(old, "HOST") not in {canonical(form, "HOST") for form in forms}
+              and hashlib.sha256(canonical(old, "HOST").encode()).hexdigest() not in EARLIER):
             raise ValueError
         return True, raw
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
@@ -144,7 +160,9 @@ def prepare(home, host, profiled=False):
         verify_file(lock)
     with server.instance(home):
         path = home / "jobs.sqlite3"
-        files = {f.name for f in home.iterdir()} - {lock.name, omp_profile.FILE}
+        staging = omp_profile.STAGING
+        files = {f.name for f in home.iterdir() if not (f.name.startswith(staging[0]) and f.name.endswith(staging[1]))}
+        files -= {lock.name, omp_profile.FILE}
         required = {path.name} | {name + ".key" for name in server.KEYS}
         if files and not required <= files:
             raise SystemExit("기존 키 또는 작업 기록이 누락됐습니다. 원본을 복원하세요.")
