@@ -132,6 +132,21 @@ class OwnerClientTests(unittest.TestCase):
                     self.assertNotIn(TOKEN, err)
             self.connection.assert_not_called()
 
+    def test_runs_reads_the_command_record_of_one_job(self):
+        record = {"object": "list", "data": [{"command": "make test", "outcome": "exited", "exit_code": 0}]}
+        self.response.read.return_value = json.dumps(record).encode()
+        status, out, err = cli("runs", JOB)
+        self.assertEqual((status, json.loads(out), err), (0, record, ""))
+        self.assertEqual(self.conn.request.call_args.args[:2], ("GET", JOB_PATH + "/runs"))
+        self.response.read.return_value = json.dumps({"id": JOB, "state": "queued"}).encode()
+        self.assertEqual(json.loads(cli("runs", JOB)[2])["error"]["code"], "bad_response")
+        self.response.read.return_value = json.dumps({**record, "next_after": 7, "more": True}).encode()
+        self.assertEqual(json.loads(cli("runs", JOB, "--after", "7")[1])["next_after"], 7)
+        self.assertEqual(self.conn.request.call_args.args[:2], ("GET", JOB_PATH + "/runs?after=7"))
+        for bad in ({"id": JOB + "/runs"}, {"id": JOB, "after": -1}, {"id": JOB, "after": "7"}):
+            with self.assertRaises(ValueError):
+                client.invoke("musemation_runs", bad)
+
     def test_status_accepts_only_this_products_description(self):
         good = {"object": "musemation.capabilities", "version": "0.3.0", "limits": {}}
         self.response.read.return_value = json.dumps(good).encode()
@@ -172,7 +187,7 @@ class OwnerClientTests(unittest.TestCase):
         )
         self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
         tools = listing["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"musemation_submit", "musemation_get", "musemation_cancel", "musemation_quota"})
+        self.assertEqual({t["name"] for t in tools}, {"musemation_submit", "musemation_get", "musemation_cancel", "musemation_quota", "musemation_runs"})
         self.assertTrue(all(t["inputSchema"]["additionalProperties"] is False for t in tools))
         self.assertEqual((submit["id"], submit["result"]["isError"]), ("a", False))
         self.assertEqual(json.loads(submit["result"]["content"][0]["text"])["id"], JOB)

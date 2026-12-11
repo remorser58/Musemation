@@ -17,7 +17,7 @@ import time
 
 import chat
 import gadget
-from ledger import (ACTIVE_JOBS, FAILURE_SECONDS, FINAL, MODELS, OUTPUT_BYTES, PROMPT_BYTES,
+from ledger import (ACTIVE_JOBS, FAILURE_SECONDS, FINAL, MAX_RUNS, MODELS, RUN_PAGE, OUTPUT_BYTES, PROMPT_BYTES,
                     REPLAY_SECONDS, TTL_SECONDS, VERSION, Ledger, Problem, require)
 import worker
 import workspace
@@ -55,7 +55,12 @@ HINTS = {
     "expired": "The job passed its deadline before delivery. Use a new key to send it again; a request "
                "without a key may try again after a minute.",
     "workspace_disabled": "Start the server with --workspace to allow file access.",
-    "write_denied": "Writing needs --allow-write on the server, role worker and workspace write.",
+    "write_denied": "Changing files needs --allow-write on the server, role worker and workspace write or exec.",
+    "exec_denied": "Running commands needs --allow-exec on the server, role worker and workspace exec.",
+    "exec_busy": "Another command is still running on this server. Wait for its result.",
+    "exec_limit": f"This job ran {MAX_RUNS} commands, the most that one job may run.",
+    "server_stopping": "The server is stopping. Nothing was run.",
+    "invalid_after": "The only query on this path is after, a whole number: next_after of the page before.",
     "stale_or_wrong_ticket": "Call reserve again. A ticket belongs to one job.",
     "muse_transport_changed": "The server now uses another transport than this request pinned. Submit again.",
     # Requests: a field, a header or the transport.
@@ -65,7 +70,7 @@ HINTS = {
     "invalid_message_content": "Each message needs non-empty text content without NUL characters.",
     "last_user_message_required": "The last message must have the role user.",
     "invalid_ttl": f"ttl_seconds must be a whole number from {TTL_SECONDS[0]} to {TTL_SECONDS[1]}.",
-    "invalid_workspace": "workspace must be none, read or write.",
+    "invalid_workspace": "workspace must be none, read, write or exec.",
     "unknown_model": f"Use model {MODELS[0]}.",
     "invalid_wait": "The only query on this path is wait, a whole number from 0 to 25 seconds.",
     "not_found": "No such path on this listener. The owner API and the connector use different ports.",
@@ -98,14 +103,14 @@ HINTS = {
     "stale_or_conflicting_result": "This job already has a different report. The first report stands.",
     "not_received": "This job is reserved but not received. Call receive with the same id and ticket, then "
                     "report.",
-    "not_running": "File tools work only while the job is running: after receive and before report.",
-    "workspace_denied": "This job was not granted file access.",
-    "workspace_paused": "Dispatch is paused, so the file tools are closed. The owner resumes first.",
+    "not_running": "Workspace tools work only while the job is running: after receive and before report.",
+    "workspace_denied": "This job was not granted workspace access.",
+    "workspace_paused": "Dispatch is paused, so the workspace tools are closed. The owner resumes first.",
     "workspace_unavailable": "The project folder is missing or is no longer a folder. The owner restores it "
                              "or restarts the server with --workspace.",
     "workspace_changed": "The server now serves another project folder than this job was granted. The job "
                          "keeps no file access.",
-    "workspace_rejected": "The file request was refused. Check the path and arguments against WORKSPACE.md.",
+    "workspace_rejected": "The request was refused. Check the path and arguments against WORKSPACE.md.",
 }
 
 
@@ -380,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                     "unsupported_protocol")
             result = worker.rpc(db, model, data, observe=self.server.activity.observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
-        m = re.fullmatch(r"/work/(reserve|receive|report|workspace_(?:list|read|search|write))", self.path)
+        m = re.fullmatch(r"/work/(reserve|receive|report|workspace_[a-z]{1,16})", self.path)
         require(m, "not_found", 404)
         result = worker.invoke(db, model, m.group(1), data)
         self.server.activity.observe(m.group(1), result)
@@ -409,10 +414,22 @@ class Handler(BaseHTTPRequestHandler):
                     "connection":self.server.activity.snapshot(db.routes[MODELS[0]]),
                     "stream":"buffered_sse", "tools":False, "usage":False,
                     "chat_wait_seconds":self.server.chat_wait, "fallback":False,
-                    "workspace":worker.workspace_mode(db), "quota_route":"provider_account_only",
+                    "workspace":worker.workspace_mode(db),
+                    "exec":{"enabled":worker.workspace_mode(db) == "exec", "confinement":"sandbox-exec",
+                            "network":"local_sockets" if db.workspace and db.workspace.sockets else "none",
+                            "timeout_seconds":list(workspace.EXEC_SECONDS), "runs_per_job":MAX_RUNS,
+                            "runs_page":RUN_PAGE,
+                            "output_bytes":workspace.OUTPUT_HEAD + workspace.OUTPUT_TAIL,
+                            "record":"command_and_end_without_output"},
+                    "quota_route":"provider_account_only",
                     "billing_verification":"unavailable"})
             if path == "/v1/quota":
                 return self.send(200, db.quota())
+            m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/runs(?:\?(.*))?", path)
+            if m:
+                after = re.fullmatch("after=([0-9]{1,18})", m.group(2) or "after=0")
+                require(after, "invalid_after")
+                return self.send(200, db.runs(m.group(1), int(after.group(1))))
             m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})(?:\?(.*))?", path)
             require(m, "not_found", 404)
             wait = re.fullmatch("wait=([0-9]{1,9})", m.group(2) or "wait=0")
@@ -505,7 +522,16 @@ def device_once(db, binary):
 def run(args, home):
     with instance(home), ExitStack() as stack:
         auth = keys(home)
-        ws = Workspace(args.workspace, allow_write=args.allow_write) if args.workspace else None
+        ws = None
+        if args.workspace:
+            try:
+                # Commands never read or change the server's own keys and ledger.
+                ws = Workspace(args.workspace, allow_write=args.allow_write, allow_exec=args.allow_exec,
+                               sockets=args.exec_sockets, readable=args.exec_read,
+                               protect=[str(home.resolve()), *args.exec_deny])
+            except ValueError as exc:
+                raise SystemExit(workspace.REASONS.get(str(exc), str(exc))) from None
+            stack.callback(ws.close)
         db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws,
                     caps={"musemation":args.muse_cap})
         if getattr(args, "require_idle", False):
@@ -552,6 +578,16 @@ def main():
     serve.add_argument("--worker-port", type=int, default=8090)
     serve.add_argument("--workspace", help="Absolute project directory for explicitly scoped jobs.")
     serve.add_argument("--allow-write", action="store_true", help="Permit worker jobs requesting write access.")
+    serve.add_argument("--allow-exec", action="store_true",
+                       help="Permit worker jobs requesting exec to run commands confined to the project. macOS.")
+    serve.add_argument("--exec-sockets", action="store_true",
+                       help="Let those commands open sockets on this machine. Other hosts stay unreachable.")
+    serve.add_argument("--exec-read", action="append", default=[], metavar="FOLDER",
+                       help="An extra folder those commands may read, for tools kept in the home folder. "
+                            "Repeatable.")
+    serve.add_argument("--exec-deny", action="append", default=[], metavar="FOLDER",
+                       help="A folder those commands may neither read nor change, such as another tool's keys "
+                            "kept outside the home folder. Repeatable.")
     serve.add_argument("--public-host", type=str.lower, help="Exact DNS name for the HTTPS reverse proxy.")
     serve.add_argument("--chat-wait", type=int, default=30)
     serve.add_argument("--keyless-chat", action="store_true",
@@ -576,6 +612,10 @@ def main():
         parser.error("Check the port, wait or dispatch cap.")
     if args.allow_write and not args.workspace:
         parser.error("--allow-write requires --workspace.")
+    if args.allow_exec and not args.allow_write:
+        parser.error("--allow-exec requires --allow-write: a command can change files.")
+    if (args.exec_sockets or args.exec_read or args.exec_deny) and not args.allow_exec:
+        parser.error("--exec-sockets, --exec-read and --exec-deny require --allow-exec.")
     if args.workspace:
         root = Path(args.workspace)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
@@ -597,6 +637,8 @@ def main():
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
+    # Closing the terminal stops the server the same way, so a running command ends first.
+    signal.signal(signal.SIGHUP, stop)
     try:
         run(args, home)
     except KeyboardInterrupt:

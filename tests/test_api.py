@@ -4,7 +4,8 @@ import concurrent.futures as cf
 import http.client
 import json
 import hashlib
-from workspace import REASONS, Workspace
+import sqlite3
+from workspace import REASONS, Workspace, confinement
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import ledger
@@ -295,12 +297,190 @@ class APITests(unittest.TestCase):
         self.assertEqual(self.call("/v1/jobs/"+job["id"])["state"],"uncertain")
         self.call("/v1/jobs",{**self.job,"model":self.model},key="j2",status=409)
 
-    def project(self, writable=True, name="project"):
+    def project(self, writable=True, name="project", commands=False):
         path = self.home/name
         path.mkdir()
         (path/"notes.txt").write_text("first")
-        self.db.workspace = Workspace(str(path), allow_write=writable)
+        self.db.workspace = Workspace(str(path), allow_write=writable, allow_exec=commands)
+        self.addCleanup(self.db.workspace.close)
         return path
+
+    def receive(self, access, key):
+        """A worker job with this grant, received and running."""
+        self.call("/v1/jobs",{**self.job,"role":"worker","workspace":access},key=key,status=201)
+        offer = self.worker("reserve",{})
+        proof = {k:offer[k] for k in ("id","ticket")}
+        self.assertEqual(self.worker("receive",proof)["workspace"],access)
+        return proof
+
+    def running(self, proof, command="sleep 300"):
+        """Start a command and return once the ledger has let it start: Workspace.run was called."""
+        started, real = threading.Event(), Workspace.run
+        def run(ws, *args, **options):
+            started.set()
+            return real(ws, *args, **options)
+        patcher = mock.patch.object(Workspace, "run", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        pool = cf.ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        pending = pool.submit(self.worker,"workspace_exec",{**proof,"command":command})
+        self.assertTrue(started.wait(20))
+        return pending
+
+    def test_a_writer_edits_moves_and_deletes_and_a_reader_changes_nothing(self):
+        import server
+        folder = self.project()
+        refused = self.call("/v1/jobs",{**self.job,"role":"worker","workspace":"exec"},key="no",status=403)
+        self.assertEqual(refused["error"],server.error_body(403,"exec_denied")["error"])
+        self.assertEqual(self.call("/v1/capabilities")["exec"]["enabled"],False)
+        proof = self.receive("write","writer")
+        names = {t["name"] for t in self.rpc("tools/list",{})["tools"]}
+        self.assertLessEqual({"workspace_edit","workspace_mkdir","workspace_move","workspace_delete"},names)
+        self.assertNotIn("workspace_exec",names)
+        edited = self.tool("workspace_edit",{**proof,"path":"notes.txt","old_text":"first","new_text":"second"})
+        self.assertEqual((edited["replacements"],(folder/"notes.txt").read_text()),(1,"second"))
+        self.worker("workspace_mkdir",{**proof,"path":"docs"})
+        self.worker("workspace_move",{**proof,"path":"notes.txt","to":"docs/notes.txt"})
+        missing = self.worker("workspace_delete",{**proof,"path":"docs/notes.txt"},status=422)["error"]
+        self.assertEqual((missing["reason"],missing["message"]),("sha256_required",REASONS["sha256_required"]))
+        self.worker("workspace_delete",{**proof,"path":"docs/notes.txt","expected_sha256":edited["sha256"]})
+        self.worker("workspace_delete",{**proof,"path":"docs"})
+        self.assertEqual(list(folder.iterdir()),[])
+        # A server started without --allow-exec does not have the tool at all.
+        self.worker("workspace_exec",{**proof,"command":"true"},status=404)
+        self.worker("report",{**proof,"outcome":"completed","output":"ok"})
+        (folder/"notes.txt").write_text("first")
+        reader = self.receive("read","reader")
+        for action,args in (("edit",{"path":"notes.txt","old_text":"first","new_text":"x"}),
+                            ("mkdir",{"path":"made"}),("move",{"path":"notes.txt","to":"other.txt"}),
+                            ("delete",{"path":"notes.txt","expected_sha256":hashlib.sha256(b"first").hexdigest()})):
+            denied = self.worker("workspace_"+action,{**reader,**args},status=403)["error"]
+            self.assertEqual((denied["code"],denied["message"]),("write_denied",server.HINTS["write_denied"]))
+        self.assertEqual([p.name for p in folder.iterdir()],["notes.txt"])
+        self.assertEqual((folder/"notes.txt").read_text(),"first")
+
+    @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
+    def test_a_granted_worker_runs_commands_and_the_owner_reads_the_record(self):
+        import server
+        folder = self.project(commands=True)
+        info = self.call("/v1/capabilities")
+        self.assertEqual((info["workspace"],info["exec"]["enabled"],info["exec"]["network"]),("exec",True,"none"))
+        for role in ("reviewer","researcher"):
+            self.call("/v1/jobs",{**self.job,"role":role,"workspace":"exec"},key="bad",status=403)
+        # A write grant is not an exec grant, on a server that allows both.
+        writer = self.receive("write","writer")
+        denied = self.worker("workspace_exec",{**writer,"command":"true"},status=403)["error"]
+        self.assertEqual((denied["code"],denied["message"]),("exec_denied",server.HINTS["exec_denied"]))
+        self.assertEqual(self.call("/v1/jobs/"+writer["id"]+"/runs")["data"],[])
+        self.worker("report",{**writer,"outcome":"completed","output":"ok"})
+        self.call("/v1/jobs",{**self.job,"role":"worker","workspace":"exec"},key="runner",status=201)
+        offer = self.worker("reserve",{})
+        proof = {k:offer[k] for k in ("id","ticket")}
+        self.assertEqual(self.call("/v1/jobs/"+proof["id"])["workspace"],"exec")
+        self.worker("workspace_exec",{**proof,"command":"true"},status=409)  # reserved, not received
+        self.assertEqual(self.worker("receive",proof)["workspace"],"exec")
+        self.assertIn("workspace_exec",[t["name"] for t in self.rpc("tools/list",{})["tools"]])
+        done = self.tool("workspace_exec",{**proof,"command":"cat notes.txt; echo made > made.txt; exit 4"})
+        self.assertEqual((done["outcome"],done["exit_code"],done["output"]),("exited",4,"first"))
+        self.assertEqual((folder/"made.txt").read_text(),"made\n")
+        bad = self.worker("workspace_exec",{**proof,"command":" "},status=422)["error"]
+        self.assertEqual((bad["reason"],bad["message"]),("invalid_command",REASONS["invalid_command"]))
+        runs = self.call("/v1/jobs/"+proof["id"]+"/runs")["data"]
+        self.assertEqual(len(runs),1)  # a refused request starts nothing and records nothing
+        self.assertEqual({k:runs[0][k] for k in ("command","cwd","timeout_seconds","outcome","exit_code",
+                                                  "output_bytes","output_sha256")},
+                         {"command":"cat notes.txt; echo made > made.txt; exit 4","cwd":".","timeout_seconds":60,
+                          "outcome":"exited","exit_code":4,"output_bytes":5,
+                          "output_sha256":hashlib.sha256(b"first").hexdigest()})
+        self.assertNotIn("output",runs[0])
+        self.assertLessEqual(runs[0]["started_at"],runs[0]["ended_at"])
+        self.call("/v1/jobs/"+"0"*8+"-0000-0000-0000-"+"0"*12+"/runs",status=404)
+        # One job runs a bounded number of commands.
+        raw = sqlite3.connect(self.db.path,isolation_level=None)
+        self.addCleanup(raw.close)
+        raw.executemany("INSERT INTO runs(job,started_at,command,cwd,timeout) VALUES(?,1,'true','.',1)",
+                        [(proof["id"],)]*(ledger.MAX_RUNS-1))
+        # The record is read 50 at a time, so a full one never outgrows a read.
+        seen, after, more = 0, 0, True
+        while more:
+            page = self.call(f"/v1/jobs/{proof['id']}/runs?after={after}")
+            self.assertLessEqual(len(page["data"]),50)
+            seen, after, more = seen + len(page["data"]), page["next_after"], page["more"]
+        self.assertEqual(seen,ledger.MAX_RUNS)
+        for bad in ("?after=x","?other=1","?after=1&after=2"):
+            self.assertEqual(self.call(f"/v1/jobs/{proof['id']}/runs{bad}",status=400)["error"]["code"],"invalid_after")
+        limit = self.worker("workspace_exec",{**proof,"command":"true"},status=429)["error"]
+        self.assertEqual((limit["code"],limit["message"]),("exec_limit",server.HINTS["exec_limit"]))
+        self.worker("report",{**proof,"outcome":"completed","output":"ok"})
+        self.worker("workspace_exec",{**proof,"command":"true"},status=409)
+
+    @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
+    def test_cancel_pause_and_report_each_end_a_running_command(self):
+        self.project(commands=True)
+        resume = lambda: self.call("/v1/quota/"+self.model+"/resume",{})
+        for way in ("cancel","pause","report"):
+            with self.subTest(way=way):
+                proof = self.receive("exec","stop-"+way)
+                pending = self.running(proof)
+                if way == "cancel":
+                    busy = self.worker("workspace_exec",{**proof,"command":"true"},status=409)["error"]
+                    self.assertEqual(busy["code"],"exec_busy")
+                    self.call("/v1/jobs/"+proof["id"]+"/cancel",{})
+                elif way == "pause":
+                    self.call("/v1/quota/"+self.model+"/pause",{})
+                else:
+                    self.worker("report",{**proof,"outcome":"failed"})
+                self.assertEqual(pending.result(timeout=30)["outcome"],"stopped")
+                run = self.call("/v1/jobs/"+proof["id"]+"/runs")["data"][-1]
+                self.assertEqual((run["outcome"],run["exit_code"]),("stopped",None))
+                if way == "pause":
+                    self.worker("report",{**proof,"outcome":"failed"})
+                resume()
+
+    @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
+    def test_a_stop_or_an_error_around_the_start_is_recorded_as_it_happened(self):
+        self.project(commands=True)
+        proof = self.receive("exec","edges")
+        real = self.db.workspace.plan
+        def plan(args, budget):
+            self.db.stop.set()  # the server begins to stop while the run is being recorded
+            return real(args, budget)
+        with mock.patch.object(self.db.workspace,"plan",plan):
+            self.assertEqual(self.worker("workspace_exec",{**proof,"command":"true"},status=503)["error"]["code"],
+                             "server_stopping")
+        self.db.stop.clear()
+        # A guard that fails after the command started: the record says it was stopped, not that it never ran.
+        with mock.patch.object(self.db,"_may_run",side_effect=[True, sqlite3.OperationalError("disk")]):
+            self.worker("workspace_exec",{**proof,"command":"sleep 300"},status=500)
+        self.assertEqual([r["outcome"] for r in self.call("/v1/jobs/"+proof["id"]+"/runs")["data"]],
+                         ["not_started","stopped"])
+
+    @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
+    def test_a_job_that_ended_after_the_check_starts_no_command(self):
+        self.project(commands=True)
+        proof = self.receive("exec","late")
+        # The job ends between the granting transaction and the start: no process is started.
+        with mock.patch.object(self.db,"_may_run",return_value=False), \
+                mock.patch.object(Workspace,"run",side_effect=AssertionError("started")):
+            refused = self.worker("workspace_exec",{**proof,"command":"true"},status=409)["error"]
+        self.assertEqual(refused["code"],"not_running")
+        run = self.call("/v1/jobs/"+proof["id"]+"/runs")["data"]
+        self.assertEqual([(r["outcome"],r["exit_code"]) for r in run],[("not_started",None)])
+        self.assertIsNotNone(run[0]["ended_at"])
+
+    @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
+    def test_a_stopping_server_ends_its_command_before_it_goes_on(self):
+        self.project(commands=True)
+        proof = self.receive("exec","halting")
+        pending = self.running(proof)
+        self.db.halt()
+        # halt() returned, so the command is gone and its end is on record.
+        self.assertEqual(self.db.runs(proof["id"])["data"][-1]["outcome"],"stopped")
+        self.assertEqual(pending.result(timeout=30)["outcome"],"stopped")
+        late = self.worker("workspace_exec",{**proof,"command":"true"},status=503)["error"]
+        self.assertEqual(late["code"],"server_stopping")
+        self.assertEqual(len(self.db.runs(proof["id"])["data"]),1)
 
     def ticket(self, access, role="worker"):
         self.call("/v1/jobs", {**self.job,"workspace":access,"role":role},key="project-job",status=201)
@@ -370,3 +550,77 @@ class APITests(unittest.TestCase):
         self.worker("receive",proof)
         self.project(name="other")
         self.worker("workspace_read",{**proof,"path":"notes.txt"},status=409)
+
+
+@unittest.skipUnless(confinement(), "needs macOS sandbox-exec, outside any other sandbox")
+class HangupTests(unittest.TestCase):
+    def test_closing_the_terminal_ends_the_command_before_the_server(self):
+        import os, select, signal, socket
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        home, project = root / "home", root / "project"
+        project.mkdir()
+        model = ledger.MODELS[0]
+        env = {"HOME": str(root), model.upper() + "_HOME": str(home), "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"]}
+        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "server.py")]
+        subprocess.run(command + ["init"], env=env, check=True, capture_output=True, timeout=20)
+        if model == "duetomation":
+            Ledger(home / "jobs.sqlite3").set_plan_consent(True)
+        with socket.socket() as a, socket.socket() as b:
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.1", 0))
+            owner_port, worker_port = a.getsockname()[1], b.getsockname()[1]
+        proc = subprocess.Popen(command + ["serve", "--port", str(owner_port), "--worker-port", str(worker_port),
+                                           "--workspace", str(project), "--allow-write", "--allow-exec"],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stderr.close)
+        self.assertTrue(select.select([proc.stdout], [], [], 20)[0])
+        proc.stdout.readline()
+        keys = {name: (home / (name + ".key")).read_text().strip() for name in ("owner", model)}
+
+        def call(port, key, path, data, idem=None):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            try:
+                headers = {"Authorization": "Bearer " + keys[key], "Content-Type": "application/json"}
+                headers.update({"Idempotency-Key": idem} if idem else {})
+                conn.request("POST", path, json.dumps(data).encode(), headers)
+                return json.loads(conn.getresponse().read())
+            finally:
+                conn.close()
+
+        call(owner_port, "owner", "/v1/jobs", {"model": model, "prompt": "x", "workspace": "exec"}, "hangup")
+        offer = call(worker_port, model, "/work/reserve", {})
+        proof = {k: offer[k] for k in ("id", "ticket")}
+        call(worker_port, model, "/work/receive", proof)
+        fifo = project / "ready.fifo"
+        os.mkfifo(fifo)
+        def release():  # a reader still waiting to open the pipe is let go
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        self.addCleanup(release)
+        pool = cf.ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(pool.shutdown)
+        ready = pool.submit(lambda: fifo.read_text())
+        pending = pool.submit(call, worker_port, model, "/work/workspace_exec",
+                              {**proof, "command": "sleep 300 & echo $! > ready.fifo; wait"})
+        child = int(ready.result(timeout=20))
+        proc.send_signal(signal.SIGHUP)
+        self.assertEqual(proc.wait(timeout=60), 0)
+        cf.wait([pending], timeout=30)
+        queue = select.kqueue()
+        self.addCleanup(queue.close)
+        try:
+            queue.control([select.kevent(child, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                         select.KQ_NOTE_EXIT)], 0)
+        except ProcessLookupError:
+            pass  # already gone
+        else:
+            self.assertEqual(len(queue.control(None, 1, 20)), 1)
+        db = sqlite3.connect(home / "jobs.sqlite3")
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT outcome FROM runs").fetchall(), [("stopped",)])

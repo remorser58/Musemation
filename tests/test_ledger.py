@@ -1,10 +1,11 @@
 import concurrent.futures as cf
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
 import unittest
 
-from ledger import Ledger, Problem
+from ledger import Ledger, Problem, digest
 from worker import invoke
 
 
@@ -29,6 +30,40 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(a["available"])
         self.assertNotIn("input", a)
         return a["id"], a["ticket"]
+
+    def test_an_older_ledger_gains_the_grant_column_and_the_run_table(self):
+        job = self.submit()
+        raw = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(raw.close)
+        raw.execute("ALTER TABLE jobs DROP COLUMN exec")  # as a release before commands left it
+        raw.execute("DROP TABLE runs")
+        self.db = self.restart()
+        self.assertEqual(self.db.get(job)["workspace"], "none")
+        self.assertEqual(self.db.runs(job), {"object":"list", "data":[], "next_after":0, "more":False})
+        self.assertEqual(self.submit(), job)  # the same key and request still match their record
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.db = self.restart()  # and a second start changes nothing
+        self.assertEqual([r[1] for r in raw.execute("PRAGMA table_info(jobs)")].count("exec"), 1)
+        with self.assertRaisesRegex(Problem, "job not found"):
+            self.db.runs("0" * 36)
+
+    def test_a_command_may_go_on_only_while_its_job_runs_in_time_and_unpaused(self):
+        self.submit(role="worker")
+        job, ticket = self.reserve()
+        stored = digest(ticket)
+        self.assertFalse(self.db._may_run(job, stored))  # offered, not running
+        self.db.accept(self.model, job, ticket)
+        self.assertTrue(self.db._may_run(job, stored))
+        self.assertFalse(self.db._may_run(job, digest("another ticket")))
+        self.assertFalse(self.db._may_run("0" * 36, stored))
+        self.db.control(self.model, True)
+        self.assertFalse(self.db._may_run(job, stored))
+        self.db.control(self.model, False)
+        self.assertTrue(self.db._may_run(job, stored))
+        self.now += 299
+        self.assertTrue(self.db._may_run(job, stored))
+        self.now += 1  # the deadline itself
+        self.assertFalse(self.db._may_run(job, stored))
 
     def test_repeat_across_restart_and_mismatched_payload(self):
         job = self.submit()

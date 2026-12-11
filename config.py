@@ -56,7 +56,7 @@ if __name__ == "__main__":
     commands.add_parser("omp")
     spec = commands.add_parser("connector")
     spec.add_argument("host", type=str.lower)
-    spec.add_argument("--workspace", choices=("none","read","write"),default="none")
+    spec.add_argument("--workspace", choices=("none","read","write","exec"),default="none")
     args = ap.parse_args()
     try:
         cfg = omp() if args.target == "omp" else connector(args.host, args.workspace)

@@ -31,11 +31,10 @@ TOOLS = [
 
 
 def catalog(mode):
+    """The tools of a server whose widest grant is mode: none, read, write or exec."""
     tools = list(TOOLS)
-    if mode in ("read", "write"):
-        for spec in workspace.TOOLS:
-            if spec["name"] == "workspace_write" and mode != "write":
-                continue
+    for spec in workspace.TOOLS:
+        if mode != "none" and workspace.allows(mode, spec["name"]):
             schema = spec["inputSchema"]
             tools.append({**spec, "inputSchema":{**schema,
                 "properties":{**schema["properties"], **IDENTITY},
@@ -44,9 +43,7 @@ def catalog(mode):
 
 
 def workspace_mode(db):
-    if db.workspace is None:
-        return "none"
-    return "write" if db.workspace.allow_write else "read"
+    return "none" if db.workspace is None else db.workspace.grant
 
 
 def invoke(db, model, action, args):
@@ -55,6 +52,8 @@ def invoke(db, model, action, args):
     schema = spec["inputSchema"]
     require(isinstance(args, dict) and set(schema["required"]) <= set(args) <= set(schema["properties"])
             and all(isinstance(args[k], str) for k in IDENTITY if k in args), "invalid_arguments")
+    if action == "workspace_exec":
+        return db.run_command(model, args)
     if action.startswith("workspace_"):
         return db.file_operation(model, action, args)
     require(all(isinstance(value, str) for value in args.values()), "invalid_arguments")

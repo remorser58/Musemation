@@ -85,6 +85,7 @@ python3 -B client.py get "$JOB_ID" --wait 20
 | `musemation_submit` | `model="musemation"`, `prompt`, `key`. 선택 사항은 `role`, `ttl_seconds`, `workspace`입니다. |
 | `musemation_get` | `id`, 선택 사항 `wait` 1~25초 |
 | `musemation_cancel` | `id` |
+| `musemation_runs` | `id`. 그 작업이 실행한 명령과 결과 기록입니다. 출력 본문은 없습니다. |
 | `musemation_quota` | 없음 |
 
 ## 원격 커넥터 설정
@@ -107,7 +108,7 @@ Muse에 사용자 지정 커넥터를 만들도록 요청합니다. 아래 OpenA
 
 JSON 작업자 경로는 각각 `/work/reserve`에 빈 객체, `/work/receive`에 `id`와 `ticket`, `/work/report`에 앞의 두 값과 `outcome`, 성공 시 `output`을 보냅니다. 실패값은 `failed`, `uncertain`, `quota_exhausted`, `login_required`입니다.
 
-## 파일 작업
+## 파일 작업과 명령 실행
 
 서버 소스와 개인 데이터 경로에서 분리된 전용 작업 사본의 절대 경로를 지정합니다. 기본은 폴더 접근 차단입니다.
 
@@ -117,9 +118,18 @@ python3 -B server.py serve --public-host connector.example.com --workspace /abso
 python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘.' --key review-02 --role reviewer --workspace read
 ```
 
-쓰기에는 서버 옵션 `--allow-write`, 요청 역할 `worker`, 작업 옵션 `--workspace write`가 모두 필요합니다. `reviewer`와 `researcher`는 읽기까지 가능합니다. 모든 파일 작업은 `running` 상태, 원래 루트의 식별자, 살아 있는 `id`와 `ticket`을 검사합니다. 취소·일시 정지·만료·완료 후에는 파일을 변경할 수 없습니다. 이미 수행한 파일 변경은 자동 복구되지 않습니다.
+권한은 `read`, `write`, `exec` 세 단계이고 뒤 단계가 앞 단계를 포함합니다. 쓰기(전체 교체, 부분 수정, 폴더 만들기, 이동, 삭제)에는 서버 옵션 `--allow-write`, 요청 역할 `worker`, 작업 옵션 `--workspace write`가 모두 필요합니다. `reviewer`와 `researcher`는 읽기까지 가능합니다. 모든 도구 호출은 `running` 상태, 원래 루트의 식별자, 살아 있는 `id`와 `ticket`을 검사합니다. 취소·일시 정지·만료·완료 후에는 파일을 변경할 수 없습니다. 이미 수행한 파일 변경은 자동 복구되지 않습니다.
 
-원격 MCP 또는 `POST /work/workspace_list`, `workspace_read`, `workspace_search`, `workspace_write`를 이용합니다. 모든 요청에 [파일 인자](WORKSPACE.md)와 함께 `id`와 `ticket`을 전달하세요. 셸과 임의 명령은 실행하지 않습니다. 읽은 파일과 결과는 외부 앱으로 전달될 수 있습니다.
+명령 실행에는 서버 옵션 `--allow-exec`, 요청 역할 `worker`, 작업 옵션 `--workspace exec`가 모두 필요합니다. macOS에서만 동작하고, 명령은 프로젝트 폴더에 갇혀 실행됩니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·시스템과 패키지의 데이터베이스는 읽을 수 없고, 네트워크는 막혀 있습니다. 소유자는 `--exec-read`와 `--exec-sockets`로 범위를 넓히고 `--exec-deny`로 더 막을 수 있습니다. 작업이 취소·일시 정지·보고·만료되면 실행 중인 명령도 끝납니다.
+
+```sh
+python3 -B server.py serve --public-host connector.example.com --workspace /absolute/path/to/project --allow-write --allow-exec
+python3 -B client.py submit musemation 'tests를 실행하고 실패를 고쳐 줘.' --key fix-03 --workspace exec
+# 그 작업이 실행한 명령과 결과 기록
+python3 -B client.py runs 작업ID
+```
+
+원격 MCP 또는 `POST /work/workspace_list`, `workspace_read`, `workspace_search`, `workspace_write`, `workspace_edit`, `workspace_mkdir`, `workspace_move`, `workspace_delete`, `workspace_exec`를 이용합니다. 모든 요청에 [도구 인자](WORKSPACE.md)와 함께 `id`와 `ticket`을 전달하세요. `--allow-exec` 없이는 셸과 임의 명령을 실행하지 않습니다. 읽은 파일, 명령 출력과 결과는 외부 앱으로 전달될 수 있습니다. 격리 범위와 한계는 [WORKSPACE.md](WORKSPACE.md)에 있습니다.
 
 ## 소유자 HTTP API
 

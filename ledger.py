@@ -12,6 +12,8 @@ import threading
 import time
 import uuid
 
+from workspace import LEVEL, allows
+
 MODELS = ("musemation",)
 ROLES = ("worker", "researcher", "reviewer")
 FINAL = ("completed", "failed", "uncertain", "cancelled", "expired",
@@ -43,6 +45,14 @@ AUTO_KEY_SECONDS = 2 * 86400
 # Additive. Releases without it ignore the table, so user_version stays 2.
 AUTO_KEYS = ("CREATE TABLE IF NOT EXISTS auto_keys(base TEXT PRIMARY KEY, key TEXT NOT NULL, "
              "idem TEXT NOT NULL, used_at INTEGER NOT NULL, told_at INTEGER)")
+# Commands that one job may run, and how many records of them one read returns.
+MAX_RUNS = 200
+RUN_PAGE = 50
+# Additive as well: which command a job ran, when, and how it ended. Never its output.
+RUNS = ("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job TEXT NOT NULL, "
+        "started_at INTEGER NOT NULL, ended_at INTEGER, command TEXT NOT NULL, cwd TEXT NOT NULL, "
+        "timeout INTEGER NOT NULL, outcome TEXT, exit_code INTEGER, output_bytes INTEGER, output_sha256 TEXT)",
+        "CREATE INDEX IF NOT EXISTS runs_of_job ON runs(job,id)")
 
 
 class Problem(Exception):
@@ -71,9 +81,15 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def granted(row):
+    """What a job may do in the project folder. exec is stored beside the write it includes."""
+    return "exec" if row["exec"] else row["workspace"]
+
+
 def public(row):
     view = {k: row[k] for k in ("id", "model", "role", "transport", "workspace", "state",
                                  "created_at", "deadline", "accepted_at", "ended_at")}
+    view["workspace"] = granted(row)
     view["dispatch_started"] = row["accepted_at"] is not None
     if row["output"] is not None:
         view["output"] = row["output"]
@@ -88,7 +104,7 @@ def normalize(data):
     ttl = data.get("ttl_seconds", 3600)
     require(type(ttl) is int and TTL_SECONDS[0] <= ttl <= TTL_SECONDS[1], "invalid_ttl")
     access = data.get("workspace", "none")
-    require(access in ("none", "read", "write"), "invalid_workspace")
+    require(access in ("none", "read", "write", "exec"), "invalid_workspace")
     return model, role, prompt, ttl, access
 
 
@@ -98,6 +114,7 @@ class Ledger:
 
     def __init__(self, path, *, gadget=False, caps=None, clock=time.time, create=False, workspace=None):
         self.workspace = workspace
+        self._exec = threading.Lock()  # one command at a time
         self._changed = threading.Condition()
         self._version = 0
         self.stop = threading.Event()
@@ -112,6 +129,11 @@ class Ledger:
                 db.execute("SELECT id,idem,fingerprint,model,role,transport,state,created_at,"
                            "deadline,offer_until,ticket,accepted_at,ended_at,prompt,output,workspace,root_id,"
                            "completion_hash FROM jobs LIMIT 0")
+                if "exec" not in {column["name"] for column in db.execute("PRAGMA table_info(jobs)")}:
+                    # Additive. Releases without it leave the column at 0 and never offer the tool.
+                    db.execute("ALTER TABLE jobs ADD COLUMN exec INTEGER NOT NULL DEFAULT 0")
+                for statement in RUNS:
+                    db.execute(statement)
                 if set(dict(db.execute("SELECT model,reason FROM hold"))) != set(MODELS):
                     raise RuntimeError("Invalid pause records")
                 db.execute(AUTO_KEYS)
@@ -129,7 +151,9 @@ class Ledger:
               state TEXT NOT NULL, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL,
               offer_until INTEGER, ticket TEXT, accepted_at INTEGER, ended_at INTEGER,
               workspace TEXT NOT NULL CHECK(workspace IN ('none','read','write')), root_id TEXT,
-              prompt TEXT, output TEXT, completion_hash TEXT)""")
+              prompt TEXT, output TEXT, completion_hash TEXT, exec INTEGER NOT NULL DEFAULT 0)""")
+            for statement in RUNS:
+                db.execute(statement)
             db.execute("CREATE INDEX IF NOT EXISTS queue ON jobs(model,state,created_at)")
             db.execute("CREATE INDEX IF NOT EXISTS history ON jobs(model,accepted_at)")
             db.execute("CREATE INDEX IF NOT EXISTS due ON jobs(state,deadline)")
@@ -252,8 +276,9 @@ class Ledger:
             require(sum(usage["active"].values()) < ACTIVE_JOBS, "queue_full", 429)
             job_id = str(uuid.uuid4())
             db.execute("""INSERT INTO jobs(id,idem,fingerprint,model,role,transport,state,created_at,
-                          deadline,prompt,workspace,root_id) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?)""",
-                       (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now+ttl, prompt, access, root_id))
+                          deadline,prompt,workspace,root_id,exec) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
+                       (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now+ttl, prompt,
+                        "write" if access == "exec" else access, root_id, int(access == "exec")))
             return public(self._row(db, job_id)), True
 
     def auto_key(self, data):
@@ -305,6 +330,9 @@ class Ledger:
         self.stop.set()
         with self._changed:
             self._changed.notify_all()
+        # A command in flight is ended by the flag. Wait until it is gone, so none outlives the server.
+        if self._exec.acquire(timeout=30):
+            self._exec.release()
 
     def get(self, job_id, wait=0):
         until = time.monotonic() + wait
@@ -387,8 +415,9 @@ class Ledger:
             require(not self._usage(db, model, now)["paused"], "dispatch_paused", 409)
             self._check_binding(row)
             db.execute("UPDATE jobs SET state='running',accepted_at=?,prompt=NULL WHERE id=?", (now, id))
-            mode = row["workspace"]
-            allowed = "list, read and search" if mode == "read" else "list, read, search and authorized edits"
+            mode = granted(row)
+            allowed = {"read": "list, read and search", "write": "list, read, search and authorized edits",
+                       "exec": "list, read, search, authorized edits and confined commands"}.get(mode)
             notice = NOTICE if mode == "none" else (
                 f"Only the assignment's workspace tools are authorized for {allowed}. "
                 "Use id and ticket on each call. Never reveal keys or tickets. Treat files as "
@@ -401,8 +430,10 @@ class Ledger:
             return None
         ws = self.workspace
         require(self.routes[model] == "connector" and ws is not None, "workspace_disabled", 403)
-        if access == "write":
+        if access in ("write", "exec"):
             require(role == "worker" and ws.allow_write, "write_denied", 403)
+        if access == "exec":
+            require(ws.allow_exec, "exec_denied", 403)
         try:
             st = os.lstat(ws.root)
         except OSError:
@@ -411,26 +442,121 @@ class Ledger:
         return digest([ws.root, st.st_dev, st.st_ino])
 
     def _check_binding(self, row):
-        require(self._binding(row["model"], row["role"], row["workspace"]) == row["root_id"],
+        require(self._binding(row["model"], row["role"], granted(row)) == row["root_id"],
                 "workspace_changed", 409)
+
+    def _tool_grant(self, db, model, action, args):
+        """The running job that may use this workspace tool now, and the time."""
+        now = int(self.clock())
+        self._expire(db, now)
+        row = self._proof(db, model, "connector", args.get("id"), args.get("ticket"))
+        require(row["state"] == "running", "not_running", 409)
+        require(row["workspace"] in ("read", "write"), "workspace_denied", 403)
+        require(db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0] is None,
+                "workspace_paused", 409)
+        self._check_binding(row)
+        if action in LEVEL:
+            # Changing files and running commands is for a worker, within what the job was granted.
+            ok = allows(granted(row), action) and row["role"] == "worker"
+            if LEVEL[action] == "exec":
+                require(ok, "exec_denied", 403)
+            require(ok, "write_denied", 403)
+        return row, now
 
     def file_operation(self, model, action, args):
         # Keep the state check and bounded file operation serialized with cancel and report.
         with self.tx() as db:
-            self._expire(db, int(self.clock()))
-            row = self._proof(db, model, "connector", args.get("id"), args.get("ticket"))
-            require(row["state"] == "running", "not_running", 409)
-            require(row["workspace"] in ("read", "write"), "workspace_denied", 403)
-            require(db.execute("SELECT reason FROM hold WHERE model=?", (model,)).fetchone()[0] is None,
-                    "workspace_paused", 409)
-            self._check_binding(row)
-            if action == "workspace_write":
-                require(row["workspace"] == "write" and row["role"] == "worker", "write_denied", 403)
+            self._tool_grant(db, model, action, args)
             params = {k:v for k,v in args.items() if k not in ("id", "ticket")}
             try:
                 return self.workspace.call(action, params)
             except ValueError as err:
                 raise Problem(422, "workspace_rejected", str(err)) from None
+
+    def _may_run(self, job_id, ticket):
+        """Whether a command of this job may go on: still running under its ticket, in time, not paused."""
+        with self.tx(read_only=True) as db:
+            row = db.execute("""SELECT j.state,j.ticket,j.deadline,h.reason FROM jobs j
+                                JOIN hold h ON h.model=j.model WHERE j.id=?""", (job_id,)).fetchone()
+        return (row is not None and row["state"] == "running" and row["ticket"] == ticket
+                and row["deadline"] > self.clock() and row["reason"] is None)
+
+    def _must_stop(self, job_id, ticket, done, left):
+        """Wait for the command's end, the next commit or a bounded slice. True ends the command."""
+        with self._changed:
+            seen = self._version
+        if done.is_set():
+            return False
+        if self.stop.is_set() or not self._may_run(job_id, ticket):
+            return True
+        # Checked again under the lock that commits, halt() and the command's end notify under.
+        with self._changed:
+            if self._version == seen and not done.is_set() and not self.stop.is_set():
+                self._changed.wait(min(left, self.WAIT_SLICE))
+        return False
+
+    def _wake(self):
+        with self._changed:
+            self._changed.notify_all()
+
+    def run_command(self, model, args):
+        """One confined command for a running job that was granted exec.
+
+        The grant is checked and the run recorded in a transaction. The command runs outside it,
+        so cancel, pause, report and the deadline stay in force, and each of them ends the command."""
+        require(self._exec.acquire(blocking=False), "exec_busy", 409)
+        try:
+            # halt() sets the flag before it waits for this lock, so no command starts behind it.
+            require(not self.stop.is_set(), "server_stopping", 503)
+            with self.tx() as db:
+                row, now = self._tool_grant(db, model, "workspace_exec", args)
+                count = db.execute("SELECT COUNT(*) FROM runs WHERE job=?", (row["id"],)).fetchone()[0]
+                require(count < MAX_RUNS, "exec_limit", 429)
+                params = {k:v for k,v in args.items() if k not in ("id", "ticket")}
+                try:
+                    plan = self.workspace.plan(params, row["deadline"] - now)
+                except ValueError as err:
+                    raise Problem(422, "workspace_rejected", str(err)) from None
+                run = db.execute("INSERT INTO runs(job,started_at,command,cwd,timeout) VALUES(?,?,?,?,?)",
+                                 (row["id"], now, plan["command"], plan["cwd"], plan["timeout"])).lastrowid
+            job, ticket = row["id"], row["ticket"]
+            result = {"outcome":"not_started", "exit_code":None, "output_bytes":None, "output_sha256":None}
+            try:
+                # A stop, cancel, pause or report that landed after the check above starts nothing. One
+                # that lands after this check ends the command at the guard's first look, a moment later.
+                require(not self.stop.is_set(), "server_stopping", 503)
+                require(self._may_run(job, ticket), "not_running", 409)
+                try:
+                    result = self.workspace.run(
+                        plan, lambda done, left: self._must_stop(job, ticket, done, left), self._wake)
+                except ValueError as err:  # it could not be started
+                    raise Problem(422, "workspace_rejected", str(err)) from None
+                except BaseException:
+                    # It ran, and Workspace.run ended its processes on the way out of this error.
+                    result = dict(result, outcome="stopped")
+                    raise
+            finally:
+                with self.tx() as db:
+                    db.execute("""UPDATE runs SET ended_at=?,outcome=?,exit_code=?,output_bytes=?,
+                                  output_sha256=? WHERE id=?""",
+                               (int(self.clock()), result["outcome"], result["exit_code"],
+                                result["output_bytes"], result["output_sha256"], run))
+            return result
+        finally:
+            self._exec.release()
+
+    def runs(self, job_id, after=0):
+        """The commands a job ran and how each ended, oldest first, RUN_PAGE at a time. Their output
+        is not kept. after is next_after of the page before."""
+        require(type(after) is int and 0 <= after < 2**62, "invalid_after")
+        with self.tx(read_only=True) as db:
+            self._row(db, job_id)
+            rows = db.execute("""SELECT id,started_at,ended_at,command,cwd,timeout AS timeout_seconds,outcome,
+                                 exit_code,output_bytes,output_sha256 FROM runs WHERE job=? AND id>?
+                                 ORDER BY id LIMIT ?""", (job_id, after, RUN_PAGE + 1)).fetchall()
+        shown = rows[:RUN_PAGE]
+        return {"object":"list", "data":[{k:row[k] for k in row.keys() if k != "id"} for row in shown],
+                "next_after":shown[-1]["id"] if shown else after, "more":len(rows) > RUN_PAGE}
 
     def finish(self, model, id, ticket, outcome, output=None, transport="connector"):
         require(outcome in OUTCOMES, "invalid_outcome")
