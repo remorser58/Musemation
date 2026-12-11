@@ -16,13 +16,47 @@ import time
 
 import chat
 import gadget
-from ledger import FINAL, MODELS, Ledger, Problem, require
+from ledger import (ACTIVE_JOBS, FINAL, MODELS, OUTPUT_BYTES, PROMPT_BYTES, TTL_SECONDS, VERSION,
+                    Ledger, Problem, require)
 import worker
 from workspace import Workspace
 
 LIMIT = 512 * 1024
 KEYS = ("owner",) + MODELS
 DEFAULT_HOME = Path.home() / ".musemation"
+ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_limit_error"}
+# What to do next, by error code. Programs branch on the code; this text is for people.
+HINTS = {
+    "unauthorized": "Use owner.key on the owner port and the worker key on the connector port.",
+    "invalid_idempotency_key": "Send Idempotency-Key with 1 to 96 characters from a-z, A-Z, 0-9 and ._:-.",
+    "idempotency_conflict": "This key already holds a different request. Use a new key for a new request.",
+    "invalid_model_or_role": f"Use model {MODELS[0]} and role worker, reviewer or researcher.",
+    "invalid_prompt": f"Send a non-empty prompt of at most {PROMPT_BYTES} UTF-8 bytes.",
+    "context_length_exceeded": f"The transcript exceeds {PROMPT_BYTES} UTF-8 bytes. Shorten or summarize it.",
+    "tools_unsupported": "Text only. Remove tools and tool_choice.",
+    "response_format_unsupported": "Text only. Remove response_format or set its type to text.",
+    "unsupported_chat_fields": "Send model, messages, stream and the controls that GET /v1/capabilities lists.",
+    "queue_full": "Wait for unfinished jobs to end.",
+    "job_not_found": "Use the id returned when the job was created.",
+    "manual": "Dispatch is paused. Resume it when you are ready.",
+    "uncertain": "A delivery could not be confirmed. Check the app for the earlier job, then resume dispatch.",
+    "quota_exhausted": "The provider reported its limit. Check the account, then resume dispatch.",
+    "login_required": "Sign in to the app again, then resume dispatch.",
+    "local_dispatch_cap": "The local five-hour dispatch cap is reached. Wait, or restart with a higher cap.",
+    "failed": "The worker reported a failure. Send a new request with a new key if you still need it.",
+    "cancelled": "The job was cancelled. Send a new request with a new key if you still need it.",
+    "expired": "The job passed its deadline before delivery. Send a new request with a new key.",
+    "workspace_disabled": "Start the server with --workspace to allow file access.",
+    "write_denied": "Writing needs --allow-write on the server, role worker and workspace write.",
+    "stale_or_wrong_ticket": "Call reserve again. A ticket belongs to one job.",
+    "muse_transport_changed": "The server now uses another transport than this request pinned. Submit again.",
+}
+
+
+def error_body(status, code, detail=None, **extra):
+    kind = ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
+    return {"error":{"code":code, "type":kind,
+                     "message":detail or HINTS.get(code) or code.replace("_", " "), **extra}}
 
 
 def private(home):
@@ -130,7 +164,7 @@ class Endpoint(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Musemation/0.2"
+    server_version = "Musemation/" + VERSION
     sys_version = ""
     timeout = 10
 
@@ -215,7 +249,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"object":"list", "data":[
                     {"id":m, "object":"model", "created":0, "owned_by":"local"} for m in MODELS]})
             if path == "/v1/capabilities":
-                return self.send(200, {"transport":db.routes, "chat":"text_only",
+                return self.send(200, {"object":MODELS[0] + ".capabilities", "version":VERSION,
+                    "idempotency":{"header":"Idempotency-Key", "required":True,
+                                   "unknown_outcome":"not_resent"},
+                    "limits":{"prompt_bytes":PROMPT_BYTES, "output_bytes":OUTPUT_BYTES,
+                              "ttl_seconds":list(TTL_SECONDS), "active_jobs":ACTIVE_JOBS,
+                              "request_bytes":LIMIT},
+                    "chat_controls_ignored":list(chat.IGNORED),
+                    "transport":db.routes, "chat":"text_only",
                     "connection":self.server.activity.snapshot(db.routes[MODELS[0]]),
                     "stream":"buffered_sse", "tools":False, "usage":False,
                     "chat_wait_seconds":self.server.chat_wait, "fallback":False,
@@ -247,8 +288,7 @@ class Handler(BaseHTTPRequestHandler):
             if state not in FINAL:
                 return self.send(202, job, headers)
             code = 429 if state == "quota_exhausted" else 409 if state == "cancelled" else 502
-            return self.send(code, {"error":{"code":state,"message":"Check the original job.",
-                                             "job_id":job["id"]}}, headers)
+            return self.send(code, error_body(code, state, job_id=job["id"]), headers)
         m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/cancel", path)
         if m:
             require(data == {})
@@ -266,11 +306,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.route_owner(data)
             return self.route_worker(user, data)
         except Problem as exc:
-            return self.send(exc.status, {"error":{"code":exc.code, "message":exc.message}})
+            return self.send(exc.status, error_body(exc.status, exc.code, exc.detail))
         except OSError:
             return
         except Exception:
-            return self.send(500, {"error":{"code":"internal_error","message":"Check stored state."}})
+            return self.send(500, error_body(500, "internal_error", "Check stored state."))
 
     do_POST = do_GET = dispatch
 

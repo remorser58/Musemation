@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 
+from ledger import VERSION
 from worker import catalog, GUIDE
 
 
@@ -43,7 +44,7 @@ def connector(host, workspace="none"):
                      "responses":{"200":{"description":"Success","content":{"application/json":{"schema":shape}}},
                                   "default":{"description":"Stop. Do not resend this task."}}}
         paths["/work/"+name] = {"post":operation}
-    return {"openapi":"3.0.3","info":{"title":"Musemation","version":"0.2.0","description":GUIDE},
+    return {"openapi":"3.0.3","info":{"title":"Musemation","version":VERSION,"description":GUIDE},
             "servers":[{"url":"https://"+host}],
             "paths":paths,"security":[{"worker_key":[]}],
             "components":{"securitySchemes":{"worker_key":{"type":"http","scheme":"bearer"}}}}

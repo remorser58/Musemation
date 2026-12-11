@@ -1,7 +1,7 @@
 """Small stateless MCP surface shared with the JSON connector routes."""
 import json
 import workspace
-from ledger import OUTCOMES, Problem, require
+from ledger import OUTCOMES, VERSION, Problem, require
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 IDENTITY = {"id": {"type": "string"}, "ticket": {"type": "string"}}
@@ -86,7 +86,7 @@ def rpc(db, model, request, *, observe=None):
         version = params.get("protocolVersion")
         result = {"protocolVersion":version if version in VERSIONS else VERSIONS[0],
                   "capabilities":{"tools":{"listChanged":False}},
-                  "serverInfo":{"name":model, "version":"0.2.0"}, "instructions":GUIDE}
+                  "serverInfo":{"name":model, "version":VERSION}, "instructions":GUIDE}
         if (observe is not None and version in VERSIONS
                 and isinstance(params.get("capabilities", {}), dict)
                 and isinstance(params.get("clientInfo", {}), dict)):

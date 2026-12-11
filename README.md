@@ -60,6 +60,7 @@ python3 -B server.py serve
 
 ```sh
 python3 -B client.py quota
+python3 -B client.py status
 python3 -B config.py omp
 ```
 
@@ -148,6 +149,10 @@ Chat Completions의 텍스트 요청 예시입니다.
 ```
 
 채팅은 기본 30초까지 기다립니다. 완료 시 200, 기다리는 중이면 202 JSON과 작업 ID, Location을 돌려줍니다. `--chat-wait`는 0~600초입니다. `stream=true`는 완성된 답변을 저장한 뒤 SSE로 일괄 반환합니다. 실시간 토큰 단위 전송, 이미지, 함수 호출, 모델의 시스템 권한 또는 토큰 집계는 지원하지 않습니다. 앱이 요청 키나 202를 지원하지 않으면 비동기 작업 API 또는 MCP를 사용하세요.
+
+일반 OpenAI 클라이언트가 기본으로 보내는 `temperature`, `max_tokens`, `stop`, `seed`, `user` 같은 조절값은 받되 적용하지 않습니다. 전체 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지 본문은 문자열 또는 `{"type":"text"}` 조각 배열을 받습니다. `stream_options.include_usage`를 보내도 사용량은 알 수 없어 내보내지 않습니다. 도구 호출과 JSON 응답 형식은 400 `tools_unsupported`, `response_format_unsupported`로 거절합니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
+
+오류는 `{"error":{"code":…,"type":…,"message":…}}` 형식입니다. 프로그램은 `code`로 분기하세요. `type`은 OpenAI 호환 분류이고 `message`는 다음에 할 일을 알려 줍니다. `python3 -B client.py status`는 버전, 한도, 멱등 처리 방식, 이번 실행의 작업자 접속 기록을 JSON 한 개로 출력합니다. 서버가 응답하지 않으면 종료 코드 1입니다.
 
 ## 장애 복구와 보관
 

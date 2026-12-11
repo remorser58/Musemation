@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from ledger import Ledger
+from ledger import PROMPT_BYTES, VERSION, Ledger
 from server import Endpoint, device_once, keys
 
 
@@ -157,6 +157,41 @@ class APITests(unittest.TestCase):
         self.worker("reserve",{"model":self.model},status=400)
         self.assertFalse(self.worker("reserve",{})["available"])
 
+    def test_stock_client_fields_error_envelope_and_contract(self):
+        path = "/v1/chat/completions"
+        stock = {"model":self.model, "temperature":0.2, "max_tokens":64, "user":"u", "stream":True,
+                 "stream_options":{"include_usage":True}, "tools":[], "response_format":{"type":"text"},
+                 "messages":[{"role":"system","content":"짧게"},
+                             {"role":"user","content":[{"type":"text","text":"첫 줄"},
+                                                       {"type":"text","text":"둘째 줄"}]}]}
+        self.assertEqual(self.call(path,stock,key="stock",status=202)["state"],"queued")
+        offer = self.worker("reserve",{})
+        task = self.worker("receive",{k:offer[k] for k in ("id","ticket")})
+        self.assertIn('{"role":"user","content":"첫 줄\\n둘째 줄"}',task["input"])
+        half = {"role":"system","content":"가"*5600}
+        for body, code in (({**self.chat,"tools":[{"type":"function"}]},"tools_unsupported"),
+                           ({**self.chat,"response_format":{"type":"json_object"}},
+                            "response_format_unsupported"),
+                           ({**self.chat,"logprobs":True},"unsupported_chat_fields"),
+                           ({**self.chat,"messages":[half,{**half,"role":"user"}]},
+                            "context_length_exceeded")):
+            error = self.call(path,body,key="bad",status=400)["error"]
+            self.assertEqual((error["code"],error["type"]),(code,"invalid_request_error"))
+            self.assertNotIn(error["message"],(code,code.replace("_"," ")))
+        denied = self.call("/v1/quota",hdr={"Authorization":"Bearer guess"},status=401)["error"]
+        self.assertEqual((denied["code"],denied["type"]),("unauthorized","authentication_error"))
+        missing = self.call("/v1/jobs/"+"0"*8+"-0000-0000-0000-"+"0"*12,status=404)["error"]
+        self.assertEqual((missing["code"],missing["type"]),("job_not_found","invalid_request_error"))
+        cap = self.call("/v1/capabilities")
+        self.assertEqual((cap["object"],cap["version"]),(self.model+".capabilities",VERSION))
+        self.assertEqual(cap["limits"]["prompt_bytes"],PROMPT_BYTES)
+        self.assertEqual((cap["idempotency"]["required"],"temperature" in cap["chat_controls_ignored"]),
+                         (True,True))
+        import client
+        hello = client.MCP().handle({"jsonrpc":"2.0","id":1,"method":"initialize",
+                                     "params":{"protocolVersion":"2025-11-25"}})
+        self.assertEqual(hello["result"]["serverInfo"]["version"],VERSION)
+
     def test_cli_to_mcp_and_stdio_back(self):
         env = {"MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}
         command = [sys.executable,"-B",str(Path(__file__).resolve().parents[1]/"client.py")]
@@ -168,6 +203,11 @@ class APITests(unittest.TestCase):
         replies = subprocess.check_output(command+["mcp"],input=data.encode(),env=env).splitlines()
         self.assertEqual(json.loads(json.loads(replies[1])["result"]["content"][0]["text"])["output"],
                          "verified")
+        status = json.loads(subprocess.check_output(command+["status"],env=env))
+        self.assertEqual(status["object"],self.model+".capabilities")
+        closed = next(k for k in env if k.endswith("_PORT"))
+        down = subprocess.run(command+["status"],env={**env,closed:"1"},capture_output=True)
+        self.assertEqual((down.returncode,down.stdout),(1,b""))
 
     def test_gadget_pin_no_credential_or_replay(self):
         self.db.routes[self.model]="gadget"
