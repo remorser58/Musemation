@@ -963,7 +963,10 @@ class Workspace:
         guard(done, left) waits at most left seconds, returns early once done is set and says whether
         the command must stop. wake() is called when the command has ended. Never call this while a
         lock or a ledger transaction is held."""
-        scratch = self._scratch_folder()
+        try:
+            scratch = self._scratch_folder()
+        except OSError as exc:
+            raise ValueError("exec_failed") from exc
         tools, sdk = _developer()
         name = pwd.getpwuid(os.getuid()).pw_name
         env = {"PATH": os.pathsep.join([*tools, os.environ.get("PATH", "/usr/bin:/bin")]),

@@ -119,6 +119,49 @@ class ProfileTests(Base):
                                 "disable-model-invocation": "true", "usage": "# Heading in a block text"})
         self.assertEqual(omp_profile.front_matter("no front matter"), {})
 
+    def test_folded_visibility_ends_at_dedented_comment(self):
+        path = self.agents / "private-skill/SKILL.md"
+        put(path, "---\nname: private-skill\ndisable-model-invocation: >\n  true\n# owner note\n"
+                  "description: |\n  # Heading\n  details\n---\nBody\n")
+        visible = self.built().text
+        self.assertNotIn("- private-skill:", visible)
+        self.assertEqual(omp_profile.front_matter(path.read_text())["description"], "# Heading details")
+
+    def test_relative_root_preserves_the_owners_home_alias(self):
+        alias = self.home / "my-skills"
+        alias.symlink_to(self.agents, target_is_directory=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.home)
+        with mock.patch.object(omp_profile, "render", return_value=RENDERED):
+            profile, _, _ = omp_profile.build(str(self.home), str(self.kit), "known-model", ["my-skills"])
+        self.assertEqual(profile.links(str(self.home))["my-skills"], str(self.agents))
+
+    def test_an_unreadable_later_line_excludes_the_decision_only(self):
+        path = "programming/references/pre-edit.md"
+        guide = self.kit / "skills" / path
+        put(guide, "first line\n" + "한" * (workspace.MAX_FILE // 3 + 1))
+        summary = self.built().summary()
+        self.assertEqual(summary["decisions"], ["review-work/references/change-risk.md"])
+        self.assertEqual(summary["decisions_missing"], [path])
+        put(guide, "가\n" * workspace.MAX_FILE)
+        self.assertIn(path, self.built().summary()["decisions"])
+
+    def test_changed_skill_during_staging_keeps_previous_manifest(self):
+        self.built()
+        path = self.home / omp_profile.FILE
+        previous = path.read_bytes()
+        source = self.agents / "refactor"
+        sync = os.fsync
+
+        def finish_stage(fd):
+            sync(fd)
+            source.rename(self.temp / "previous-skill")
+            source.mkdir()
+
+        with mock.patch("omp_profile.os.fsync", side_effect=finish_stage), self.assertRaises(ProfileError):
+            self.built()
+        self.assertEqual(path.read_bytes(), previous)
+
     def test_a_taken_name_is_prefixed_and_a_hidden_skill_stays_readable(self):
         skills, skipped = omp_profile.scan(self.roots)
         self.assertEqual(list(skills), ["programming", "refactor", "review-work", "insane-search", "agents/refactor"])
@@ -398,6 +441,21 @@ class ServedTests(Base):
         self.assertEqual(self.work("skill_read", {**proof, "name": "insane-search"}, 404)["error"]["code"],
                          "unknown_action")
 
+    @unittest.skipUnless(confinement(), "requires macOS command confinement")
+    def test_scratch_setup_io_error_is_recorded_before_launch(self):
+        project = self.temp / "project"
+        project.mkdir()
+        self.db.workspace = Workspace(str(project), allow_write=True, allow_exec=True,
+                                      links={"skill-library": str(self.agents)})
+        self.addCleanup(self.db.workspace.close)
+        proof = self.reserved("startup-io-error", "exec")
+        self.work("receive", proof)
+        with mock.patch("workspace._link", side_effect=OSError("disk unavailable")):
+            reply = self.work("workspace_exec", {**proof, "command": "true"}, 422)
+        self.assertEqual(reply["error"]["reason"], "exec_failed")
+        runs = self.call(f"/v1/jobs/{proof['id']}/runs")["data"]
+        self.assertEqual([(item["outcome"], item["exit_code"]) for item in runs], [("not_started", None)])
+
     def test_a_received_assignment_carries_the_profile_and_reads_skills_while_it_runs(self):
         self.db.profile = self.built()
         self.assertEqual(self.rpc("initialize", {"protocolVersion": "2025-06-18"})["instructions"],
@@ -510,24 +568,18 @@ class CommandTests(Base):
 
     @unittest.skipUnless((ROOT / ".git").exists(), "needs this repository's history")
     def test_the_earlier_digests_are_those_releases_specs(self):
+        # Compare the shipped JSON bytes as documents. This also works without an origin remote.
+        git = ["git", "-C", str(ROOT)]
+        if subprocess.check_output([*git, "rev-parse", "--is-shallow-repository"], text=True).strip() == "true":
+            self.skipTest("release artifacts require complete history")
+        name = "connector.openapi.json"
+        revisions = subprocess.check_output([*git, "log", "--format=%H", "--", name], text=True)
         found = set()
-        for commit in ("origin/main", "HEAD"):
-            log = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", commit, "--", "config.py"],
-                                 capture_output=True, text=True)
-            for revision in log.stdout.split():
-                folder = self.temp / revision
-                folder.mkdir(exist_ok=True)
-                archive = subprocess.run(["git", "-C", str(ROOT), "archive", revision], capture_output=True)
-                subprocess.run(["tar", "-x", "-C", str(folder)], input=archive.stdout, check=True)
-                spec = subprocess.run([sys.executable, "-B", "-I", "-c",
-                                       "import json,sys;sys.path.insert(0,'.');import config;"
-                                       "print(json.dumps(config.connector('connector.example.com')))"],
-                                      cwd=folder, capture_output=True, text=True)
-                if spec.returncode == 0:
-                    form = json.loads(spec.stdout)
-                    if form["info"]["version"] in ("0.2.0", "0.3.0"):
-                        found.add(connect.hashlib.sha256(connect.canonical(form, "HOST").encode()).hexdigest())
-        self.assertLessEqual(set(connect.EARLIER), found)
+        for revision in revisions.splitlines():
+            spec = json.loads(subprocess.check_output([*git, "show", f"{revision}:{name}"]))
+            if spec["info"]["version"] in ("0.2.0", "0.3.0"):
+                found.add(connect.hashlib.sha256(connect.canonical(spec, "HOST").encode()).hexdigest())
+        self.assertLessEqual(connect.EARLIER, found)
 
     def test_a_spec_an_earlier_release_generated_is_replaced_and_keeps_its_host(self):
         current = config.connector("connector.example.com")

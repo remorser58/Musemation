@@ -185,16 +185,27 @@ def front_matter(text):
     lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
         return {}
-    fields, key, block = {}, None, False
+    fields, key, block_indent = {}, None, None
     for line in lines[1:]:
-        if line.strip() == "---":
+        if line.rstrip() == "---":
             break
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is not None:
+            if indent and (block_indent == 0 or indent >= block_indent):
+                block_indent = block_indent or indent
+                fields[key] = (fields[key] + " " + line.strip()).strip()
+                continue
+            key, block_indent = None, None
+        if line.lstrip().startswith("#"):
+            continue
         match = re.match(r"([A-Za-z][A-Za-z0-9_-]*):(.*)$", line)
-        if match and not line[:1].isspace():
+        if match:
             key, value = match.group(1), match.group(2).strip()
-            block = bool(re.fullmatch(r"[>|][+-]?(\s+#.*)?", value))
-            fields[key] = "" if block else _scalar(value)
-        elif key is not None and line.strip() and (block or not line.lstrip().startswith("#")):
+            block_indent = 0 if re.fullmatch(r"[>|][+-]?(\s+#.*)?", value) else None
+            fields[key] = _scalar(value) if block_indent is None else ""
+        elif key is not None and indent:
             fields[key] = (fields[key] + " " + line.strip()).strip()
     return {k: " ".join(v.split()) for k, v in fields.items()}
 
@@ -283,23 +294,26 @@ def render(superkit, model, bun=None):
 
 
 def _servable(skills, path):
-    """Whether skill_read would serve this skill://<name>/<member> path."""
+    """Every line of a decision file must fit in a skill_read response."""
     name, _, member = path.partition("/")
-    if name not in skills:
-        return False
     try:
-        Profile({"skills": {name: skills[name]}, "roots": [], "text": ""}).read(name, member)
+        _, data, content = _skill_content(skills[name], member)
     except (LookupError, ValueError):
         return False
-    return True
+    return len(data) <= workspace.MAX_FILE or all(
+        len(line.encode("utf-8")) <= workspace.MAX_FILE for line in workspace._lines(content))
 
 
 def compose(rendered, skills):
     """The profile text: the preset as OMP wraps it for a subagent, then this connector's parts, and
     the decision procedures that skill_read would not serve."""
     parts = [f"<omp-model-preset>\n{rendered['opening']}{rendered['prompt']}{rendered['scope']}\n</omp-model-preset>"]
-    decisions = [(path, rule) for path, rule in rendered.get("decisions", []) if _servable(skills, path)]
-    unserved = [path for path, _ in rendered.get("decisions", []) if not _servable(skills, path)]
+    decisions, unserved = [], []
+    for path, rule in rendered.get("decisions", []):
+        if _servable(skills, path):
+            decisions.append((path, rule))
+        else:
+            unserved.append(path)
     if decisions:
         parts.append("<omp-decision-skills>\n" + DECISIONS + "\n" +
                      "\n".join(f"- skill://{path}: {rule}" for path, rule in decisions) + "\n</omp-decision-skills>")
@@ -333,7 +347,7 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     for root in roots:
         given = os.path.expanduser(root)
         path = os.path.realpath(given)  # links first, then .., as the shell would reach it
-        given = given if os.path.isabs(given) and ".." not in given.split("/") else path
+        given = os.path.abspath(given) if ".." not in given.split("/") else path
         if not os.path.isdir(path):
             raise ProfileError(f"{path} is not a folder. Pass existing skill folders with --skills.")
         identity = tuple(_identity(os.stat(path)))
@@ -355,16 +369,16 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     if len(raw) > PROFILE_BYTES:
         raise ProfileError(f"The profile would be {len(raw)} bytes, over {PROFILE_BYTES}. Choose fewer skills.")
     folders = [(root["path"], root["id"]) for root in resolved] + [(s["dir"], s["id"]) for s in skills.values()]
-    changed = [path for path, identity in folders if _folder_identity(path) != identity]
-    if changed:
-        raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed[:5]) +
-                           ". Build again.")
     fd, temp = tempfile.mkstemp(dir=home, prefix=STAGING[0], suffix=STAGING[1])  # private, one per build
     try:
         with os.fdopen(fd, "wb") as fp:
             fp.write(raw)
             fp.flush()
             os.fsync(fp.fileno())
+        changed = [path for path, identity in folders if _folder_identity(path) != identity]
+        if changed:
+            raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed[:5]) +
+                               ". Build again.")
         os.replace(temp, os.path.join(home, FILE))
     except BaseException:
         os.unlink(temp)
@@ -407,6 +421,28 @@ def _member(name):
     return (0 < len(plain) <= 128 and (plain[0].isalnum() or plain[0] == "_") and ".." not in plain
             and all(c.isalnum() or unicodedata.category(c).startswith("M") or c in _SEPARATORS for c in plain)
             and not _SECRET.search(plain))
+
+
+def _skill_content(skill, path):
+    parts = [part for part in path.split("/") if part != "."] if type(path) is str else []
+    if (not parts or len(path) > workspace.MAX_PATH or len(parts) > MAX_DEPTH or not all(map(_member, parts))
+            or parts[-1].rsplit(".", 1)[-1].lower() not in TEXT or "." not in parts[-1]):
+        raise ValueError("skill_path_denied")
+    try:
+        folder = _directory(skill["dir"])
+    except OSError:
+        raise ValueError("skill_changed") from None
+    try:
+        if _identity(os.fstat(folder)) != skill["id"]:
+            raise ValueError("skill_changed")
+        data = _member_bytes(folder, parts)
+        return "/".join(parts), data, _text(data)
+    except (FileNotFoundError, NotADirectoryError):
+        raise LookupError(path) from None
+    except OSError as exc:
+        raise ValueError("skill_path_denied" if exc.errno == errno.ELOOP else "skill_not_text") from None
+    finally:
+        os.close(folder)
 
 
 class Profile:
@@ -461,27 +497,9 @@ class Profile:
         skill = self.data["skills"].get(name) if type(name) is str else None
         if skill is None:
             raise LookupError(name)
-        parts = [part for part in path.split("/") if part != "."] if type(path) is str else []
-        if (not parts or len(parts) > MAX_DEPTH or not all(map(_member, parts))
-                or parts[-1].rsplit(".", 1)[-1].lower() not in TEXT or "." not in parts[-1]):
-            raise ValueError("skill_path_denied")
-        try:
-            folder = _directory(skill["dir"])
-        except OSError:
-            raise ValueError("skill_changed") from None
-        try:
-            if _identity(os.fstat(folder)) != skill["id"]:
-                raise ValueError("skill_changed")
-            data = _member_bytes(folder, parts)
-            content = _text(data)
-        except (FileNotFoundError, NotADirectoryError):
-            raise LookupError(path) from None
-        except OSError as exc:
-            raise ValueError("skill_path_denied" if exc.errno == errno.ELOOP else "skill_not_text") from None
-        finally:
-            os.close(folder)
+        relative, data, content = _skill_content(skill, path)
         whole = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "content": content}
-        return {"name": name, **workspace._window("/".join(parts), whole, {"start_line": start_line})}
+        return {"name": name, **workspace._window(relative, whole, {"start_line": start_line})}
 
 
 def _valid(data):
