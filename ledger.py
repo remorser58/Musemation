@@ -293,10 +293,12 @@ class Ledger:
     def told(self, key):
         """A client is being sent the failure of this automatic key. The first call starts
         the window in which that failure is repeated. Each call counts as a use of the key."""
+        # Read before the write lock is waited for, and the earliest return is kept, so
+        # neither contention nor two handlers committing out of order moves the window.
+        now = int(self.clock())
         with self.tx() as db:
-            now = int(self.clock())
-            db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE key=?",
-                       (now, now, key))
+            db.execute("UPDATE auto_keys SET used_at=MAX(used_at,?),told_at=MIN(COALESCE(told_at,?),?) "
+                       "WHERE key=?", (now, now, now, key))
 
     def halt(self):
         """The server is stopping: waiters return now with what is stored."""

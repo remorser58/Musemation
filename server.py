@@ -194,6 +194,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = 10
     committed = False  # True once a held stream has sent its 200 and headers
+    finished = False   # True once a whole response, or the last event of a held stream, was written
 
     def log_message(self, *args):
         pass
@@ -255,6 +256,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+        self.finished = True
 
     def hold(self, key, job, extra):
         """Keep one keyless stream open until its job ends. False when no hold is free."""
@@ -275,18 +277,22 @@ class Handler(BaseHTTPRequestHandler):
                 # some clients read one as an empty event.
                 self.wfile.write(b": waiting\n")
                 job = db.get(job["id"], self.server.keepalive)
-            if job["state"] == "completed":
-                self.wfile.write(chat.completion(job, True))
-            else:
-                self.wfile.write(chat.stream_error(failure(job)[1]))
-                if job["state"] in FINAL:
-                    # After the write: a stream found dropped here starts no window.
-                    db.told(key)
+            done = job["state"] == "completed"
+            self.wfile.write(chat.completion(job, True) if done else chat.stream_error(failure(job)[1]))
+            self.finished = True
+            if not done and job["state"] in FINAL:
+                # After the write: a stream found dropped here starts no window.
+                db.told(key)
         finally:
             self.server.holds.release()
         return True
 
     def fail(self, status, body):
+        if self.finished:
+            # Nothing may follow a finished response. The error being handled goes to the
+            # server's own output. A failure whose return was not recorded is repeated,
+            # never resent.
+            raise
         if not self.committed:
             return self.send(status, body)
         try:
@@ -369,9 +375,11 @@ class Handler(BaseHTTPRequestHandler):
             if code == 504:
                 # The same request sent again joins this job, so a client may retry at once.
                 headers.update({"X-Should-Retry":"true", "Retry-After":"1"})
-            elif keyless:
+            self.send(code, body, headers)
+            if keyless and code != 504:
+                # After the write: a reply that could not be written starts no window.
                 db.told(key)
-            return self.send(code, body, headers)
+            return
         m = re.fullmatch(r"/v1/jobs/([0-9a-f-]{36})/cancel", path)
         if m:
             require(data == {})

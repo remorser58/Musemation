@@ -1,5 +1,6 @@
 """Chat completions as a stock OpenAI client sends them. Synthetic replies and loopback only."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import patch
 import chat
 import ledger
 from ledger import Ledger
+import server
 from server import Endpoint, keys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -222,6 +224,68 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual(self.db.auto_key(request), key)
         now[0] += ledger.FAILURE_SECONDS
         self.assertNotEqual(self.db.auto_key(request), key)
+
+    def test_a_failure_reply_that_could_not_be_written_starts_no_window(self):
+        now = [1_800_000_000]
+        self.db.clock = lambda: now[0]
+        job = self.post(self.chat, 504)[0].getheader("X-Job-Id")
+        self.work("failed")
+        written = server.Handler.send
+
+        def send(handler, status, value=None, extra=None):
+            if status == 502:
+                raise BrokenPipeError  # the client is gone before the stored failure is written
+            return written(handler, status, value, extra)
+
+        with patch.object(server.Handler, "send", send):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                self.open(self.chat)
+        now[0] += ledger.FAILURE_SECONDS + 1
+        # That client never received the failure, so its retry gets it instead of a second job.
+        failed, body = self.post(self.chat, 502)
+        self.assertEqual((failed.getheader("X-Job-Id"), body["error"]["code"]), (job, "failed"))
+        self.assertEqual(self.queued(), 0)
+
+    def test_nothing_follows_the_failure_event_when_its_return_cannot_be_recorded(self):
+        response = self.open({**self.chat, "stream":True})
+        self.assertEqual(response.fp.readline(), b": waiting\n")
+        with patch.object(self.db, "told", side_effect=sqlite3.OperationalError("database is locked")), \
+                patch.object(self.srv, "handle_error") as reported:
+            job = self.work("failed")
+            frames = self.frames(response.read())
+        self.assertEqual([f["error"]["code"] for f in frames], ["failed"])
+        reported.assert_called_once()
+        # The return was not recorded, so the failure is repeated, and recorded on that return.
+        self.assertEqual(self.post(self.chat, 502)[0].getheader("X-Job-Id"), job)
+
+    def test_a_return_is_timed_before_the_ledger_is_waited_for_and_the_earliest_is_kept(self):
+        now = [1_800_000_000]
+        self.db.clock = lambda: now[0]
+        request = {"model":MODEL, "prompt":"p"}
+        key = self.db.auto_key(request)
+        self.db.submit(key, request)
+        self.work("failed")
+        opened = self.db.tx
+
+        @contextmanager
+        def slow(*args, **kwargs):
+            now[0] += 3  # three seconds pass while the write lock is waited for
+            with opened(*args, **kwargs) as db:
+                yield db
+
+        def stored():
+            raw = sqlite3.connect(self.db.path, isolation_level=None)
+            try:
+                return tuple(raw.execute("SELECT told_at,used_at FROM auto_keys WHERE key=?", (key,)).fetchone())
+            finally:
+                raw.close()
+
+        with patch.object(self.db, "tx", slow):
+            self.db.told(key)
+        self.assertEqual(stored(), (1_800_000_000, 1_800_000_000))
+        now[0] = 1_800_000_000 - 10  # a handler that wrote earlier commits later
+        self.db.told(key)
+        self.assertEqual(stored(), (1_800_000_000 - 10, 1_800_000_000))
 
     def test_a_stop_that_lands_after_the_check_is_not_slept_through(self):
         job, _ = self.db.submit("waiter", {"model":MODEL, "prompt":"p"})
