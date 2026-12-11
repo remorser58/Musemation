@@ -262,7 +262,8 @@ class Ledger:
         The same request joins its job while that job is unfinished and replays the answer
         for REPLAY_SECONDS. A failure is repeated for FAILURE_SECONDS from the first time it
         is returned. Only then may the same request start another job, so a client that
-        retries on its own cannot cause a second send."""
+        retries on its own cannot cause a second send. Looking a key up starts no window:
+        the server calls told() when it returns the failure."""
         base = digest(list(normalize(data)))
         with self.tx() as db:
             now = int(self.clock())
@@ -278,8 +279,7 @@ class Ledger:
                 else:
                     keep = now - job["ended_at"] < REPLAY_SECONDS
                 if keep:
-                    db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE base=?",
-                               (now, now if failed else None, base))
+                    db.execute("UPDATE auto_keys SET used_at=? WHERE base=?", (now, base))
                     return row["key"]
             key = "auto." + uuid.uuid4().hex
             # Forget keys by their last use, and never the key of an unfinished job.
@@ -291,10 +291,12 @@ class Ledger:
             return key
 
     def told(self, key):
-        """A waiting client was just sent the failure of this automatic key."""
+        """A client is being sent the failure of this automatic key. The first call starts
+        the window in which that failure is repeated. Each call counts as a use of the key."""
         with self.tx() as db:
-            db.execute("UPDATE auto_keys SET told_at=COALESCE(told_at,?) WHERE key=?",
-                       (int(self.clock()), key))
+            now = int(self.clock())
+            db.execute("UPDATE auto_keys SET used_at=?,told_at=COALESCE(told_at,?) WHERE key=?",
+                       (now, now, key))
 
     def halt(self):
         """The server is stopping: waiters return now with what is stored."""
@@ -327,8 +329,10 @@ class Ledger:
                 return item
             # A commit after the read above ends the wait at once. The bounded slice still
             # observes a deadline that falls due and a writer in another process.
+            # The stop flag is read again under the lock that halt() notifies under, so a
+            # stop that lands after the check above cannot be slept through.
             with self._changed:
-                if self._version == seen:
+                if self._version == seen and not self.stop.is_set():
                     self._changed.wait(min(delay, self.WAIT_SLICE, max(.01, next_due - self.clock() + .01)))
 
     def cancel(self, job_id):

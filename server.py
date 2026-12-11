@@ -46,9 +46,12 @@ HINTS = {
     "quota_exhausted": "The provider reported its limit. Check the account, then resume dispatch.",
     "login_required": "Sign in to the app again, then resume dispatch.",
     "local_dispatch_cap": "The local five-hour dispatch cap is reached. Wait, or restart with a higher cap.",
-    "failed": "The worker reported a failure. Send a new request with a new key if you still need it.",
-    "cancelled": "The job was cancelled. Send a new request with a new key if you still need it.",
-    "expired": "The job passed its deadline before delivery. Send a new request with a new key.",
+    "failed": "The worker reported a failure. Nothing is sent again on its own. Use a new key to try "
+              "again; a request without a key may try again after a minute.",
+    "cancelled": "The job was cancelled. Nothing is sent again on its own. Use a new key to try again; "
+                 "a request without a key may try again after a minute.",
+    "expired": "The job passed its deadline before delivery. Use a new key to send it again; a request "
+               "without a key may try again after a minute.",
     "workspace_disabled": "Start the server with --workspace to allow file access.",
     "write_denied": "Writing needs --allow-write on the server, role worker and workspace write.",
     "stale_or_wrong_ticket": "Call reserve again. A ticket belongs to one job.",
@@ -275,9 +278,10 @@ class Handler(BaseHTTPRequestHandler):
             if job["state"] == "completed":
                 self.wfile.write(chat.completion(job, True))
             else:
-                if job["state"] in FINAL:
-                    db.told(key)
                 self.wfile.write(chat.stream_error(failure(job)[1]))
+                if job["state"] in FINAL:
+                    # After the write: a stream found dropped here starts no window.
+                    db.told(key)
         finally:
             self.server.holds.release()
         return True

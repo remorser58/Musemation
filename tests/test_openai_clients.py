@@ -200,6 +200,44 @@ class KeylessChat(unittest.TestCase):
         now[0] += 1
         self.assertNotEqual(self.post(self.chat, 504)[0].getheader("X-Job-Id"), job)
 
+    def test_only_a_returned_failure_starts_its_window_and_counts_as_use(self):
+        now = [1_800_000_000]
+        self.db.clock = lambda: now[0]
+        request = {"model":MODEL, "prompt":"p"}
+        key = self.db.auto_key(request)
+        self.db.submit(key, request)
+        self.work("failed")
+        # Looking the key up is not a return: however long ago the job failed, the key is kept.
+        self.assertEqual(self.db.auto_key(request), key)
+        now[0] += ledger.FAILURE_SECONDS + 1
+        self.assertEqual(self.db.auto_key(request), key)
+        # The return counts as a use, so the clean-up run by an unrelated request keeps the key.
+        raw = sqlite3.connect(self.db.path, isolation_level=None)
+        try:
+            raw.execute("UPDATE auto_keys SET used_at=1")
+        finally:
+            raw.close()
+        self.db.told(key)
+        self.db.auto_key({"model":MODEL, "prompt":"another request"})
+        self.assertEqual(self.db.auto_key(request), key)
+        now[0] += ledger.FAILURE_SECONDS
+        self.assertNotEqual(self.db.auto_key(request), key)
+
+    def test_a_stop_that_lands_after_the_check_is_not_slept_through(self):
+        job, _ = self.db.submit("waiter", {"model":MODEL, "prompt":"p"})
+        real, checks = self.db.stop.is_set, []
+
+        def is_set():
+            checks.append(None)
+            if len(checks) == 1:
+                self.db.halt()  # the stop arrives just after this check answered "not stopping"
+                return False
+            return real()
+
+        with patch.object(self.db.stop, "is_set", is_set), \
+                patch.object(self.db._changed, "wait", side_effect=AssertionError("slept through a stop")):
+            self.assertEqual(self.db.get(job["id"], 30)["state"], "queued")
+
     def test_a_stopping_server_ends_held_streams_with_an_event(self):
         self.srv.keepalive = 60  # only the stop signal can end this wait in time
         response = self.open({**self.chat, "stream":True})
@@ -261,11 +299,11 @@ class ServedFlag(unittest.TestCase):
         home = Path(temp.name).resolve()
         token = keys(home, True)["owner"]
         store(home)
-        ports = []
-        for _ in range(2):
-            with socket.socket() as probe:
-                probe.bind(("127.0.0.1", 0))
-                ports.append(str(probe.getsockname()[1]))
+        # Both sockets stay bound until both numbers are known, so the two ports differ.
+        with socket.socket() as first, socket.socket() as second:
+            first.bind(("127.0.0.1", 0))
+            second.bind(("127.0.0.1", 0))
+            ports = [str(first.getsockname()[1]), str(second.getsockname()[1])]
         env = {"HOME":str(home), "MUSEMATION_HOME":str(home), "LC_ALL":"C.UTF-8"}
         proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "server.py"), "serve", "--keyless-chat",
                                  "--port", ports[0], "--worker-port", ports[1]],
