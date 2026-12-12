@@ -133,6 +133,24 @@ class ProductSetupTests(unittest.TestCase):
         self.assertIn("--keyless-chat", captured[0])
         self.assertNotIn("--browser-chromium", captured[0])
 
+    def test_both_listeners_start_without_dns(self):
+        result = self.command("setup", "--backend", "connector")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        db = Ledger(self.home / "jobs.sqlite3")
+        auth = server.keys(self.home)
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("DNS unavailable")) as lookup:
+            for owner in (True, False):
+                with self.subTest(owner=owner):
+                    name = "owner" if owner else MODEL
+                    listener = server.Endpoint(0, db, {name: auth[name]}, owner, product=owner)
+                    self.addCleanup(listener.server_close)
+                    self.assertEqual(listener.server_address[0], "127.0.0.1")
+                    self.assertEqual(listener.server_name, "127.0.0.1")
+                    self.assertEqual(listener.server_port, listener.socket.getsockname()[1])
+                    with socket.create_connection(listener.server_address, timeout=1):
+                        pass
+            lookup.assert_not_called()
+
     def test_foreground_product_launch_health_and_shutdown(self):
         port, worker = ports()
         init = self.command("setup", "--backend", "connector", "--port", str(port), "--worker-port", str(worker))

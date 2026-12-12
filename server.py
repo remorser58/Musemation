@@ -10,6 +10,7 @@ import re
 import secrets
 import signal
 import socket
+from socketserver import TCPServer
 import stat
 import sys
 import threading
@@ -284,6 +285,12 @@ class Endpoint(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(32 if owner else 12)
         self.holds = threading.BoundedSemaphore(self.held)
         super().__init__(("127.0.0.1", port), Handler)
+
+    def server_bind(self):
+        # Both listeners use numeric loopback. Binding must not wait for a
+        # reverse DNS lookup; Host authentication is checked separately.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def drain(self, seconds):
         """Let held streams send their last event before the process exits."""
