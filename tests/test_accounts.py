@@ -368,6 +368,39 @@ class AccountAPITests(APIHarness):
         self.assertEqual(self.call("/v1/jobs/" + job["id"])["output"], "red only")
         self.assertEqual(self.call("/v1/accounts")["data"][-1]["dispatches_5h"], 1)
 
+    def test_readiness_needs_contact_from_an_enabled_account(self):
+        self.owner.product = True
+        self.call("/v1/accounts/default/pause", {})
+        self.worker("reserve", {}, "account.red")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.call("/v1/accounts/red/pause", {})
+        self.assertIsNone(self.call("/v1/accounts")["paused"])
+        waiting = self.call("/v1/readiness", status=503)
+        self.assertEqual((waiting["ready"], waiting["code"]), (False, "connector_requires_worker"))
+        self.rpc("initialize", {"protocolVersion":"2025-06-18"}, "account.red")
+        self.assertFalse(self.call("/v1/readiness", status=503)["ready"])
+
+        self.rpc("initialize", {"protocolVersion":"2025-06-18"}, "account.blue")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.assertEqual(self.worker("reserve", {}, "account.red")["reason"], "manual")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.call("/v1/accounts/blue/pause", {})
+        self.assertEqual(self.call("/v1/readiness", status=503)["code"], "manual")
+        self.call("/v1/accounts/red/resume", {})
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+
+    def test_completed_reply_from_capped_account_does_not_qualify_unseen_workers(self):
+        self.owner.product = True
+        self.db.account_cap = 1
+        self.submit_to("red", "red-only")
+        self.complete("account.red", "reply")
+        waiting = self.call("/v1/readiness", status=503)
+        self.assertTrue(waiting["provider_live_verified"])
+        self.assertEqual(waiting["code"], "connector_requires_worker")
+        self.assertIsNotNone(self.call("/v1/capabilities")["connection"]["worker_seen_at"])
+        self.rpc("tools/call", {"name":"reserve", "arguments":{}}, "account.blue")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+
     def test_provider_hold_and_manual_route_pause_are_independent(self):
         job = self.submit_to("red", "first")
         proof = self.proof("red")

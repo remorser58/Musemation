@@ -56,18 +56,17 @@ def readiness(db):
                             else "gadget_session_not_verified",
         "provider": MODEL, "transport": route,
     }
+    quota, accounts = db.dispatch_status(MODEL)
+    eligible = {name for name, account in accounts.items() if not account["paused"]}
     observation = getattr(db, "_connection_status", None)
-    seen = observation.snapshot(route) if observation else {}
+    seen = observation.snapshot(route, eligible=eligible) if observation else {}
     reply_seen = state.get("reply_seen_at", seen.get("reply_seen_at"))
     if ((route == "connector" and seen.get("worker_seen_at") is not None)
             or (route == "gadget" and reply_seen is not None)):
         state.update(ready=True, code="ready")
     result = {"object": ALIAS + ".readiness", **state,
               "provider_live_verified": reply_seen is not None, "reply_seen_at": reply_seen}
-    # This is readiness to attempt a turn, not a successful live model check.
-    if hasattr(db, "billing") and db.billing() != "claude_plan_opt_in":
-        result.update(ready=False, code="duet_credit_source_unverified")
-    quota = db.quota()[MODEL]
+    # Route holds include the provider's billing gate and take precedence over contact.
     if quota["paused"]:
         result.update(ready=False, code=quota["paused"])
     result["active_jobs"] = quota["active"]

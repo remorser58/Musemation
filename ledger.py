@@ -385,14 +385,17 @@ class Ledger:
                                    queued=row["queued"] if row else 0, in_flight=row["in_flight"] if row else 0)
         return result
 
-    def accounts_view(self):
+    def dispatch_status(self, model):
+        """Read route and account holds together, including any caps that just expired."""
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
-            accounts = self._accounts(db, MODELS[0], now)
-            # paused is the stop of the whole route. A caller sees it without trying each account.
-            return {"object":"list", "paused":self._usage(db, MODELS[0], now, accounts)["paused"],
-                    "data":list(accounts.values())}
+            accounts = self._accounts(db, model, now)
+            return self._usage(db, model, now, accounts), accounts
+
+    def accounts_view(self):
+        usage, accounts = self.dispatch_status(MODELS[0])
+        return {"object":"list", "paused":usage["paused"], "data":list(accounts.values())}
 
     def account_control(self, account, pause):
         model = MODELS[0]
@@ -418,10 +421,7 @@ class Ledger:
                               "LIMIT 1", (account,)).fetchone() is not None
 
     def quota(self):
-        with self.tx() as db:
-            now = int(self.clock())
-            self._expire(db, now)
-            return {m: self._usage(db, m, now, self._accounts(db, m, now)) for m in MODELS}
+        return {model: self.dispatch_status(model)[0] for model in MODELS}
 
     def control(self, model, pause):
         require(model in MODELS, "unknown_model")

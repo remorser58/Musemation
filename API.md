@@ -75,7 +75,7 @@ The optional `X-Muse-Transport` header must match the currently advertised trans
 
 ## Readiness and account boundaries
 
-`ready=true` means the current transport appears able to attempt one turn. In connector mode, a successful authenticated worker contact since startup is enough, even an empty reservation. This observation lasts until restart and does not guarantee the worker is still online. A dispatch hold takes precedence and returns HTTP 503.
+`ready=true` means the current transport appears able to attempt one turn. Connector mode requires at least one currently enabled account with successful authenticated contact since startup. An empty reservation counts. If only paused or capped accounts have connected, readiness returns HTTP 503 with `connector_requires_worker` until an enabled account connects or a previously seen account becomes eligible again. A route-wide hold takes precedence. Contact history lasts until restart and does not guarantee the worker is still online.
 
 `provider_live_verified` becomes true only after a completed reply has been recorded during this process run, with `reply_seen_at`. Browser startup, a login page or a successful local fixture is not external provider proof.
 

@@ -250,18 +250,21 @@ class ConnectionStatus:
     def __init__(self, clock):
         self._lock = threading.Lock()
         self._clock = clock
-        self._worker = self._reply = None
+        self._workers = {}
+        self._reply = None
 
-    def observe(self, action, result):
+    def observe(self, action, result, account=DEFAULT_ACCOUNT):
         with self._lock:
-            self._worker = int(self._clock())
+            self._workers[account] = int(self._clock())
             if (action == "report" and result.get("state") == "completed"
                     and result.get("replay") is False):
-                self._reply = self._worker
+                self._reply = self._workers[account]
 
-    def snapshot(self, transport):
+    def snapshot(self, transport, *, eligible=None):
         with self._lock:
-            return {"transport":transport, "worker_seen_at":self._worker,
+            last = max((at for account, at in self._workers.items()
+                        if eligible is None or account in eligible), default=None)
+            return {"transport":transport, "worker_seen_at":last,
                     "reply_seen_at":self._reply}
 
 
@@ -459,15 +462,19 @@ class Handler(BaseHTTPRequestHandler):
         require(db.routes[model] == "connector", "inactive_transport", 403)
         require(account in db.worker_accounts(model), "unauthorized", 401)
         require(self.command == "POST", "post_only", 405)
+
+        def observe(action, result):
+            self.server.activity.observe(action, result, account)
+
         if self.path == "/mcp":
             require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
                     "unsupported_protocol")
-            result = worker.rpc(db, model, data, account=account, observe=self.server.activity.observe, explain=error_body)
+            result = worker.rpc(db, model, data, account=account, observe=observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
         m = re.fullmatch(r"/work/(reserve|receive|report|skill_read|workspace_[a-z]{1,16})", self.path)
         require(m, "not_found", 404)
         result = worker.invoke(db, model, m.group(1), data, account=account)
-        self.server.activity.observe(m.group(1), result)
+        observe(m.group(1), result)
         return self.send(200, result)
 
     def route_owner(self, data):
