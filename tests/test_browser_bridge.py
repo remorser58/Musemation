@@ -20,7 +20,7 @@ class BrowserBridgeTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(prefix="twoapi-bridge-")
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name)
+        self.home = Path(self.temp.name).resolve()
 
     def bridge(self, **kwargs):
         bridge = BrowserBridge("musemation", self.home, sys.executable, **kwargs)
@@ -52,6 +52,22 @@ class BrowserBridgeTests(unittest.TestCase):
             second._prepare()
         first.close()
         second._prepare()
+
+    def test_named_profiles_have_separate_locks_and_receipts(self):
+        for provider in ("duetomation", "musemation"):
+            with self.subTest(provider=provider):
+                with BrowserBridge(provider, self.home, sys.executable) as first, \
+                        BrowserBridge(provider, self.home, sys.executable, account="team-a") as named:
+                    first._prepare()
+                    named._prepare()
+                    self.assertNotEqual(first.profile_path, named.profile_path)
+                    self.assertNotEqual(first.receipts, named.receipts)
+                    self.assertEqual(named.profile.stat().st_mode & 0o777, 0o700)
+                    with BrowserBridge(provider, self.home, sys.executable, account="team-a") as duplicate:
+                        with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
+                            duplicate._prepare()
+                with self.assertRaisesRegex(BrowserError, "invalid_account"):
+                    BrowserBridge(provider, self.home, sys.executable, account="../default")
 
     def test_existing_unmarked_profile_is_not_adopted(self):
         bridge = self.bridge()

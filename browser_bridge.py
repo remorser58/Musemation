@@ -20,6 +20,8 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from ledger import DEFAULT_ACCOUNT, valid_account
+
 MAX_FRAME = 1024 * 1024
 MAX_ENVELOPE = 48 * 1024
 PROVIDERS = {"duet": "duetomation", "duetomation": "duetomation",
@@ -71,9 +73,11 @@ class BrowserBridge:
     after the request reaches the driver is conservatively uncertain.
     """
 
-    def __init__(self, provider, home, chromium, url=None, headless=False):
+    def __init__(self, provider, home, chromium, url=None, headless=False, account=DEFAULT_ACCOUNT):
         if provider not in PROVIDERS:
             raise BrowserError("unknown_browser_provider")
+        if not valid_account(account):
+            raise BrowserError("invalid_account")
         self.provider = PROVIDERS[provider]
         self.home = Path(home).expanduser().absolute()
         self.url = provider_url(self.provider, url)
@@ -81,7 +85,10 @@ class BrowserBridge:
         if not Path(self.chromium).is_file() or not os.access(self.chromium, os.X_OK):
             raise BrowserError("chromium_missing")
         self.headless = bool(headless)
-        self.profile_path = self.home / "browser" / self.provider
+        area = self.home / "browser"
+        if account != DEFAULT_ACCOUNT:
+            area = area / ("account-" + account)
+        self.profile_path = area / self.provider
         self._state = threading.RLock()
         self._launch = threading.Lock()
         self._write = threading.Lock()
@@ -95,9 +102,11 @@ class BrowserBridge:
         if self._lockfile is not None:
             return
         private_directory(self.home)
-        area = self.home / "browser"
-        private_directory(area)
-        self.profile = area / self.provider
+        private_directory(self.home / "browser")
+        area = self.profile_path.parent
+        if area != self.home / "browser":
+            private_directory(area)
+        self.profile = self.profile_path
         private_directory(self.profile)
         self.receipts = area / (self.provider + "-receipts")
         private_directory(self.receipts)

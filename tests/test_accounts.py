@@ -1,6 +1,7 @@
 """Account ownership across SQLite restarts, the two HTTP listeners and stateless MCP.
 All keys, requests, replies and project files in these tests are disposable."""
 import concurrent.futures as cf
+import http.client
 import json
 import os
 from pathlib import Path
@@ -367,6 +368,35 @@ class AccountAPITests(APIHarness):
         self.assertTrue(self.worker("report", report, red)["replay"])
         self.assertEqual(self.call("/v1/jobs/" + job["id"])["output"], "red only")
         self.assertEqual(self.call("/v1/accounts")["data"][-1]["dispatches_5h"], 1)
+
+    def test_2api_account_header_separates_replay_keys_in_both_text_apis(self):
+        self.owner.product = True
+        self.owner.keyless = True
+        messages = {"model":MODEL, "messages":[{"role":"user", "content":"same question"}]}
+        response = {"model":MODEL, "input":"same question", "background":True}
+        for path, data, status in [("/v1/chat/completions", messages, 504), ("/v1/responses", response, 200)]:
+            with self.subTest(path=path):
+                self.call(path, data, hdr={"X-Worker-Account":"absent"}, status=404)
+                self.call(path, data, hdr={"X-Worker-Account":"../red"}, status=400)
+                ids = []
+                for name in ("red", "blue", "red"):
+                    conn = http.client.HTTPConnection("127.0.0.1", self.owner.server_port, timeout=5)
+                    try:
+                        conn.request("POST", path, json.dumps(data).encode(), {
+                            "Content-Type":"application/json", "Authorization":"Bearer " + self.auth["owner"],
+                            "X-Worker-Account":name})
+                        reply = conn.getresponse()
+                        body = reply.read()
+                        self.assertEqual(reply.status, status, body)
+                        ids.append(reply.getheader("X-Job-Id"))
+                    finally:
+                        conn.close()
+                    self.assertEqual(self.db.get(ids[-1])["account"], name)
+                self.assertEqual(ids[0], ids[2])
+                self.assertNotEqual(ids[0], ids[1])
+                self.assertEqual(self.proof("blue")["id"], ids[1])
+                for uid in set(ids):
+                    self.db.cancel(uid)
 
     def test_readiness_needs_contact_from_an_enabled_account(self):
         self.owner.product = True

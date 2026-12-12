@@ -137,6 +137,18 @@ class Ledger:
 
     def __init__(self, path, *, gadget=False, caps=None, clock=time.time, create=False, workspace=None,
                  profile=None, accounts=(DEFAULT_ACCOUNT,), account_cap=None, browser_binding=None):
+        # A pool has one immutable transport identity. A change of members, profiles or
+        # channels never transfers queued text to the new pool. Keep the single-profile hash.
+        self.browser_accounts = (DEFAULT_ACCOUNT,)
+        if isinstance(browser_binding, dict):
+            require(accounts in ((DEFAULT_ACCOUNT,), [DEFAULT_ACCOUNT]) and DEFAULT_ACCOUNT in browser_binding
+                    and all(valid_account(name) for name in browser_binding)
+                    and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                            for value in browser_binding.values())
+                    and len(set(browser_binding.values())) == len(browser_binding), "invalid_browser_binding")
+            accounts = (DEFAULT_ACCOUNT, *sorted(set(browser_binding) - {DEFAULT_ACCOUNT}))
+            self.browser_accounts = accounts
+            browser_binding = digest(browser_binding) if len(accounts) > 1 else browser_binding[DEFAULT_ACCOUNT]
         require(browser_binding is None or isinstance(browser_binding, str)
                 and re.fullmatch(r"[0-9a-f]{64}", browser_binding), "invalid_browser_binding")
         require(not (gadget and browser_binding), "invalid_browser_binding")
@@ -220,9 +232,14 @@ class Ledger:
                     "SELECT 1 FROM jobs WHERE state IN ('offered','running') "
                     "AND transport NOT LIKE 'browser:%' LIMIT 1").fetchone():
                 raise RuntimeError("Finish or cancel active connector/device work before browser mode.")
-            if db.execute("SELECT 1 FROM jobs WHERE state='running' "
-                          "AND transport LIKE 'browser:%' LIMIT 1").fetchone():
-                self._route_hold(db, model, "uncertain")
+            interrupted = db.execute("SELECT DISTINCT account,transport FROM jobs WHERE state='running' "
+                                     "AND transport LIKE 'browser:%'").fetchall()
+            if interrupted:
+                for row in interrupted:
+                    if len(self.browser_accounts) > 1 and row["transport"] == self.routes[model]:
+                        self._worker_hold(db, model, owner_of(row), "uncertain")
+                    else:
+                        self._route_hold(db, model, "uncertain")
                 db.execute("UPDATE jobs SET state='uncertain',ended_at=?,ticket=NULL "
                            "WHERE state='running' AND transport LIKE 'browser:%'", (now,))
 
@@ -314,6 +331,8 @@ class Ledger:
                     oldest_dispatch_leaves_at=oldest + WINDOW if oldest is not None else None)
 
     def worker_accounts(self, model):
+        if self.routes[model].startswith("browser:"):
+            return self.browser_accounts
         return self.accounts if self.routes[model] == "connector" else (DEFAULT_ACCOUNT,)
 
     def exec_writes_project(self, model):
@@ -413,6 +432,13 @@ class Ledger:
                                "('login_required','quota_exhausted')", (model,))
             return self._accounts(db, model, now)[account]
 
+    def browser_busy(self):
+        """Any active job is bound to the original set of browser profiles, even before reservation."""
+        with self.tx() as db:
+            self._expire(db, int(self.clock()))
+            return db.execute("SELECT 1 FROM jobs WHERE transport LIKE 'browser:%' "
+                              "AND state IN ('queued','offered','running') LIMIT 1").fetchone() is not None
+
     def account_busy(self, account):
         """Called under the owner's exclusive instance lock before provisioning or removing its key."""
         with self.tx() as db:
@@ -450,7 +476,7 @@ class Ledger:
                 return public(old), False
             accounts = self._accounts(db, model, now)
             require(not self.routes[model].startswith("browser:")
-                    or account in (None, DEFAULT_ACCOUNT), "browser_account_unsupported", 400)
+                    or account is None or account in self.browser_accounts, "browser_account_unsupported", 400)
             require(account is None or account in accounts, "unknown_account", 404)
             root_id = self._binding(model, role, access)
             usage = self._usage(db, model, now, accounts)

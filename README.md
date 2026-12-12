@@ -33,11 +33,26 @@ Muse는 요청마다 새 대화를 열고, 전송한 사용자 메시지와 새 
 | Responses | 생성, 조회, 백그라운드 작업 취소 |
 | 준비 상태 | `python3 -B muse2api.py status` |
 
-별도 상태 폴더가 필요하면 **모든 명령에 같은 `--home /absolute/private/path`**를 지정하세요. 브라우저 모드는 `default` 계정 하나와 텍스트 요청만 지원합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
+별도 상태 폴더가 필요하면 **모든 명령에 같은 `--home /absolute/private/path`**를 지정하세요. 브라우저 모드에서는 계정별 전용 프로필로 텍스트 요청을 처리합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
 
 완료된 답변을 저장한 뒤 JSON 또는 SSE로 반환합니다. SSE는 실시간 토큰 스트림이 아닙니다. 도구 호출·이미지 입력·토큰 사용량·서버가 이어 주는 `previous_response_id`는 지원하지 않으며 지원하지 않는 입력을 먼저 거절합니다. [API 계약과 클라이언트 예시](API.md), [재시작·업데이트·복구](OPERATIONS.md)를 확인하세요.
 
 2API 모드에서는 요청 키가 있어도 채팅 대기 시간이 지나면 HTTP 504와 `still_running`을 반환합니다. 같은 키와 본문으로 다시 요청하면 기존 작업의 결과를 받습니다. 커넥터 모드에서는 이번 실행 중 접속한 계정 중 하나 이상이 현재 배정 가능해야 `ready`가 참입니다. 답변 완료 기록은 `reply_seen_at`에서 별도로 확인하세요.
+
+### 브라우저 계정 풀
+
+기본 계정(`default`)을 설정한 뒤 서버를 멈춘 상태에서 소유하거나 사용 권한이 있는 계정을 추가하세요. Muse는 계정별 프로필에서 요청마다 새 대화를 엽니다. 웹에서 계정 ID를 검증할 수 없으므로 로그인한 계정은 각 창에서 직접 확인하세요.
+
+```sh
+python3 -B muse2api.py setup --account team-a
+python3 -B muse2api.py login --account team-a
+# 로그인이 끝나면 Ctrl+C로 창을 닫은 뒤 서버를 시작합니다.
+python3 -B muse2api.py serve --account-cap 3 --dispatch-cap 5
+```
+
+예시의 최근 5시간 배정 상한은 계정당 3건, 전체 5건입니다. 계정마다 동시에 한 건을 처리합니다. 계정을 지정하지 않으면 준비된 작업자가 대기열에서 먼저 가져갑니다. Chat Completions와 Responses는 `X-Worker-Account: team-a` 헤더로, `POST /v1/jobs`는 `account` 필드로 계정을 고정합니다. 이미 배정된 요청은 다른 계정으로 재전송하지 않습니다.
+
+`python3 -B muse2api.py status`에서 프로필별 접속 상태를, `python3 -B client.py accounts`에서 배정·정지 내역을 봅니다. `client.py account-pause team-a`로 멈추고 상태 확인 후 `client.py account-resume team-a`로 재개합니다. 풀 구성 변경 전에는 브라우저 작업을 완료하거나 취소하세요. 서버를 멈추고 `python3 -B muse2api.py account-remove --account team-a`를 실행하면 등록만 해제되고 프로필과 영수증은 유지됩니다.
 
 ## 기존 커넥터로 처음 연결할 때
 

@@ -1,5 +1,6 @@
 """Durable browser-lane fences. Every provider answer is an explicit local fixture."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import threading
 import unittest
@@ -53,7 +54,7 @@ class BrowserQueueTests(unittest.TestCase):
             self.db.set_plan_consent(True)
         self.bridge = FixtureBridge(self.home)
         self.runner = BrowserRunner(self.db, self.bridge)
-        self.db.browser_runner = self.runner
+        self.db.browser_runners = {DEFAULT_ACCOUNT: self.runner}
         self.task = {"model": MODEL, "prompt": "literal fixture question"}
 
     def open(self, **options):
@@ -193,6 +194,114 @@ class BrowserQueueTests(unittest.TestCase):
         self.assertTrue(ready["ready"])
         self.assertFalse(ready["provider_live_verified"])
         self.assertIsNone(ready["reply_seen_at"])
+
+
+class PoolTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.path = self.home / "jobs.sqlite3"
+        self.bindings = {DEFAULT_ACCOUNT:BINDING, "blue":"b" * 64}
+        self.db = Ledger(self.path, create=True, browser_binding=self.bindings)
+        if hasattr(self.db, "set_plan_consent"):
+            self.db.set_plan_consent(True)
+        self.runners = {}
+        for name in self.bindings:
+            directory = self.home / name
+            directory.mkdir()
+            worker = BrowserRunner(self.db, FixtureBridge(directory), account=name)
+            worker._set(worker.bridge.status())
+            self.runners[name] = worker
+        self.db.browser_runners = self.runners
+        self.first, self.blue = self.runners.values()
+        self.task = {"model":MODEL, "prompt":"pool fixture"}
+
+    def test_parallel_workers_accept_distinct_jobs_and_replay_is_not_redispatched(self):
+        jobs = [self.db.submit(str(i), self.task)[0] for i in range(2)]
+        together = threading.Barrier(2)
+
+        def finish(uid, prompt, cancelled):
+            together.wait(timeout=4)
+            return "completed", uid
+
+        for runner in self.runners.values():
+            runner.bridge.on_ask = finish
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(lambda worker: worker.once(), self.runners.values())), [True, True])
+        for i, job in enumerate(jobs):
+            replay, fresh = self.db.submit(str(i), self.task)
+            self.assertFalse(fresh)
+            self.assertEqual(replay["output"], job["id"])
+            self.assertEqual(self.runners[replay["account"]].bridge.calls[0][0], job["id"])
+        for worker in self.runners.values():
+            self.assertFalse(worker.once())
+            self.assertEqual(len(worker.bridge.calls), 1)
+
+    def test_only_the_selected_profile_can_receive_or_complete_a_pin(self):
+        task = {**self.task, "account":"blue"}
+        job, _ = self.db.submit("pinned", task)
+        self.assertFalse(self.first.once())
+        self.db.account_control("blue", True)
+        self.assertFalse(self.blue.once())
+        self.assertTrue(api_product.readiness(self.db)["ready"])
+        self.first._set({"ready":False, "code":"login_required"})
+        status = api_product.readiness(self.db)
+        self.assertFalse(status["ready"])
+        self.assertEqual(status["browser_accounts"]["blue"]["code"], "manual")
+        self.db.account_control("blue", False)
+        self.assertTrue(api_product.readiness(self.db)["ready"])
+        self.assertTrue(self.blue.once())
+        self.assertEqual(self.db.get(job["id"])["account"], "blue")
+        self.assertEqual(self.first.bridge.calls, [])
+        self.assertEqual(self.db.quota()[MODEL]["local_dispatches_5h"], 1)
+
+    def test_uncertain_turn_never_moves_and_only_its_worker_is_held(self):
+        job, _ = self.db.submit("unknown", self.task)
+        self.blue.bridge.result = ("uncertain", None)
+        self.assertTrue(self.blue.once())
+        self.blue.bridge.closed = True
+        self.assertFalse(self.blue.once())
+        self.assertEqual(self.blue.bridge.restart_count, 0)
+        replay, fresh = self.db.submit("unknown", self.task)
+        self.assertFalse(fresh)
+        self.assertEqual((replay["id"], replay["state"], replay["account"]), (job["id"], "uncertain", "blue"))
+        self.assertFalse(self.first.once())
+        other, _ = self.db.submit("separate", self.task)
+        self.assertTrue(self.first.once())
+        self.assertEqual(self.first.bridge.calls[0][0], other["id"])
+        self.assertEqual(len(self.blue.bridge.calls), 1)
+
+    def test_replaced_profile_never_claims_the_earlier_pool_job(self):
+        job, _ = self.db.submit("bound", {**self.task, "account":"blue"})
+        profile = self.blue.bridge.profile_path
+        profile.rename(profile.with_name("previous"))
+        profile.mkdir(mode=0o700)
+        self.assertFalse(self.blue.once())
+        self.assertEqual(self.blue.status()["code"], "browser_profile_changed")
+        self.assertEqual(self.db.get(job["id"])["state"], "queued")
+        self.assertFalse(self.first.once())
+        self.assertEqual(self.blue.bridge.calls, [])
+
+    def test_recovery_preserves_pool_identity_and_does_not_move_queued_text(self):
+        original = self.db.routes[MODEL]
+        self.assertEqual(Ledger(self.path, browser_binding={DEFAULT_ACCOUNT:BINDING}).routes[MODEL],
+                         "browser:" + BINDING)
+        job, _ = self.db.submit("running", {**self.task, "account":"blue"})
+        offer = self.db.offer(MODEL, original, "blue")
+        self.db.accept(MODEL, job["id"], offer["ticket"], original, "blue")
+        queued, _ = self.db.submit("queued", self.task)
+        reopened = Ledger(self.path, browser_binding=dict(reversed(list(self.bindings.items()))))
+        self.assertEqual(reopened.routes[MODEL], original)
+        reopened.recover_browser()
+        usage, by_account = reopened.dispatch_status(MODEL)
+        self.assertIsNone(usage["paused"])
+        self.assertEqual(by_account["blue"]["paused"], "uncertain")
+        self.assertEqual(reopened.get(job["id"])["state"], "uncertain")
+        changed = Ledger(self.path, browser_binding={**self.bindings, "blue":"c" * 64})
+        self.assertFalse(changed.offer(MODEL, changed.routes[MODEL])["available"])
+        self.assertEqual(changed.quota()[MODEL]["different_transport_queued"], 1)
+        self.assertEqual(reopened.offer(MODEL, original)["id"], queued["id"])
 
 
 if __name__ == "__main__":

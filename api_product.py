@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from ledger import MODELS, VERSION, Problem, require
+from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, Problem, require, valid_account
 
 MODEL = MODELS[0]
 PRODUCT = "Duet2api" if MODEL == "duetomation" else "Muse2api"
@@ -36,7 +36,8 @@ def capabilities(db):
         "backend": "browser" if browser else db.routes[MODEL],
         "browser_binding": db.routes[MODEL].split(":", 1)[1] if browser else None,
         "browser_session": "dedicated_profile" if browser else None,
-        "browser_accounts": ["default"] if browser else None,
+        "browser_accounts": list(db.worker_accounts(MODEL)) if browser else None,
+        "account_header": "X-Worker-Account",
         "conversation_isolation": "dedicated_channel_with_history" if MODEL == "duetomation" and browser
                                    else "new_thread_or_gadget_session" if browser or db.routes[MODEL] == "gadget"
                                    else "connector_managed",
@@ -50,20 +51,29 @@ def capabilities(db):
 
 def readiness(db):
     route = db.routes[MODEL]
-    runner = getattr(db, "browser_runner", None)
-    state = runner.status() if runner else {
-        "ready": False, "code": "connector_requires_worker" if route == "connector"
-                            else "gadget_session_not_verified",
-        "provider": MODEL, "transport": route,
-    }
     quota, accounts = db.dispatch_status(MODEL)
     eligible = {name for name, account in accounts.items() if not account["paused"]}
     observation = getattr(db, "_connection_status", None)
     seen = observation.snapshot(route, eligible=eligible) if observation else {}
-    reply_seen = state.get("reply_seen_at", seen.get("reply_seen_at"))
-    if ((route == "connector" and seen.get("worker_seen_at") is not None)
-            or (route == "gadget" and reply_seen is not None)):
-        state.update(ready=True, code="ready")
+    reply_seen = seen.get("reply_seen_at")
+    if route.startswith("browser:"):
+        profiles = {}
+        for name, runner in db.browser_runners.items():
+            status = runner.status()
+            hold = quota["paused"] or accounts[name]["paused"]
+            if hold:
+                status.update(ready=False, code=hold)
+            profiles[name] = status
+        candidates = [s for name, s in profiles.items() if name in eligible]
+        state = next((s for s in candidates if s["ready"]),
+                     candidates[0] if candidates else profiles[DEFAULT_ACCOUNT]).copy()
+        reply_seen = max((s["reply_seen_at"] for s in profiles.values() if s["reply_seen_at"] is not None),
+                         default=reply_seen)
+        state["browser_accounts"] = profiles
+    else:
+        ready = seen.get("worker_seen_at") is not None if route == "connector" else reply_seen is not None
+        reason = "connector_requires_worker" if route == "connector" else "gadget_session_not_verified"
+        state = {"ready": ready, "code": "ready" if ready else reason, "provider": MODEL, "transport": route}
     result = {"object": ALIAS + ".readiness", **state,
               "provider_live_verified": reply_seen is not None, "reply_seen_at": reply_seen}
     # Route holds include the provider's billing gate and take precedence over contact.
@@ -117,6 +127,23 @@ def chromium_path(value=None):
     raise SystemExit("Chromium was not found. Install Chrome/Chromium and pass --chromium PATH.")
 
 
+def browser_urls(primary, named):
+    """Keep the default URL and named profiles in one validated pool."""
+    from browser_bridge import BrowserError, provider_url
+    if (not isinstance(named, dict) or len(named) >= MAX_ACCOUNTS or DEFAULT_ACCOUNT in named
+            or not all(valid_account(k) and isinstance(v, str) and v for k, v in named.items())):
+        raise SystemExit("Invalid browser accounts. Use distinct lowercase IDs other than default.")
+    try:
+        urls = {DEFAULT_ACCOUNT: provider_url(MODEL, primary)}
+        urls.update({name: provider_url(MODEL, value) for name, value in named.items()})
+    except BrowserError as exc:
+        raise SystemExit("Browser setup failed: " + exc.code) from None
+    if named and MODEL == "duetomation":
+        if len(set(urls.values())) != len(urls) or any("/duet/chan_" not in url for url in urls.values()):
+            raise SystemExit("Each Duet account needs a distinct owner-only private channel URL.")
+    return urls
+
+
 def read_config(home):
     path = home / CONFIG_NAME
     if not path.exists():
@@ -132,7 +159,7 @@ def read_config(home):
         raise SystemExit("Cannot read 2api settings. Restore the original settings file.") from None
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("provider") != MODEL
             or set(value) - {"schema", "provider", "backend", "chromium", "url", "gadget",
-                             "port", "worker_port", "chat_wait", "dispatch_cap"}
+                             "port", "worker_port", "chat_wait", "dispatch_cap", "account_cap", "browser_accounts"}
             or value.get("backend") not in ("browser", "connector", "gadget")
             or (MODEL == "duetomation" and value.get("backend") == "gadget")):
         raise SystemExit("The settings belong to another provider or use an unsupported backend.")
@@ -140,6 +167,8 @@ def read_config(home):
         if value.get(name) is not None and not isinstance(value[name], str):
             raise SystemExit("Invalid 2api settings field: " + name)
     validate_options(value)
+    if "browser_accounts" in value:
+        browser_urls(value.get("url"), value["browser_accounts"])
     return value
 
 
@@ -151,17 +180,19 @@ def validate_options(config):
         raise SystemExit("Owner and connector ports must differ.")
     if "chat_wait" in config and (type(config["chat_wait"]) is not int or not 0 <= config["chat_wait"] <= 600):
         raise SystemExit("chat_wait must be a whole number from 0 to 600.")
-    if config.get("dispatch_cap") is not None and (
-            type(config["dispatch_cap"]) is not int or config["dispatch_cap"] < 1):
-        raise SystemExit("dispatch_cap must be a positive whole number.")
+    for name in ("dispatch_cap", "account_cap"):
+        if config.get(name) is not None and (type(config[name]) is not int or config[name] < 1):
+            raise SystemExit(name + " must be a positive whole number.")
 
 
 def write_config(home, value):
+    encoded = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    if len(encoded.encode("utf-8")) > 8192:
+        raise SystemExit("Invalid 2api settings size.")
     fd, filename = tempfile.mkstemp(prefix=".api-product-", dir=home)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(value, out, ensure_ascii=False, indent=2)
-            out.write("\n")
+            out.write(encoded)
             out.flush()
             os.fsync(out.fileno())
         os.replace(filename, home / CONFIG_NAME)
@@ -193,7 +224,7 @@ def main(argv=None):
     argsv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog=ALIAS,
         description=PRODUCT + ": a text API for your own provider session; no provider substitution.")
-    commands = ("setup", "login", "serve", "status")
+    commands = ("setup", "login", "serve", "status", "account-remove")
     if MODEL == "duetomation":
         commands += ("allow-claude-plan", "revoke-claude-plan")
     parser.add_argument("command", nargs="?", choices=commands, default="serve")
@@ -208,14 +239,19 @@ def main(argv=None):
     parser.add_argument("--worker-port", type=int)
     parser.add_argument("--chat-wait", type=int)
     parser.add_argument("--dispatch-cap", type=int, help="Local dispatch cap per rolling five-hour window.")
+    parser.add_argument("--account-cap", type=int, help="Local dispatch cap per account in the same window.")
+    parser.add_argument("--account", help="Browser profile ID for setup, login or account-remove.")
     args = parser.parse_args(argsv)
+    if args.account is not None and (args.command not in ("setup", "login", "account-remove")
+                                     or not valid_account(args.account)):
+        parser.error("Use --account with setup, login or account-remove and a valid lowercase account ID.")
     if os.name != "posix":
         parser.error("The current release supports macOS and Linux.")
     home = (args.home or Path(os.getenv(MODEL.upper() + "_HOME") or server.DEFAULT_HOME)).expanduser().absolute()
     os.environ[MODEL.upper() + "_HOME"] = str(home)
     current = read_config(home)
     for key, fallback in (("port", DEFAULT_PORT), ("worker_port", DEFAULT_PORT + 1),
-                          ("chat_wait", 60), ("dispatch_cap", None)):
+                          ("chat_wait", 60), ("dispatch_cap", None), ("account_cap", None)):
         if getattr(args, key) is None:
             setattr(args, key, current.get(key, fallback))
     os.environ[MODEL.upper() + "_PORT"] = str(args.port)
@@ -242,28 +278,64 @@ def main(argv=None):
         finally:
             conn.close()
         return
+    account = args.account or DEFAULT_ACCOUNT
+    named = dict(current.get("browser_accounts", {}))
+    if args.command == "account-remove":
+        if account not in named:
+            parser.error("Select a registered non-default browser account with --account.")
+        with server.instance(home):
+            if read_config(home) != current:
+                parser.error("Settings changed. Read the current accounts before editing.")
+            if server.Ledger(home / "jobs.sqlite3").browser_busy():
+                parser.error("Finish or cancel pending browser work before changing the pool.")
+            del named[account]
+            if named:
+                current["browser_accounts"] = named
+            else:
+                del current["browser_accounts"]
+            write_config(home, current)
+        print("Removed from the browser pool. Profile files and receipts were kept.")
+        return
+    if args.account is not None and (args.backend or current.get("backend", "browser")) != "browser":
+        parser.error("Use server.py account-add for connector accounts. --account selects a browser profile.")
+    if account != DEFAULT_ACCOUNT and not current.get("url"):
+        parser.error("Set up the default browser account first.")
     initialize(home)
     config = {**current, "schema": 1, "provider": MODEL,
               "backend": args.backend or current.get("backend", "browser"),
               "port": args.port, "worker_port": args.worker_port,
               "chat_wait": args.chat_wait, "dispatch_cap": args.dispatch_cap}
+    if args.account_cap is not None:
+        config["account_cap"] = args.account_cap
     validate_options(config)
-    for key in ("chromium", "url", "gadget"):
+    for key in ("chromium", "gadget"):
         value = getattr(args, key)
         if value is not None:
             config[key] = value
+    if args.url is not None and config["backend"] != "browser":
+        parser.error("--url is a browser option.")
+    if args.url is not None and account == DEFAULT_ACCOUNT:
+        config["url"] = args.url
     if args.command == "setup":
         # Set up local files only. No browser, model request or billing approval.
         if config["backend"] == "browser":
             config["chromium"] = chromium_path(config.get("chromium"))
-            from browser_bridge import BrowserError, provider_url
-            try:
-                config["url"] = provider_url(MODEL, config.get("url"))
-            except BrowserError as exc:
-                parser.error("Browser setup failed: " + exc.code)
+            if account != DEFAULT_ACCOUNT:
+                if MODEL == "duetomation" and not args.url and account not in named:
+                    parser.error("Pass --url for the new account's private Duet channel.")
+                named[account] = args.url or named.get(account) or config["url"]
+            urls = browser_urls(config.get("url"), named)
+            config["url"] = urls.pop(DEFAULT_ACCOUNT)
+            if urls:
+                config["browser_accounts"] = urls
         if config["backend"] == "gadget" and not config.get("gadget"):
             parser.error("Pass --gadget with the absolute paired Linux CLI path.")
         with server.instance(home):
+            if read_config(home) != current:
+                parser.error("Settings changed. Read the current accounts before editing.")
+            if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url"))
+                    and server.Ledger(home / "jobs.sqlite3").browser_busy()):
+                parser.error("Finish or cancel pending browser work before changing the pool.")
             write_config(home, config)
         print(PRODUCT + " settings ready in " + str(home / CONFIG_NAME))
         print("API: http://127.0.0.1:" + str(args.port) + "/v1  Model: " + ALIAS)
@@ -274,13 +346,18 @@ def main(argv=None):
     if args.command == "login":
         if config["backend"] != "browser":
             parser.error("login is only for the browser backend.")
+        if account != DEFAULT_ACCOUNT and account not in named:
+            parser.error("Register the named profile with setup --account first.")
+        if account != DEFAULT_ACCOUNT and args.url is not None:
+            named[account] = args.url
+        url = browser_urls(config.get("url"), named)[account]
         from browser_bridge import BrowserBridge
         # The same exclusive server lock prevents login while another process is using this state.
         with server.instance(home):
             from browser_bridge import BrowserError
             try:
                 bridge = BrowserBridge(MODEL, home, chromium_path(config.get("chromium")),
-                                       url=config.get("url"), headless=False)
+                                       url=url, headless=False, account=account)
             except BrowserError as exc:
                 parser.error("Browser setup failed: " + exc.code)
             try:
@@ -303,6 +380,8 @@ def main(argv=None):
               "--chat-wait", str(args.chat_wait)]
     if args.dispatch_cap is not None:
         values += ["--duet-cap" if MODEL == "duetomation" else "--muse-cap", str(args.dispatch_cap)]
+    if args.account_cap is not None:
+        values += ["--account-cap", str(args.account_cap)]
     if config["backend"] == "browser":
         values += ["--browser-chromium", chromium_path(config.get("chromium"))]
         if config.get("url"):

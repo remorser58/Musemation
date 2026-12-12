@@ -118,6 +118,100 @@ class ProductSetupTests(unittest.TestCase):
         self.assertIn("browser_url_refused", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_register_login_and_remove_named_browser_account(self):
+        first, second = (("https://claude.ai/duet/chan_12345678", "https://claude.ai/duet/chan_87654321")
+                         if MODEL == "duetomation" else ("https://muse.ai/thread/new",) * 2)
+        result = self.command("setup", "--chromium", sys.executable, "--url", first)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = ("setup", "--account", "team-a", "--url", second, "--account-cap", "3")
+        for _ in range(2):
+            result = self.command(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        saved = api.read_config(self.home)
+        self.assertEqual(saved["url"], first)
+        self.assertEqual(saved["browser_accounts"], {"team-a": second})
+        self.assertEqual(saved["account_cap"], 3)
+        with mock.patch.dict(os.environ, self.env), mock.patch("browser_bridge.BrowserBridge") as bridge:
+            bridge.return_value.status.side_effect = KeyboardInterrupt
+            with redirect_stdout(io.StringIO()):
+                api.main(["login", "--account", "team-a"])
+            self.assertEqual(bridge.call_args.kwargs["account"], "team-a")
+            self.assertEqual(bridge.call_args.kwargs["url"], second)
+            bridge.return_value.close.assert_called_once()
+        for options in [("--account", "../other"), ("--account-cap", "0"),
+                        ("--account", "other", "--url", "https://example.test/")]:
+            self.assertNotEqual(self.command("setup", *options).returncode, 0)
+        if MODEL == "duetomation":
+            self.assertNotEqual(self.command("setup", "--account", "other", "--url", second).returncode, 0)
+            self.assertNotEqual(self.command("setup", "--account", "other").returncode, 0)
+        self.assertEqual(api.read_config(self.home), saved)
+        self.assertNotEqual(self.command("account-remove", "--account", "default").returncode, 0)
+        db = Ledger(self.home / "jobs.sqlite3", browser_binding={"default":"a" * 64, "team-a":"b" * 64})
+        if hasattr(db, "set_plan_consent"):
+            self.assertEqual(db.billing(), "blocked")
+            db.set_plan_consent(True)
+        job, _ = db.submit("pin", {"account":"team-a", "model":MODEL, "prompt":"local fixture"})
+        self.assertNotEqual(self.command("account-remove", "--account", "team-a").returncode, 0)
+        db.cancel(job["id"])
+        result = self.command("account-remove", "--account", "team-a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("browser_accounts", api.read_config(self.home))
+        self.assertNotEqual(self.command("login", "--account", "team-a").returncode, 0)
+
+    def test_serve_runs_two_isolated_profiles_on_one_owner_api(self):
+        from browser_bridge import BrowserBridge
+        from browser_queue import BrowserRunner
+        import client
+
+        port, worker_port = ports()
+        du = MODEL == "duetomation"
+        setup = ["setup", "--chromium", sys.executable, "--port", str(port),
+                 "--worker-port", str(worker_port), "--account-cap", "1"]
+        if du:
+            setup += ["--url", "https://claude.ai/duet/chan_12345678"]
+        second = ["setup", "--account", "blue"]
+        if du:
+            second += ["--url", "https://claude.ai/duet/chan_87654321"]
+        for cmd in (setup, second):
+            result = self.command(*cmd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        if du:
+            Ledger(self.home / "jobs.sqlite3").set_plan_consent(True)
+
+        def exercise():
+            caps = client.request("GET", "/v1/capabilities")
+            self.assertEqual(caps["api_product"]["browser_accounts"], ["default", "blue"])
+            self.assertEqual(caps["api_product"]["backend"], "browser")
+            self.assertEqual(set(runners), {"default", "blue"})
+            self.assertNotEqual(runners["default"].bridge.profile_path, runners["blue"].bridge.profile_path)
+            for name in ("blue", "default"):
+                job = client.request("POST", "/v1/jobs", {"model":api.ALIAS, "account":name,
+                                                          "prompt":"local only"}, key=name)
+                self.assertTrue(runners[name].once())
+                receipt = client.request("GET", "/v1/jobs/" + job["id"])
+                self.assertEqual((receipt["account"], receipt["output"]), (name, "done"))
+            self.assertEqual(client.request("GET", "/v1/accounts")["paused"], "account_dispatch_cap")
+            raise KeyboardInterrupt
+
+        runners = {}
+
+        def register(runner):
+            runners[runner.account] = runner
+            return runner
+
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()), \
+                mock.patch.object(server.signal, "signal"), mock.patch.object(server.signal, "pause", exercise), \
+                mock.patch.object(server, "time", wraps=time) as clock, \
+                mock.patch.object(BrowserRunner, "start", register), \
+                mock.patch.object(BrowserBridge, "status", return_value={"ready":True, "code":"ready"}), \
+                mock.patch.object(BrowserBridge, "ask", return_value=("completed", "done")) as ask:
+            os.environ.pop(MODEL.upper() + "_OWNER_KEY", None)
+            # Duet waits in signal.pause. Muse sleeps between checks for device work.
+            clock.sleep.side_effect = lambda seconds: exercise()
+            api.main(["serve"])
+        self.assertEqual(ask.call_count, 2)
+        self.assertTrue(all(worker.stop.is_set() for worker in runners.values()))
+
     def test_server_start_uses_persisted_configuration_and_restores_argv(self):
         self.command("setup", "--backend", "connector", "--port", "18081",
                      "--worker-port", "18082", "--chat-wait", "9")

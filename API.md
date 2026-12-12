@@ -79,7 +79,11 @@ The optional `X-Muse-Transport` header must match the currently advertised trans
 
 `provider_live_verified` becomes true only after a completed reply has been recorded during this process run, with `reply_seen_at`. Browser startup, a login page or a successful local fixture is not external provider proof.
 
-Browser jobs are durably bound to the provider, dedicated profile identity and configured channel. Changing the profile or transport leaves old queued jobs on their original route; they are not silently moved. Browser mode accepts only the default account and rejects workspace grants. Connector mode keeps its existing multi-account and scoped workspace behavior.
+Browser mode runs one worker per registered account, including `default`. Each has its own signed-in profile, lock and receipts. The binding covers the provider and the entire set of account names, profile identities and URLs. A different pool cannot consume a job from the original pool. Browser mode rejects workspace grants. Connector mode keeps its existing scoped workspace behavior.
+
+Omit the account for the first available worker, or pin a Chat Completions or Responses request with `extra_headers={"X-Worker-Account": "team-a"}` in the OpenAI SDK. For `POST /v1/jobs` use the `account` field. A pin participates in request identity. Changing it with the same explicit key returns HTTP 409. A worker that accepts a job owns its outcome, including a failed or uncertain delivery. A different account never retries that job.
+
+`GET /v1/readiness` lists browser state and the latest reply time by profile under `browser_accounts`. Overall readiness requires at least one ready, enabled profile and an open route. `GET /v1/accounts` lists local usage, caps and holds. Use `POST /v1/accounts/{account}/pause` or `/resume` with an empty JSON object. The shared dispatch cap and any route-wide hold apply to every worker.
 
 Muse opens a fresh thread for each request. The current UI does not expose a stable account identity that this driver can verify, so readiness reports that limit rather than claiming a verified account ID.
 

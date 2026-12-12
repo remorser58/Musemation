@@ -12,6 +12,12 @@ After signing in, press Ctrl+C in the terminal running `login`. This closes the 
 
 Only one server/login process may own a home. The dedicated Chromium profile has a second exclusive lock and is controlled over a private pipe, without a TCP debug port. It is never a copied personal browser profile. Leave unrelated browser windows alone.
 
+## Browser accounts
+
+While stopped, set up the default account, then repeat `setup --account NAME` and `login --account NAME` for each additional account. Use distinct private channel URLs for Duet and sign into each dedicated profile through the provider. Names use 1 to 32 lowercase letters, digits, underscores or hyphens and begin with a letter or digit. Up to 32 accounts including `default` share one ledger. Use separate homes for named connector keys and browser pools.
+
+`--account-cap` limits each account and `--dispatch-cap` limits the whole route over the same rolling five hours. Set them on `setup` to persist the limits. Check the original conversation before resuming a worker held for uncertain delivery. Finish or cancel outstanding browser jobs before changing membership or URLs. `account-remove --account NAME` unregisters a named worker without deleting its private profile. Re-registering that name reuses its profile and receipts.
+
 ## Status
 
 `python3 muse2api.py status` reads authenticated readiness without making a model request. Process health, browser readiness and a completed live reply are separate observations. A signed-in session may later expire, reach a quota or encounter a changed web UI.

@@ -266,6 +266,9 @@ def route(handler, data, *, failure, error_body):
 
     require(handler.command == "POST", "post_only", 405)
     request, stream, settings = parse(data)
+    account = handler.header("X-Worker-Account", None)
+    if account is not None:
+        request["account"] = account
     key = handler.header("Idempotency-Key", None)
     keyless = key is None and handler.server.keyless
     if keyless:

@@ -1,4 +1,4 @@
-"""One durable, non-retrying browser lane over the existing job ledger."""
+"""One non-retrying browser worker per account over the shared job ledger."""
 import hashlib
 import json
 import threading
@@ -14,10 +14,12 @@ def binding(bridge, provider, url):
 
 
 class BrowserRunner:
-    def __init__(self, db, bridge, activity=None):
+    def __init__(self, db, bridge, activity=None, account=DEFAULT_ACCOUNT):
         self.db, self.bridge, self.activity = db, bridge, activity
         self.provider = MODELS[0]
+        self.account = account
         self.route = db.routes[self.provider]
+        self.profile_identity = binding(bridge, self.provider, None)
         self.stop = threading.Event()
         self._lock = threading.Lock()
         self._state = {"ready": False, "code": "browser_starting", "provider": self.provider,
@@ -45,7 +47,7 @@ class BrowserRunner:
     def start(self):
         if self._thread is not None:
             raise RuntimeError("Browser runner already started")
-        self._thread = threading.Thread(target=self._loop, name="2api-browser", daemon=True)
+        self._thread = threading.Thread(target=self._loop, name="2api-browser-" + self.account, daemon=True)
         self._thread.start()
         return self
 
@@ -60,21 +62,23 @@ class BrowserRunner:
                 return
 
     def once(self):
+        if binding(self.bridge, self.provider, None) != self.profile_identity:
+            self._set({"ready": False, "code": "browser_profile_changed", "provider": self.provider})
+            return False
         state = self.bridge.status()
-        if (state.get("restart_required") and not self.stop.is_set() and not self.db.stop.is_set()
-                and not self.db.quota()[self.provider]["paused"]):
-            # A failed turn pauses dispatch. Only the owner's explicit resume permits a new
-            # browser process. Receipts survive; the earlier job is never asked again.
-            state = self.bridge.restart()
+        if state.get("restart_required") and not self.stop.is_set() and not self.db.stop.is_set():
+            quota, accounts = self.db.dispatch_status(self.provider)
+            if not quota["paused"] and not accounts[self.account]["paused"]:
+                state = self.bridge.restart()
         self._set(state)
         if not state.get("ready") or self.stop.is_set() or self.db.stop.is_set():
             return False
-        offer = self.db.offer(self.provider, self.route, DEFAULT_ACCOUNT)
+        offer = self.db.offer(self.provider, self.route, self.account)
         if not offer["available"]:
             return False
         uid, ticket = offer["id"], offer["ticket"]
         # accept commits running + accepted_at and clears the queued prompt before UI input can begin.
-        item = self.db.accept(self.provider, uid, ticket, self.route, DEFAULT_ACCOUNT)
+        item = self.db.accept(self.provider, uid, ticket, self.route, self.account)
         cancelled, done = threading.Event(), threading.Event()
         self._active_cancel = cancelled
         proof = digest(ticket)
@@ -101,12 +105,12 @@ class BrowserRunner:
                 output = None
             try:
                 result = self.db.finish(self.provider, uid, ticket, outcome, output, self.route,
-                                        DEFAULT_ACCOUNT)
+                                        self.account)
                 if outcome == "completed":
                     with self._lock:
                         self._reply_seen_at = int(self.db.clock())
                 if self.activity is not None and outcome == "completed":
-                    self.activity.observe("report", result)
+                    self.activity.observe("report", result, self.account)
             except Problem:
                 # Cancellation or approval revocation wins. Never overwrite that outcome.
                 if self.db.get(uid)["state"] not in FINAL:

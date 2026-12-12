@@ -36,7 +36,7 @@ ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_lim
 HINTS = {
     "unauthorized": "Use owner.key on the owner port and the worker key on the connector port.",
     "invalid_browser_binding": "Use the dedicated browser profile created by the 2api entry point.",
-    "browser_account_unsupported": "Browser mode uses the default account in its dedicated profile only.",
+    "browser_account_unsupported": "Use a browser account listed by GET /v1/accounts or register it with setup --account.",
     "invalid_account": "Use a worker account from GET /v1/accounts with 1 to 32 lowercase ID characters.",
     "invalid_accounts": "Use distinct worker accounts including default and a positive local account cap.",
     "unknown_account": "Check the active accounts with GET /v1/accounts on the owner port.",
@@ -546,6 +546,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(201 if fresh else 200, job)
         if path == "/v1/chat/completions":
             normalized, stream = chat.parse(data)
+            if self.server.product:
+                account = self.header("X-Worker-Account", None)
+                if account is not None:
+                    normalized["account"] = account
             key = self.header("Idempotency-Key", None)
             keyless = key is None and self.server.keyless
             if keyless:
@@ -633,24 +637,27 @@ def run(args, home):
         worker_keys = {label:key for label,key in auth.items() if label != "owner"}
         accounts = tuple(worker_account(label) for label in worker_keys)
         browser_chromium = getattr(args, "browser_chromium", None)
-        bridge = browser_binding = None
+        bridges = {}
+        browser_binding = None
         if browser_chromium:
             if accounts != (DEFAULT_ACCOUNT,):
-                raise SystemExit("Browser mode needs a home with only the default account. "
-                                 "Use a separate --home to preserve existing connector accounts.")
+                raise SystemExit("Keep named connector keys in a separate --home from browser accounts.")
             from browser_bridge import BrowserBridge, BrowserError
             from browser_queue import BrowserRunner, binding
+            saved = api_product.read_config(home)
+            urls = api_product.browser_urls(getattr(args, "browser_url", None) or saved.get("url"),
+                                            saved.get("browser_accounts", {}))
+            browser_binding = {}
             try:
-                bridge = BrowserBridge(MODELS[0], home, browser_chromium,
-                                       url=getattr(args, "browser_url", None),
-                                       headless=getattr(args, "browser_headless", False))
+                for name, url in urls.items():
+                    bridge = BrowserBridge(MODELS[0], home, browser_chromium, url=url, account=name,
+                                           headless=getattr(args, "browser_headless", False))
+                    stack.callback(bridge.close)
+                    bridge._prepare()
+                    browser_binding[name] = binding(bridge, MODELS[0], bridge.url)
+                    bridges[name] = bridge
             except BrowserError as exc:
                 raise SystemExit("Browser setup failed: " + exc.code) from None
-            stack.callback(bridge.close)
-            browser_state = bridge.status()
-            if not bridge.profile_path.is_dir():
-                raise SystemExit("Browser setup failed: " + browser_state.get("code", "browser_unavailable"))
-            browser_binding = binding(bridge, MODELS[0], bridge.url)
         profile = None
         if getattr(args, "omp_profile", False):
             try:
@@ -690,13 +697,16 @@ def run(args, home):
         connector = stack.enter_context(Endpoint(args.worker_port, db, worker_keys,
                                                   False, args.public_host))
         db.recover_gadget()
+        if bridges:
+            db.browser_runners = {name: BrowserRunner(db, bridge, owner.activity, name)
+                                  for name, bridge in bridges.items()}
+            for runner in db.browser_runners.values():
+                stack.callback(runner.close)
+                runner.start()
         for server in (owner, connector):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             stack.callback(server.shutdown)
-        if bridge:
-            db.browser_runner = BrowserRunner(db, bridge, owner.activity).start()
-            stack.callback(db.browser_runner.close)
         # Registered last, so it runs first on exit: held streams end with an event
         # before the listeners close.
         stack.callback(lambda: (db.halt(), owner.drain(1)))
