@@ -553,9 +553,8 @@ class Handler(BaseHTTPRequestHandler):
             job = db.get(job["id"], self.server.chat_wait)
             if job["state"] == "completed":
                 return self.send(200, chat.completion(job, stream), headers)
-            if job["state"] not in FINAL and not keyless and not stream:
-                # A job to poll is the answer for a keyed request without stream only. A stream
-                # that found no free hold gets still_running, like a keyless one.
+            # Only legacy clients poll a 202 job. SDKs parse every 2xx as a completed chat.
+            if not self.server.product and not keyless and not stream and job["state"] not in FINAL:
                 return self.send(202, job, headers)
             code, body = failure(job)
             if code == 504:

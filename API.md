@@ -57,7 +57,9 @@ Text input is limited to 32 KiB of UTF-8 across the canonical transcript. The pr
 
 ## Completion, streaming and cancellation
 
-A background request returns a stored response ID immediately. Poll retrieval until its status is `completed`, `failed` or `cancelled`. Synchronous requests wait up to the server's `--chat-wait`; a still-running job returns HTTP 504 with its job ID and retry information. Repeating the identical request joins the same job.
+A background request returns a stored response ID immediately. Poll retrieval until its status is `completed`, `failed` or `cancelled`.
+
+In 2api mode, a synchronous Chat Completions or Responses request still pending after `--chat-wait` returns HTTP 504 (`still_running`), even with an explicit `Idempotency-Key`. Use `Location` to poll or repeat the same request with the same key to get the answer. The original `server.py serve` mode keeps returning HTTP 202 and the job for pending keyed, non-streaming chats.
 
 Both APIs buffer the whole answer. SSE keeps the connection alive with comment lines while waiting and then emits a completed answer. Responses uses typed events with monotonically increasing `sequence_number`, output item/content events, one text delta and `response.completed`. It never labels partial or unconfirmed text as a completed answer. A stream failure uses a typed `error` event; consumers must handle that event because the SDK can yield it without raising an exception. Streaming replay with `starting_after` is unsupported.
 
@@ -73,7 +75,9 @@ The optional `X-Muse-Transport` header must match the currently advertised trans
 
 ## Readiness and account boundaries
 
-`ready=true` means the current transport appears able to attempt one turn. `provider_live_verified` becomes true only after a completed reply has been recorded during this process run, with `reply_seen_at`. Browser startup, a login page or a successful local fixture is not external provider proof.
+`ready=true` means the current transport appears able to attempt one turn. In connector mode, a successful authenticated worker contact since startup is enough, even an empty reservation. This observation lasts until restart and does not guarantee the worker is still online. A dispatch hold takes precedence and returns HTTP 503.
+
+`provider_live_verified` becomes true only after a completed reply has been recorded during this process run, with `reply_seen_at`. Browser startup, a login page or a successful local fixture is not external provider proof.
 
 Browser jobs are durably bound to the provider, dedicated profile identity and configured channel. Changing the profile or transport leaves old queued jobs on their original route; they are not silently moved. Browser mode accepts only the default account and rejects workspace grants. Connector mode keeps its existing multi-account and scoped workspace behavior.
 

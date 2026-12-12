@@ -447,13 +447,44 @@ class ResponsesHTTPTests(unittest.TestCase):
         self.request("/v1/responses", self.body, headers={"Origin":"https://example.invalid"}, status=403)
         self.assertEqual(self.count(), 0)
 
+    def test_connector_readiness_tracks_worker_contact_reply_and_route_pause(self):
+        self.request("/work/reserve", {}, remote=True, token="unrecognized", status=401)
+        initial, _ = self.request("/v1/readiness", status=503)
+        self.assertEqual((initial["ready"], initial["code"]), (False, "connector_requires_worker"))
+        self.request("/work/reserve", {}, remote=True)
+        connected, _ = self.request("/v1/readiness")
+        self.assertEqual((connected["ready"], connected["code"]), (True, "ready"))
+        self.assertFalse(connected["provider_live_verified"])
+        self.assertIsNone(connected["reply_seen_at"])
+
+        self.request("/v1/responses", {**self.body, "background":True})
+        self.finish()
+        answered, _ = self.request("/v1/readiness")
+        self.assertTrue(answered["ready"])
+        self.assertTrue(answered["provider_live_verified"])
+        self.assertIsNotNone(answered["reply_seen_at"])
+        self.request("/v1/quota/" + self.model + "/pause", {})
+        paused, _ = self.request("/v1/readiness", status=503)
+        self.assertEqual((paused["ready"], paused["code"]), (False, "manual"))
+        self.assertEqual(paused["reply_seen_at"], answered["reply_seen_at"])
+        self.request("/v1/quota/" + self.model + "/resume", {})
+        resumed, _ = self.request("/v1/readiness")
+        self.assertTrue(resumed["ready"])
+
     def test_chat_alias_and_canonical_model_share_existing_replay_behavior(self):
         body = {"model":self.alias, "messages":[{"role":"user", "content":"기존 Chat 계약"}]}
-        first, _ = self.request("/v1/chat/completions", body, key="chat-alias", status=202)
+        first, headers = self.request("/v1/chat/completions", body, key="chat-alias", status=504)
+        self.assertEqual(first["error"]["code"], "still_running")
+        job_id = first["error"]["job_id"]
+        self.assertEqual(headers["X-Job-Id"], job_id)
+        self.assertEqual(headers["Location"], "/v1/jobs/" + job_id)
+        self.assertEqual((headers["X-Should-Retry"], headers["Retry-After"]), ("true", "1"))
+        pending, _ = self.request(headers["Location"])
+        self.assertEqual((pending["id"], pending["state"]), (job_id, "queued"))
         canonical, _ = self.request("/v1/chat/completions", {**body, "model":self.model},
-                                    key="chat-alias", status=202)
-        self.assertEqual(first["id"], canonical["id"])
-        self.finish("Chat 답변")
+                                    key="chat-alias", status=504)
+        self.assertEqual(canonical["error"]["job_id"], job_id)
+        self.assertEqual(self.finish("Chat 답변")[0], job_id)
         result, _ = self.request("/v1/chat/completions", body, key="chat-alias")
         self.assertEqual(result["choices"][0]["message"]["content"], "Chat 답변")
         self.assertEqual(result["model"], self.model)
@@ -588,7 +619,10 @@ class ResponsesHTTPTests(unittest.TestCase):
         def test_duet_consent_epoch_is_pinned_at_submission_and_policy_is_preserved(self):
             body = {**self.body, "background":True}
             epoch = self.db.policy_snapshot()["duet_consent_epoch"]
+            self.request("/work/reserve", {}, remote=True)
             self.db.set_plan_consent(False)
+            status, _ = self.request("/v1/readiness", status=503)
+            self.assertEqual((status["ready"], status["code"]), (False, "duet_credit_source_unverified"))
             blocked, _ = self.request("/v1/responses", body, status=403)
             self.assertEqual(blocked["error"]["code"], "duet_credit_source_unverified")
             self.db.set_plan_consent(True)

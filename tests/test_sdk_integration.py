@@ -103,6 +103,20 @@ if HAS_SDK:
             self.assertEqual(chat.model, self.model)
             self.assertIsNone(chat.usage)
 
+        def test_keyed_chat_timeout_is_an_error_and_retry_returns_the_same_job(self):
+            self.server.chat_wait = 0
+            request = dict(model=self.alias, messages=[{"role":"user", "content":"Wait for the worker"}],
+                           extra_headers={"Idempotency-Key":"sdk-wait"})
+            with self.assertRaises(openai.APIStatusError) as caught:
+                self.client.chat.completions.create(**request)
+            self.assertEqual(caught.exception.status_code, 504)
+            error = caught.exception.response.json()["error"]
+            self.assertEqual(error["code"], "still_running")
+            self.assertEqual(self.finish("delayed answer"), error["job_id"])
+            answer = self.client.chat.completions.create(**request)
+            self.assertEqual(answer.choices[0].message.content, "delayed answer")
+            self.assertEqual(self.db.quota()[self.model]["local_dispatches_5h"], 1)
+
         def test_sdk_background_retrieval_and_bodyless_idempotent_cancel(self):
             pending = self.client.responses.create(model=self.alias, input="SDK background 질문",
                                                    background=True, metadata={"probe":"cancel"})

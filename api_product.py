@@ -57,9 +57,10 @@ def readiness(db):
         "provider": MODEL, "transport": route,
     }
     observation = getattr(db, "_connection_status", None)
-    reply_seen = (state.get("reply_seen_at") or
-                  (observation.snapshot(route)["reply_seen_at"] if observation else None))
-    if route == "gadget" and reply_seen:
+    seen = observation.snapshot(route) if observation else {}
+    reply_seen = state.get("reply_seen_at", seen.get("reply_seen_at"))
+    if ((route == "connector" and seen.get("worker_seen_at") is not None)
+            or (route == "gadget" and reply_seen is not None)):
         state.update(ready=True, code="ready")
     result = {"object": ALIAS + ".readiness", **state,
               "provider_live_verified": reply_seen is not None, "reply_seen_at": reply_seen}
