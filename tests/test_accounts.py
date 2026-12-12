@@ -390,6 +390,27 @@ class AccountAPITests(APIHarness):
         self.call("/v1/quota/" + MODEL + "/resume", {})
         self.assertEqual(self.worker("reserve", {}, "account.blue")["reason"], "manual")
 
+    def test_a_refusal_and_the_account_list_say_whether_the_route_or_one_account_is_stopped(self):
+        body = {**self.job, "role":"worker", "account":"red", "workspace":"none"}
+        self.assertIsNone(self.call("/v1/accounts")["paused"])
+        self.call("/v1/accounts/red/pause", {})
+        self.assertIsNone(self.call("/v1/accounts")["paused"])  # the other accounts still take jobs
+        own = self.call("/v1/jobs", body, key="one", status=409)["error"]
+        self.assertEqual((own["code"], own["scope"]), ("manual", "account"))
+        # The route's stop is named first, also while that account is stopped as well.
+        self.call("/v1/quota/" + MODEL + "/pause", {})
+        self.assertEqual(self.call("/v1/accounts")["paused"], "manual")
+        whole = self.call("/v1/jobs", body, key="two", status=409)["error"]
+        self.assertEqual((whole["code"], whole["scope"]), ("manual", "route"))
+        unnamed = self.call("/v1/jobs", {k:v for k, v in body.items() if k != "account"}, key="three", status=409)
+        self.assertEqual(unnamed["error"]["scope"], "route")
+        # With every account stopped no job can be taken, which is a stop of the route as well.
+        self.call("/v1/quota/" + MODEL + "/resume", {})
+        for account in ("blue", DEFAULT_ACCOUNT):
+            self.call("/v1/accounts/" + account + "/pause", {})
+        self.assertEqual(self.call("/v1/accounts")["paused"], "manual")
+        self.assertEqual(self.call("/v1/jobs", body, key="four", status=409)["error"]["scope"], "route")
+
     def test_project_writers_serialize_and_ticketed_files_belong_to_the_worker(self):
         project = self.home / "project"
         project.mkdir()

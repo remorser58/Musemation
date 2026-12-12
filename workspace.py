@@ -237,15 +237,19 @@ def _parts(path, directory=False):
 
 
 @contextlib.contextmanager
-def _walk(base, parts, device=None):
+def _walk(base, parts, device=None, passed=None):
+    """Open parts below base one by one. passed receives the identity of each folder on the way."""
     fd = os.dup(base)
     try:
         for name in parts:
             child = os.open(name, _DIR, dir_fd=fd)
             os.close(fd)
             fd = child
-            if device is not None:
-                _require(os.fstat(fd).st_dev == device, "mount_denied")
+            if device is not None or passed is not None:
+                info = os.fstat(fd)
+                _require(device is None or info.st_dev == device, "mount_denied")
+                if passed is not None:
+                    passed.append(_identity(info))
         yield fd
     finally:
         os.close(fd)
@@ -527,23 +531,16 @@ def _rename(origin, name, destination, target):
         raise OSError(code, os.strerror(code))
 
 
-def _within(base, target, depth, info, device):
-    """Whether `target` lies in the folder `info` describes, under whatever spelling the volume accepts."""
-    if len(target) <= depth:
-        return False
-    with _walk(base, target[:depth], device) as ancestor:
-        return _identity(os.fstat(ancestor)) == _identity(info)
-
-
 def _move(base, source, target, args, device):
-    with _walk(base, source[:-1], device) as origin, _walk(base, target[:-1], device) as destination:
+    passed = []
+    with _walk(base, source[:-1], device) as origin, _walk(base, target[:-1], device, passed) as destination:
         _lock(origin, destination)
         info = os.stat(source[-1], dir_fd=origin, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             _require("expected_sha256" not in args)
             _require(info.st_dev == device, "mount_denied")
-            _require(target[:len(source)] != source and not _within(base, target, len(source), info, device),
-                     "move_into_itself")
+            # The destination lies in the folder when the way to it passed the folder, under any spelling.
+            _require(target[:len(source)] != source and _identity(info) not in passed, "move_into_itself")
             # Moving a folder moves what is in it. Only what the tools could move one by one goes along.
             with _walk(origin, source[-1:], device) as folder:
                 _served(folder, device, args["to"])

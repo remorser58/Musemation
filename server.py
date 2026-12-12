@@ -552,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.route_owner(data)
             return self.route_worker(user, data)
         except Problem as exc:
-            return self.fail(exc.status, error_body(exc.status, exc.code, exc.detail))
+            return self.fail(exc.status, error_body(exc.status, exc.code, exc.detail, **exc.extra))
         except OSError:
             return
         except Exception:

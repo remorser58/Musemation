@@ -63,10 +63,11 @@ RUNS = ("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, job TEXT NOT NU
 
 
 class Problem(Exception):
-    def __init__(self, status, code, message=None):
+    def __init__(self, status, code, message=None, **extra):
         self.status, self.code = status, code
         self.detail = message  # text written for this one failure, if any
         self.message = message or code.replace("_", " ")
+        self.extra = extra  # further fields of the error, for the caller's program
         super().__init__(self.message)
 
 
@@ -369,7 +370,10 @@ class Ledger:
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
-            return {"object":"list", "data":list(self._accounts(db, MODELS[0], now).values())}
+            accounts = self._accounts(db, MODELS[0], now)
+            # paused is the stop of the whole route. A caller sees it without trying each account.
+            return {"object":"list", "paused":self._usage(db, MODELS[0], now, accounts)["paused"],
+                    "data":list(accounts.values())}
 
     def account_control(self, account, pause):
         model = MODELS[0]
@@ -429,10 +433,14 @@ class Ledger:
             require(account is None or account in accounts, "unknown_account", 404)
             root_id = self._binding(model, role, access)
             usage = self._usage(db, model, now, accounts)
-            paused = usage["paused"] or (accounts[account]["paused"] if account else None)
+            # The route's stop is named before the stop of the one account asked for. scope says which
+            # of the two this refusal is, so the caller need not read the accounts again to tell.
+            paused, scope = usage["paused"], "route"
+            if not paused and account:
+                paused, scope = accounts[account]["paused"], "account"
             if paused:
                 raise Problem(429 if paused in ("quota_exhausted","local_dispatch_cap","account_dispatch_cap")
-                              else 409, paused)
+                              else 409, paused, scope=scope)
             require(sum(usage["active"].values()) < ACTIVE_JOBS, "queue_full", 429)
             job_id = str(uuid.uuid4())
             db.execute("""INSERT INTO jobs(id,idem,fingerprint,model,role,transport,state,created_at,

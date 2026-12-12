@@ -200,7 +200,7 @@ python3 -B client.py submit musemation 'insane-search로 이 글을 읽고 요�
 | 메서드와 경로 | 설명 |
 |---|---|
 | `GET /models`, `GET /capabilities`, `GET /quota` | 로컬 설정 및 배정 상태를 확인합니다. 실계정 연결을 보증하지 않습니다. |
-| `GET /accounts` | 계정 ID와 대기·수령 건수, 정지 사유 및 상한을 조회합니다. |
+| `GET /accounts` | 계정 ID와 대기·수령 건수, 정지 사유 및 상한을 조회합니다. 최상위 `paused`는 경로 전체가 멈춘 사유입니다. 정지 때문에 거절된 새 작업의 `error.scope`는 `route` 또는 `account`입니다. |
 | `POST /accounts/{account}/pause`, `POST /accounts/{account}/resume` | 빈 JSON 객체로 한 계정만 정지하거나 재개합니다. |
 | `POST /jobs` | 모델과 입력을 전달합니다. `account`로 작업자를 지정할 수 있습니다. 기본 역할은 worker, 파일 접근은 none, 기한은 3600초입니다. |
 | `GET /jobs/{id}?wait=20` | 대기 인자를 생략하면 즉시 조회합니다. 대기 중에 작업이 끝나면 남은 시간과 관계없이 바로 응답합니다. |
