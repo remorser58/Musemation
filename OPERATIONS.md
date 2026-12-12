@@ -4,6 +4,8 @@
 
 Download the release source archive and its SHA-256 file, verify the checksum, and extract into a versioned directory. Keep private state outside the source directory. Requirements are Python 3.10+, Node.js 22+ and Chrome/Chromium on macOS or Linux. A visible login session requires a desktop display; `--headless` is for a profile that is already signed in. Windows is not supported by this release.
 
+From an interactive terminal run `python3 muse2api.py` to set up and start the product. The same command reuses a saved configuration or opens the live account menu when the server is already running. Use `start --home` with a directory for a separate installation. `doctor` checks local prerequisites without opening a browser, starting a server or submitting work. `manage` controls individual accounts on a running instance. A noninteractive invocation without a command still selects `serve`.
+
 Run setup, login and serve as shown in README. Pass `--chromium /absolute/executable` if auto-discovery cannot locate the browser. Setup does not send a provider request or print keys. It creates owner-only files and reuses the existing job ledger without changing billing consent.
 
 After signing in, press Ctrl+C in the terminal running `login`. This closes the dedicated browser while retaining its saved profile. Start `serve` only after that command exits; a second server cannot use a home still owned by `login`.

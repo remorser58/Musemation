@@ -241,7 +241,7 @@ export function pageFacts(provider) {
   const visible = node => node && !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length);
   const first = selectors => selectors.flatMap(s => [...document.querySelectorAll(s)]).find(visible);
   const duet = provider === 'duetomation';
-  const composer = first(duet ? ['textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
+  const composer = first(duet ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
   const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']);
   const challenge = /just a moment|attention required/i.test(document.title) || !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
   const notices = [...document.querySelectorAll('[role="alert"]')].filter(visible)
@@ -353,7 +353,7 @@ export function stopWatch(token) {
 
 export function compose({ provider, prompt }) {
   const shown = el => el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const selectors = provider === 'duetomation' ? ['textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
+  const selectors = provider === 'duetomation' ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
   const input = selectors.flatMap(s => [...document.querySelectorAll(s)]).find(shown);
   if (!input || input.disabled) return { ok: false, code: 'browser_composer_missing' };
   if (input.value) return { ok: false, code: 'browser_draft_present' };
@@ -366,12 +366,12 @@ export function compose({ provider, prompt }) {
 
 export function sendReady({ provider, prompt, click, token = null }) {
   const shown = el => el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-  const selectors = provider === 'duetomation' ? ['textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
+  const selectors = provider === 'duetomation' ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
   const input = selectors.flatMap(s => [...document.querySelectorAll(s)]).find(shown);
   if (!input || input.value !== prompt || input.disabled) return false;
   const button = [...document.querySelectorAll('button,[role="button"]')].find(el => shown(el) &&
-    (provider === 'duetomation' ? el.getAttribute('aria-label') === 'Send' :
-      /send|发送|發送|submit/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))));
+    (provider === 'duetomation' ? ['Send', '보내기'].includes(el.getAttribute('aria-label')) :
+      /send|보내기|发送|發送|submit/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))));
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
   if (click) {
     const watch = globalThis.__private2apiWatch;
@@ -417,7 +417,9 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
   if (!record) return { code: 'browser_channel_unavailable' };
   if (record.membership?.role !== 'owner' || typeof record.membership.account_id !== 'string' || !record.membership.account_id ||
       record.visibility !== 'private' || record.archived_at || record.disabled_at || record.members_truncated === true ||
-      !Array.isArray(record.members) || record.members.length || !Array.isArray(record.guests) || record.guests.length ||
+      !Array.isArray(record.members) || record.members.length > 1 ||
+      record.members.some(m => m?.role !== 'owner' || m.account_id !== record.membership.account_id) ||
+      !Array.isArray(record.guests) || record.guests.length ||
       typeof record.agent_id !== 'string' || !record.agent_id) return { code: 'browser_channel_refused' };
   const timeline = await read('/v1/code/channels/' + channel + '/timeline?limit=32', headers);
   if (!Array.isArray(timeline.data)) return { code: timeline.error || 'browser_page_changed' };
@@ -490,11 +492,11 @@ export class BrowserDriver {
     if (facts.quota) throw fail('quota_exhausted');
     return facts;
   }
-  async duet(readActivity = true) {
-    if (!this.config.channel) throw fail('browser_channel_required');
+  async duet(readActivity = true, channel = this.config.channel) {
+    if (!channel) throw fail('browser_channel_required');
     const facts = await this.facts();
-    if (new URL(facts.href).pathname.replace(/\/$/, '') !== '/duet/' + this.config.channel) throw fail('browser_channel_changed');
-    const snapshot = await this.page.evaluate(duetSnapshot, { channel: this.config.channel, readActivity }, 22000);
+    if (new URL(facts.href).pathname.replace(/\/$/, '') !== '/duet/' + channel) throw fail('browser_channel_changed');
+    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity }, 22000);
     if (!snapshot || snapshot.code !== 'ok') throw fail(snapshot?.code || 'browser_page_changed');
     snapshot.identityHash = this.receipts.identity(snapshot.identity);
     return snapshot;
@@ -504,9 +506,20 @@ export class BrowserDriver {
     if (this.busy) return this.details('browser_busy');
     try {
       const facts = await this.facts();
+      if (this.config.provider === 'duetomation' && !this.config.channel &&
+          !new URL(facts.href).pathname.startsWith('/duet/chan_')) return this.details('browser_channel_required');
       if (!facts.ready) return this.details('browser_page_not_ready');
       if (facts.draft) return this.details('browser_draft_present');
       if (this.config.provider === 'duetomation') {
+        if (!this.config.channel) {
+          // Setup may discover a channel the owner opened. It cannot send until the
+          // server starts with that channel explicitly bound to the profile.
+          const selected = new URL(facts.href).pathname.match(/^\/duet\/(chan_[A-Za-z0-9]{8,64})\/?$/);
+          if (!selected) return this.details('browser_channel_required');
+          const checked = await this.duet(false, selected[1]);
+          return this.details('browser_channel_selected', false,
+            { account_identity_verified: true, channel: checked.channel });
+        }
         const state = await this.duet();
         return this.details(state.working === false ? 'ready' : 'browser_provider_busy', state.working === false,
           { account_identity_verified: true, account_identity_sha256: state.identityHash, channel: this.config.channel });

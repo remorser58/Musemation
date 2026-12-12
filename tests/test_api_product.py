@@ -41,6 +41,145 @@ class ProductSetupTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(ENTRY), *args], cwd=ROOT, env=self.env,
                               text=True, capture_output=True, timeout=10)
 
+    def guided(self, args, answers):
+        output = io.StringIO()
+        launches = []
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(output), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(output, "isatty", return_value=True), \
+                mock.patch("builtins.input", side_effect=answers), \
+                mock.patch.object(server, "main", side_effect=lambda: launches.append(sys.argv[:])):
+            api.main(args)
+        return launches, output.getvalue()
+
+    def test_first_run_through_provider_login_then_reuse_and_add_profile(self):
+        import browser_bridge
+        port, worker = ports()
+        duet = MODEL == "duetomation"
+        blocked = ["3"] if duet else []
+        def ready(number):
+            if duet:
+                return {"code":"browser_channel_selected", "ready":False,
+                        "account_identity_verified":True, "channel":"chan_" + str(number) * 8}
+            return {"code":"ready", "ready":True}
+
+        with mock.patch.object(api, "browser_requirements", return_value=sys.executable), \
+                mock.patch.object(browser_bridge.BrowserBridge, "status",
+                                  side_effect=[{"code":"login_required", "ready":False}, ready(1), ready(2)]), \
+                mock.patch.object(api.time, "sleep"):
+            args = ["start", "--chromium", sys.executable, "--port", str(port), "--worker-port", str(worker)]
+            launches, output = self.guided(args, ["x", "", *blocked])
+            self.assertEqual(len(launches), 1)
+            self.assertIn("--browser-chromium", launches[0])
+            self.assertIn("login_required", output)
+            self.assertIn(f"127.0.0.1:{port}/v1", output)
+            saved = api.read_config(self.home)
+            self.assertEqual(saved["url"], "https://claude.ai/duet/chan_11111111" if duet
+                             else "https://muse.ai/thread/new")
+            before = server.keys(self.home)
+            self.assertFalse(any(k in output for k in before.values()))
+            from browser_bridge import BrowserBridge
+            with BrowserBridge(MODEL, self.home, sys.executable) as bridge:
+                bridge._prepare()
+            # Enter reuses the saved profile without opening a second login flow.
+            repeat, _ = self.guided([], ["", *blocked])
+            self.assertEqual(repeat, launches)
+            again, _ = self.guided([], ["2", "default", "new-user", *blocked])
+            self.assertEqual(len(again), 1)
+            updated = api.read_config(self.home)
+            self.assertEqual(updated["url"], saved["url"])
+            self.assertEqual(updated["browser_accounts"]["new-user"],
+                             "https://claude.ai/duet/chan_22222222" if duet else "https://muse.ai/thread/new")
+            self.assertEqual(server.keys(self.home), before)
+            if duet:
+                self.assertEqual(Ledger(self.home / "jobs.sqlite3").billing(), "blocked")
+
+    def test_interrupted_login_leaves_saved_configuration_unchanged(self):
+        from browser_bridge import BrowserBridge
+        cmd = ["setup", "--chromium", sys.executable]
+        if MODEL == "duetomation":
+            cmd.extend(["--url", "https://claude.ai/duet/chan_12345678"])
+        result = self.command(*cmd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = (self.home / api.CONFIG_NAME).read_bytes()
+        with mock.patch.object(api, "browser_requirements", return_value=sys.executable), \
+                mock.patch.object(BrowserBridge, "status", side_effect=KeyboardInterrupt):
+            launches, _ = self.guided(["start", "--account", "other"], [])
+        self.assertEqual(launches, [])
+        self.assertEqual((self.home / api.CONFIG_NAME).read_bytes(), before)
+
+    def test_port_conflict_is_resolved_before_saving_and_starting(self):
+        port, worker = ports()
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", port))
+            occupied.listen()
+            args = ["start", "--backend", "connector", "--port", str(port), "--worker-port", str(worker)]
+            launches, _ = self.guided(args, ["", *(["3"] if MODEL == "duetomation" else [])])
+            saved = api.read_config(self.home)
+            self.assertNotEqual(saved["port"], port)
+            self.assertEqual(saved["worker_port"], worker)
+            self.assertEqual(launches[0][launches[0].index("--port") + 1], str(saved["port"]))
+
+    def test_immediate_restart_keeps_the_ports_after_a_connection_closed(self):
+        with socket.socket() as occupied, socket.socket() as spare:
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            occupied.bind(("127.0.0.1", 0))
+            spare.bind(("127.0.0.1", 0))
+            occupied.listen()
+            config = {"port":occupied.getsockname()[1], "worker_port":spare.getsockname()[1]}
+            with socket.create_connection(occupied.getsockname(), timeout=2) as client:
+                peer, _ = occupied.accept()
+                peer.close()
+                self.assertEqual(client.recv(1), b"")
+        original = config.copy()
+        with mock.patch.object(api, "choose", side_effect=AssertionError("spurious conflict")):
+            api.select_ports(config)
+        self.assertEqual(config, original)
+
+    def test_doctor_does_not_initialize_or_send_and_status_guides_recovery(self):
+        for cmd in ("doctor", "status", "start"):
+            result = self.command(cmd, "--backend", "connector")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stdout + result.stderr)
+            self.assertFalse(self.home.exists())
+        port, worker = ports()
+        self.assertEqual(self.command("setup", "--backend", "connector", "--port", str(port),
+                                      "--worker-port", str(worker)).returncode, 0)
+        check = self.command("doctor")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn(f"127.0.0.1:{port}/v1", check.stdout)
+        stopped = self.command("status")
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertIn("start", stopped.stderr)
+        self.assertNotIn("Traceback", stopped.stderr)
+        for secret in server.keys(self.home).values():
+            self.assertNotIn(secret, check.stdout + stopped.stderr)
+
+    def test_running_instance_routes_to_real_account_controls_without_restarting(self):
+        import client
+        port, worker = ports()
+        self.assertEqual(self.command("setup", "--backend", "connector", "--port", str(port),
+                                      "--worker-port", str(worker)).returncode, 0)
+        with server.instance(self.home), mock.patch.object(api, "read_status", return_value=(200, {"code":"ready"})), \
+                mock.patch.object(client, "status", return_value={
+                "api_product":{"name":api.PRODUCT}}), mock.patch.object(client, "request") as call, \
+                mock.patch.object(client, "account_control") as change:
+            call.return_value = {"paused":None, "data":[{"account":"default", "paused":None,
+                                 "dispatches_5h":0, "cap_5h":None, "in_flight":0}]}
+            with self.assertRaises(SystemExit) as exit_menu:
+                self.guided([], ["2", "2", "q"])
+            self.assertEqual(exit_menu.exception.code, 0)
+            change.assert_called_once_with("default", "pause")
+            self.assertEqual(call.call_count, 2)
+
+    def test_browser_requirement_failure_can_be_fixed_in_the_same_session(self):
+        with mock.patch.object(api, "browser_requirements", side_effect=[SystemExit("Missing Chrome"), sys.executable]) as check, \
+                mock.patch.object(api, "sign_in", side_effect=KeyboardInterrupt):
+            launches, _ = self.guided([], ["1", "2", sys.executable])
+            self.assertFalse(launches)
+            self.assertEqual(check.call_args.args[0], sys.executable)
+            self.assertFalse((self.home / api.CONFIG_NAME).exists())
+
     def test_setup_preserves_keys_and_billing_and_configures_ports(self):
         port, worker = ports()
         result = self.command("setup", "--backend", "connector", "--port", str(port),

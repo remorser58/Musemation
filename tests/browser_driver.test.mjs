@@ -37,7 +37,7 @@ function browserDescendants(pid) {
 }
 
 function fixture(t, provider = 'musemation', automaticCleanup = true) {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'twoapi-driver-'));
+  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-driver-'));
   if (automaticCleanup) t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   const profile = path.join(folder, 'profile'), receipts = path.join(folder, 'receipts');
   fs.mkdirSync(profile, { mode: 0o700 }); fs.mkdirSync(receipts, { mode: 0o700 });
@@ -68,7 +68,7 @@ class FakePage {
           sawGeneration: this.mode !== 'no-generation', ended: this.mode !== 'no-generation' } : null };
       case 'duetSnapshot': return { code: this.mode === 'shared' ? 'browser_channel_refused' : 'ok',
         working: this.mode === 'busy' ? true : false,
-        identity: { organization: 'fixture-org', owner: 'fixture-owner' }, channel: this.config.channel,
+        identity: { organization: 'fixture-org', owner: 'fixture-owner' }, channel: args.channel,
         items: this.clicks ? [
           { id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' },
           { id: 'mine', at: '2026-01-01T00:01:00Z', role: 'owner', text: this.prompt },
@@ -306,6 +306,72 @@ function pageContext(fetcher) {
   return vm.createContext({ fetch: fetcher, AbortController, TextDecoder, setTimeout, clearTimeout });
 }
 function inPage(context, fn, args) { return vm.runInContext('(' + fn.toString() + ')(' + JSON.stringify(args) + ')', context); }
+
+test('Duet onboarding discovers the selected owner channel without sending or changing the active binding', async t => {
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  driver.config.channel = null;
+  page.href = 'https://claude.ai/duet';
+  assert.equal((await driver.status()).code, 'browser_channel_required');
+  page.href = 'https://claude.ai/duet/chan_12345678?pane=tasks';
+  const selected = await driver.status();
+  assert.equal(selected.code, 'browser_channel_selected');
+  assert.equal(selected.channel, 'chan_12345678');
+  assert.equal(selected.account_identity_verified, true);
+  assert.equal(selected.ready, false);
+  assert.equal(driver.config.channel, null);
+  assert.equal(page.clicks, 0);
+  page.mode = 'shared';
+  assert.equal((await driver.status()).code, 'browser_channel_refused');
+});
+
+test('Duet membership can include the owner exactly once and never anyone else', async () => {
+  const owner = { role: 'owner', account_id: 'owner' };
+  for (const [members, guests, expected] of [
+    [[], [], 'ok'], [[owner], [], 'ok'], [[owner, owner], [], 'browser_channel_refused'],
+    [[{...owner, account_id: 'other'}], [], 'browser_channel_refused'],
+    [[{...owner, role: 'member'}], [], 'browser_channel_refused'],
+    [[owner], [{}], 'browser_channel_refused'], [null, [], 'browser_channel_refused'],
+  ]) {
+    const context = pageContext(async url => {
+      if (url === '/api/organizations') return Response.json([{ uuid: 'fixture-org' }]);
+      if (url.includes('/timeline?')) return Response.json({ data: [] });
+      return Response.json({ channel: { id: 'chan_12345678', membership: owner, visibility: 'private',
+        members, guests, agent_id: 'assistant' } });
+    });
+    const result = await inPage(context, duetSnapshot, { channel: 'chan_12345678', readActivity: false });
+    assert.equal(result.code, expected);
+  }
+});
+
+test('Korean onboarding recognizes the channel composer and send control, not the task pane', () => {
+  class TextArea {
+    get value() { return this.content || ''; }
+    set value(text) { this.content = text; }
+    focus() {}
+    dispatchEvent() {}
+  }
+  const composer = new TextArea(); composer.offsetWidth = 250;
+  const task = new TextArea(); task.offsetWidth = 200;
+  let clicks = 0;
+  const send = { offsetWidth: 24, getAttribute: name => name === 'aria-label' ? '보내기' : null,
+    click: () => { clicks++; } };
+  const context = vm.createContext({ HTMLTextAreaElement: TextArea, Event,
+    document: { readyState: 'complete', title: 'Claude Duet', querySelector: () => null,
+      querySelectorAll(selector) {
+        if (selector === 'textarea') return [task, composer];
+        if (selector === 'textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]') return [composer];
+        if (selector === 'button,[role="button"]') return [send];
+        return [];
+      } }, location: { href: 'https://claude.ai/duet/chan_12345678' },
+    __private2apiWatch: { token: 'test', provider: 'duetomation', active: false, closed: false } });
+  const args = { provider: 'duetomation', prompt: '테스트 질문' };
+  assert.equal(inPage(context, pageFacts, args.provider).ready, true);
+  assert.equal(inPage(context, compose, args).ok, true);
+  assert.equal(task.value, '');
+  assert.equal(composer.value, args.prompt);
+  assert.equal(inPage(context, sendReady, { ...args, click: true, token: 'test' }), true);
+  assert.equal(clicks, 1);
+});
 
 test('Duet page contract rejects shared membership before reading or sending messages', async () => {
   let reads = 0;

@@ -12,6 +12,20 @@
 - [Dotomation(닷동화)](https://github.com/remorser58/dotomation): Dots 에이전트의 작업 배정·진행 기록·작업 루프를 관리합니다.
 - [Gemination(제미네이션)](https://github.com/remorser58/gemination): Gemini Web과 로컬 MCP 클라이언트를 작업 폴더에 연결합니다.
 
+## 터미널에서 시작하기
+
+저장소 또는 압축을 푼 폴더에서 실행하세요.
+
+```sh
+python3 muse2api.py
+```
+
+처음에는 연결 방식을 선택합니다. Enter를 누르면 브라우저 연결에 필요한 Node.js 22 이상과 Chrome 또는 Chromium을 확인합니다. 포트가 사용 중이면 비어 있는 포트를 선택해 저장할 수 있습니다. 전용 브라우저 창에서 Muse에 로그인하면 입력창을 확인한 뒤 서버가 시작됩니다.
+
+다음에는 같은 명령에서 저장된 계정으로 시작하거나 계정을 추가하고 다시 로그인할 수 있습니다. 서버가 실행 중이면 다른 터미널에서 같은 명령을 실행해 계정 상태와 배정 건수를 확인하고 계정별로 일시정지·재개할 수 있습니다. `q`로 메뉴를 닫아도 기존 서버는 유지됩니다.
+
+설정만 점검할 때는 `python3 muse2api.py doctor`를 사용하세요. 별도 상태 폴더는 `python3 muse2api.py start --home` 뒤에 폴더 경로를 지정하고 다른 명령에도 같은 `--home`을 사용하세요. 자동화에서 대화형 메뉴를 생략하려면 아래의 `setup`, `login`, `serve`를 사용하세요.
+
 ## Muse2api로 직접 요청하기
 
 Muse2api는 같은 저장소에 포함된 OpenAI 호환 **텍스트 API** 실행 모드입니다. Python 3.10+, Node.js 22+와 Chrome/Chromium이 필요합니다. 브라우저는 다른 브라우저 프로필과 분리된 전용 프로필에서 실행하며, 로그인은 공식 페이지에서 직접 합니다. 요청은 Meta Muse에만 전송합니다.
@@ -33,7 +47,7 @@ Muse는 요청마다 새 대화를 열고, 전송한 사용자 메시지와 새 
 | Responses | 생성, 조회, 백그라운드 작업 취소 |
 | 준비 상태 | `python3 -B muse2api.py status` |
 
-별도 상태 폴더가 필요하면 **모든 명령에 같은 `--home /absolute/private/path`**를 지정하세요. 브라우저 모드에서는 계정별 전용 프로필로 텍스트 요청을 처리합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
+브라우저 모드에서는 계정별 전용 프로필로 텍스트 요청을 처리합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
 
 완료된 답변을 저장한 뒤 JSON 또는 SSE로 반환합니다. SSE는 실시간 토큰 스트림이 아닙니다. 도구 호출·이미지 입력·토큰 사용량·서버가 이어 주는 `previous_response_id`는 지원하지 않으며 지원하지 않는 입력을 먼저 거절합니다. [API 계약과 클라이언트 예시](API.md), [재시작·업데이트·복구](OPERATIONS.md)를 확인하세요.
 

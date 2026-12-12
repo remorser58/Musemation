@@ -1,16 +1,21 @@
 """Optional 2api product entry points and a local, authenticated discovery surface."""
 import argparse
+import errno
+import fcntl
 import http.client
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 
-from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, Problem, require, valid_account
+from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, require, valid_account
 
 MODEL = MODELS[0]
 PRODUCT = "Duet2api" if MODEL == "duetomation" else "Muse2api"
@@ -124,7 +129,7 @@ def chromium_path(value=None):
     for candidate in candidates:
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return str(Path(candidate).resolve())
-    raise SystemExit("Chromium was not found. Install Chrome/Chromium and pass --chromium PATH.")
+    raise SystemExit("Chrome 또는 Chromium을 설치하세요. 다른 위치에 설치한 경우 --chromium으로 실행 파일을 지정하세요.")
 
 
 def browser_urls(primary, named):
@@ -219,15 +224,270 @@ def initialize(home):
         server.keys(home, first)
 
 
+def browser_requirements(chromium):
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("Node.js 22 이상을 설치한 뒤 터미널을 다시 열어 주세요.")
+    try:
+        version = subprocess.check_output([node, "--version"], text=True, timeout=5).strip()
+        major = int(version.removeprefix("v").split(".")[0])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("node --version으로 Node.js 설치 상태를 확인하세요.") from None
+    if major < 22:
+        raise SystemExit(f"Node.js {version}이 설치돼 있습니다. 22 이상으로 업데이트하세요.")
+    return chromium_path(chromium)
+
+
+def connection_info(home, config):
+    print(f"{PRODUCT} {VERSION} · {config['backend']}")
+    print(f"Base URL  http://127.0.0.1:{config['port']}/v1")
+    print(f"모델      {ALIAS}")
+    print(f"키 파일   {home / 'owner.key'} (내용은 표시하지 않습니다)")
+    if config["backend"] == "browser":
+        names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
+        print("등록 프로필  " + ", ".join(names))
+    print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
+
+
+def sign_in(home, config, account, url, guided):
+    from browser_bridge import BrowserBridge, BrowserError
+    try:
+        bridge = BrowserBridge(MODEL, home, chromium_path(config.get("chromium")),
+                               url=url, headless=False, account=account)
+    except BrowserError as exc:
+        raise SystemExit("브라우저 설정을 확인하세요. " + exc.code) from None
+    print(f"[{account}] 열리는 전용 창에서 로그인하세요. 기존 브라우저 로그인은 가져오지 않습니다.", flush=True)
+    if guided and MODEL == "duetomation" and "/duet/chan_" not in bridge.url:
+        print("본인만 참여한 비공개 채널을 열거나 새로 만드세요. 확인된 채널 주소를 자동으로 저장합니다.", flush=True)
+    if not guided:
+        print("로그인이 끝나면 이 터미널에서 Ctrl+C를 누르세요.", flush=True)
+    last = None
+    try:
+        while True:
+            state = bridge.status()
+            code = state["code"]
+            if state.get("restart_required") or code in ("node_missing", "node_version_unsupported",
+                    "browser_directory_refused", "browser_profile_refused", "browser_profile_busy",
+                    "browser_account_changed", "browser_driver_unavailable", "browser_directory_unavailable"):
+                raise SystemExit(f"[{account}] {code}. 전용 프로필과 로그인 계정을 확인한 뒤 다시 시작하세요.")
+            if guided and state.get("ready"):
+                return bridge.url
+            if guided and code == "browser_channel_selected" and state.get("account_identity_verified"):
+                return "https://claude.ai/duet/" + state["channel"]
+            if (guided and "/duet/chan_" in bridge.url and code in
+                    ("browser_channel_changed", "browser_channel_unavailable", "browser_channel_refused")):
+                if choose(f"[{account}] 등록 채널을 사용할 수 없습니다.", [(True, "다른 비공개 채널 선택"), (False, "중단")]):
+                    return None
+                raise SystemExit(0)
+            if guided and code == "quota_exhausted":
+                raise SystemExit(f"[{account}] 사용량 한도를 확인하세요. 설정은 변경하지 않았습니다.")
+            if code != last:
+                hint = {
+                    "login_required": "공식 로그인과 본인 확인을 마쳐 주세요.",
+                    "browser_channel_required": "채널을 선택하면 소유자와 참여자를 확인합니다.",
+                    "browser_channel_refused": "소유자 이외에 멤버나 게스트가 없는 비공개 채널을 선택하세요.",
+                    "browser_channel_changed": "설정한 채널을 열거나 setup --url로 주소를 변경하세요.",
+                    "browser_human_check_required": "브라우저에 표시된 본인 확인을 마쳐 주세요.",
+                    "browser_draft_present": "입력 중인 초안을 직접 정리해 주세요.",
+                    "browser_page_not_ready": "입력창을 기다리고 있습니다. 로그인이 필요하면 열린 창에서 진행하세요.",
+                    "ready": "로그인 확인이 끝났습니다. Ctrl+C로 로그인 창을 닫으세요.",
+                }.get(code, "전용 브라우저의 상태를 확인하세요.")
+                print(f"[{account}] {code}  {hint}", flush=True)
+                last = code
+            time.sleep(2)
+    finally:
+        bridge.close()
+
+
+def read_status(home):
+    import client
+    try:
+        port, key = client.owner_config()
+    except client.ClientError:
+        raise SystemExit(f"소유자 키를 읽을 수 없습니다. python3 {ALIAS}.py doctor --home {shlex.quote(str(home))}로 설정 폴더를 확인하세요.") from None
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/v1/readiness", headers={"Authorization": "Bearer " + key})
+        answer = conn.getresponse()
+        raw = answer.read(65537)
+        if len(raw) > 65536 or answer.getheader("Content-Type", "").split(";")[0] != "application/json":
+            raise SystemExit("Invalid status response.")
+        body = json.loads(raw)
+        if not isinstance(body, dict) or body.get("object") != ALIAS + ".readiness":
+            raise SystemExit(f"포트 {port}에서 {PRODUCT}를 확인할 수 없습니다. 실행 중인 서버를 확인하세요.")
+        return answer.status, body
+    except (OSError, http.client.HTTPException, ValueError):
+        raise SystemExit(f"포트 {port}에 연결할 수 없습니다. python3 {ALIAS}.py start --home {shlex.quote(str(home))}로 서버를 실행하세요.") from None
+    finally:
+        conn.close()
+
+
+def choose(title, options):
+    print("\n" + title)
+    for index, (_, label) in enumerate(options, 1):
+        print(f"  {index}  {label}")
+    while True:
+        answer = input("선택 [Enter 1 / q 종료] ").strip().lower() or "1"
+        if answer == "q":
+            raise SystemExit(0)
+        if answer.isascii() and answer.isdigit() and len(answer) <= 2 and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1][0]
+        print(f"1부터 {len(options)} 사이의 번호를 입력하세요.")
+
+
+def select_ports(config):
+    # Check both sockets together, without contacting an unrelated local service.
+    with socket.socket() as owner, socket.socket() as worker:
+        for key, sock in (("port", owner), ("worker_port", worker)):
+            # Match the HTTP listener so a just-closed connection does not force a port change.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            port = config[key]
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise SystemExit(f"포트 {port}을 열 수 없습니다. {exc.strerror}") from None
+                sock.bind(("127.0.0.1", 0))
+                free = sock.getsockname()[1]
+                if choose(f"포트 {port} 사용 중", [(True, f"빈 포트 {free}로 변경하고 저장"),
+                                                (False, "설정을 유지하고 종료")]):
+                    config[key] = free
+                else:
+                    raise SystemExit(0)
+
+
+def start_menu(current, config, args):
+    if not current and not args.backend and not args.url and not args.account:
+        options = [("browser", "브라우저로 직접 연결"), ("connector", "기존 커넥터로 연결")]
+        if MODEL == "musemation" and sys.platform.startswith("linux"):
+            options.append(("gadget", "페어링된 Muse 기기 사용"))
+        config["backend"] = choose(PRODUCT + " · 처음 연결", options)
+    if config["backend"] == "gadget" and not config.get("gadget"):
+        config["gadget"] = input("페어링된 musegadget 실행 파일 경로  ").strip()
+    if config["backend"] != "browser":
+        return None
+    names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
+    if args.account or not current or (args.backend and args.backend != current.get("backend")) or args.url:
+        return args.account or DEFAULT_ACCOUNT
+    options = [("run", "저장된 계정으로 시작"), ("add", "계정 추가 후 시작"),
+               ("login", "다시 로그인할 계정 선택")]
+    action = choose(PRODUCT + " · " + ", ".join(names), options)
+    if action == "add":
+        if len(names) >= MAX_ACCOUNTS:
+            raise SystemExit(f"최대 {MAX_ACCOUNTS}개까지 등록할 수 있습니다.")
+        while True:
+            name = input("새 계정 별칭 [빈칸으로 취소] ").strip()
+            if not name:
+                raise SystemExit(0)
+            if valid_account(name) and name not in names:
+                return name
+            print("기존 이름과 다른 영문 소문자 또는 숫자로 시작하는 별칭을 입력하세요. 최대 32자입니다.")
+    if action == "login":
+        return choose("로그인할 계정", [(name, name) for name in names])
+    if MODEL == "duetomation" and "/duet/chan_" not in config.get("url", ""):
+        return DEFAULT_ACCOUNT
+    return None
+
+
+def diagnose(home, config):
+    connection_info(home, config)
+    issues = []
+    if not (home / CONFIG_NAME).is_file():
+        issues.append("아직 저장된 설정이 없습니다.")
+    if config["backend"] == "browser":
+        try:
+            browser_requirements(config.get("chromium"))
+        except SystemExit as exc:
+            issues.append(str(exc))
+        if MODEL == "duetomation" and "/duet/chan_" not in config.get("url", ""):
+            issues.append("Duet 비공개 채널을 선택해야 합니다.")
+    if config["backend"] == "gadget" and not (sys.platform.startswith("linux")
+            and os.path.isfile(config.get("gadget", "")) and os.access(config.get("gadget", ""), os.X_OK)):
+        issues.append("페어링된 기기 실행 파일을 확인하세요.")
+    if (home / CONFIG_NAME).is_file():
+        import server
+        try:
+            server.keys(home)
+        except SystemExit as exc:
+            issues.append(str(exc))
+        if not (home / "jobs.sqlite3").is_file():
+            issues.append("작업 원장이 없습니다. 기존 폴더를 복원하세요.")
+    if issues:
+        for issue in issues:
+            print("- " + issue)
+        print(f"시작  python3 {ALIAS}.py start --home {shlex.quote(str(home))}")
+        raise SystemExit(1)
+    print("저장된 설정과 실행 환경을 확인했습니다. 실시간 연결은 status로 확인하세요.")
+
+
+def manage_accounts(home, config):
+    import client
+    try:
+        caps = client.status()
+        if caps.get("api_product", {}).get("name") != PRODUCT:
+            raise SystemExit("지정한 포트에서 실행 중인 2API 제품을 확인하세요.")
+        connection_info(home, config)
+        while True:
+            _, status = read_status(home)
+            table = client.request("GET", "/v1/accounts")
+            options = [(None, "새로고침")]
+            for row in table["data"]:
+                paused = row["paused"]
+                used = str(row["dispatches_5h"]) + "/" + str(row["cap_5h"] or "∞")
+                state = status.get("browser_accounts", {}).get(row["account"], {})
+                code = paused or table["paused"] or state.get("code") or status["code"]
+                code = {"duet_credit_source_unverified":"공유 플랜 미승인", "login_required":"로그인 필요",
+                        "connector_requires_worker":"작업자 연결 대기", "ready":"준비됨", "manual":"일시정지",
+                        "browser_starting":"시작 중", "provider_busy":"처리 중"}.get(code, code)
+                action = "상한 확인" if paused == "account_dispatch_cap" else "재개" if paused else "일시정지"
+                label = f"{row['account']}  {code}  5시간 {used}건  진행 {row['in_flight']}건  · {action}"
+                options.append((row, label))
+            selected = choose("연결 상태  " + (table["paused"] or status["code"]), options)
+            if selected is None:
+                continue
+            name = selected["account"]
+            if selected["paused"] == "account_dispatch_cap":
+                print("계정 상한은 시간에 따라 해제됩니다.")
+                continue
+            action = "resume" if selected["paused"] else "pause"
+            prompt = "이전 전송 결과를 확인했습니다. 배정 재개" if selected["paused"] else "배정 일시정지"
+            if choose(name, [(False, "돌아가기"), (True, prompt)]):
+                client.account_control(name, action)
+    except client.ClientError as exc:
+        raise SystemExit(f"{PRODUCT} 연결 확인 실패. {exc}") from None
+
+
+def run_server(argv):
+    import server
+    original = sys.argv
+    try:
+        sys.argv = ["server.py", *argv]
+        server.main()
+    finally:
+        sys.argv = original
+
+
 def main(argv=None):
+    try:
+        return run(argv)
+    except (EOFError, KeyboardInterrupt):
+        print("\n종료했습니다.")
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise SystemExit(f"포트가 사용 중입니다. python3 {ALIAS}.py start로 다른 포트를 선택하세요.") from None
+        raise SystemExit(f"{PRODUCT} 실행 실패. {exc.strerror or exc}") from None
+
+
+def run(argv=None):
     import server
     argsv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(prog=ALIAS,
-        description=PRODUCT + ": a text API for your own provider session; no provider substitution.")
-    commands = ("setup", "login", "serve", "status", "account-remove")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    parser = argparse.ArgumentParser(prog=ALIAS, description=PRODUCT + " · 내 계정으로 사용하는 로컬 텍스트 API",
+        epilog="start  연결하고 실행  |  doctor  설치 점검  |  status  서버 상태  |  manage  계정 제어")
+    commands = ("start", "doctor", "manage", "setup", "login", "serve", "status", "account-remove")
     if MODEL == "duetomation":
         commands += ("allow-claude-plan", "revoke-claude-plan")
-    parser.add_argument("command", nargs="?", choices=commands, default="serve")
+    parser.add_argument("command", nargs="?", choices=commands, default="start" if interactive and not argsv else "serve")
     parser.add_argument("--home", type=Path, help="Private product state; defaults to the existing project state.")
     parser.add_argument("--backend", choices=("browser", "connector", "gadget") if MODEL == "musemation"
                         else ("browser", "connector"))
@@ -240,11 +500,11 @@ def main(argv=None):
     parser.add_argument("--chat-wait", type=int)
     parser.add_argument("--dispatch-cap", type=int, help="Local dispatch cap per rolling five-hour window.")
     parser.add_argument("--account-cap", type=int, help="Local dispatch cap per account in the same window.")
-    parser.add_argument("--account", help="Browser profile ID for setup, login or account-remove.")
+    parser.add_argument("--account", help="Browser profile ID for start, setup, login or account-remove.")
     args = parser.parse_args(argsv)
-    if args.account is not None and (args.command not in ("setup", "login", "account-remove")
+    if args.account is not None and (args.command not in ("start", "setup", "login", "account-remove")
                                      or not valid_account(args.account)):
-        parser.error("Use --account with setup, login or account-remove and a valid lowercase account ID.")
+        parser.error("Use --account with start, setup, login or account-remove and a valid lowercase account ID.")
     if os.name != "posix":
         parser.error("The current release supports macOS and Linux.")
     home = (args.home or Path(os.getenv(MODEL.upper() + "_HOME") or server.DEFAULT_HOME)).expanduser().absolute()
@@ -256,28 +516,16 @@ def main(argv=None):
             setattr(args, key, current.get(key, fallback))
     os.environ[MODEL.upper() + "_PORT"] = str(args.port)
     if args.command in ("allow-claude-plan", "revoke-claude-plan"):
-        original = sys.argv
-        try:
-            sys.argv = ["server.py", args.command]
-            return server.main()
-        finally:
-            sys.argv = original
+        return run_server([args.command])
     if args.command == "status":
-        import client
-        port, key = client.owner_config()
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            conn.request("GET", "/v1/readiness", headers={"Authorization": "Bearer " + key})
-            answer = conn.getresponse()
-            raw = answer.read(65537)
-            if len(raw) > 65536 or answer.getheader("Content-Type", "").split(";")[0] != "application/json":
-                raise SystemExit("Invalid status response.")
-            print(json.dumps(json.loads(raw), ensure_ascii=False, indent=2))
-            if answer.status != 200:
-                raise SystemExit(1)
-        finally:
-            conn.close()
+        status, body = read_status(home)
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        if status != 200:
+            raise SystemExit(1)
         return
+    guided = args.command == "start"
+    if guided and not interactive:
+        parser.error("start는 대화형 터미널에서 실행하세요. 자동 실행에는 setup과 serve를 사용하세요.")
     account = args.account or DEFAULT_ACCOUNT
     named = dict(current.get("browser_accounts", {}))
     if args.command == "account-remove":
@@ -296,11 +544,6 @@ def main(argv=None):
             write_config(home, current)
         print("Removed from the browser pool. Profile files and receipts were kept.")
         return
-    if args.account is not None and (args.backend or current.get("backend", "browser")) != "browser":
-        parser.error("Use server.py account-add for connector accounts. --account selects a browser profile.")
-    if account != DEFAULT_ACCOUNT and not current.get("url"):
-        parser.error("Set up the default browser account first.")
-    initialize(home)
     config = {**current, "schema": 1, "provider": MODEL,
               "backend": args.backend or current.get("backend", "browser"),
               "port": args.port, "worker_port": args.worker_port,
@@ -312,37 +555,101 @@ def main(argv=None):
         value = getattr(args, key)
         if value is not None:
             config[key] = value
+    if args.command == "doctor":
+        return diagnose(home, config)
+    if args.command == "manage":
+        if not interactive:
+            parser.error("manage는 대화형 터미널에서 실행하세요.")
+        return manage_accounts(home, config)
+    if guided:
+        if current and (home / "server.lock").is_file():
+            with (home / "server.lock").open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if args.account or args.backend or args.url or config["port"] != current.get("port", DEFAULT_PORT):
+                        parser.error("서버를 중지한 뒤 설정을 변경하세요.")
+                    return manage_accounts(home, config)
+        selected = start_menu(current, config, args)
+        if config["backend"] == "browser":
+            if selected is None and not (home / "browser" / MODEL / "bridge-profile.json").is_file():
+                selected = DEFAULT_ACCOUNT
+            if args.headless and selected:
+                parser.error("첫 로그인에는 브라우저 창이 필요합니다. --headless를 빼고 다시 실행하세요.")
+            while True:
+                try:
+                    config["chromium"] = browser_requirements(config.get("chromium"))
+                    break
+                except SystemExit as exc:
+                    correction = choose(str(exc), [("retry", "다시 찾기"), ("path", "브라우저 경로 입력"),
+                                                    ("exit", "종료")])
+                    if correction == "exit":
+                        return
+                    config["chromium"] = input("브라우저 실행 파일 경로  ").strip() if correction == "path" else None
+        if config["backend"] == "gadget":
+            path = config.get("gadget", "")
+            if (not sys.platform.startswith("linux") or not os.path.isabs(path)
+                    or not os.path.isfile(path) or not os.access(path, os.X_OK)):
+                parser.error("페어링된 Linux 기기의 musegadget 실행 파일을 절대 경로로 지정하세요.")
+        account = selected or DEFAULT_ACCOUNT
+    if args.account is not None and config["backend"] != "browser":
+        parser.error("Use server.py account-add for connector accounts. --account selects a browser profile.")
+    if account != DEFAULT_ACCOUNT and not current.get("url"):
+        parser.error("Set up the default browser account first.")
     if args.url is not None and config["backend"] != "browser":
         parser.error("--url is a browser option.")
     if args.url is not None and account == DEFAULT_ACCOUNT:
         config["url"] = args.url
-    if args.command == "setup":
-        # Set up local files only. No browser, model request or billing approval.
-        if config["backend"] == "browser":
-            config["chromium"] = chromium_path(config.get("chromium"))
-            if account != DEFAULT_ACCOUNT:
-                if MODEL == "duetomation" and not args.url and account not in named:
-                    parser.error("Pass --url for the new account's private Duet channel.")
-                named[account] = args.url or named.get(account) or config["url"]
-            urls = browser_urls(config.get("url"), named)
-            config["url"] = urls.pop(DEFAULT_ACCOUNT)
-            if urls:
-                config["browser_accounts"] = urls
-        if config["backend"] == "gadget" and not config.get("gadget"):
-            parser.error("Pass --gadget with the absolute paired Linux CLI path.")
+    initialize(home)
+    if args.command == "setup" or guided:
         with server.instance(home):
             if read_config(home) != current:
                 parser.error("Settings changed. Read the current accounts before editing.")
+            if guided:
+                select_ports(config)
+            if config["backend"] == "browser":
+                if not guided:
+                    config["chromium"] = chromium_path(config.get("chromium"))
+                if guided and selected:
+                    url = args.url or (config.get("url") if selected == DEFAULT_ACCOUNT else named.get(selected))
+                    try:
+                        url = sign_in(home, config, selected, url, True)
+                        if url is None:
+                            url = sign_in(home, config, selected, None, True)
+                    except KeyboardInterrupt:
+                        print("\n로그인을 중단했습니다. 저장된 계정은 그대로입니다.")
+                        return
+                    if selected == DEFAULT_ACCOUNT:
+                        config["url"] = url
+                    else:
+                        named[selected] = url
+                elif account != DEFAULT_ACCOUNT:
+                    if MODEL == "duetomation" and not args.url and account not in named:
+                        parser.error("Pass --url for the new account's private Duet channel.")
+                    named[account] = args.url or named.get(account) or config["url"]
+                urls = browser_urls(config.get("url"), named)
+                config["url"] = urls.pop(DEFAULT_ACCOUNT)
+                if urls:
+                    config["browser_accounts"] = urls
+            if config["backend"] == "gadget" and not config.get("gadget"):
+                parser.error("Pass --gadget with the absolute paired Linux CLI path.")
             if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url"))
                     and server.Ledger(home / "jobs.sqlite3").browser_busy()):
                 parser.error("Finish or cancel pending browser work before changing the pool.")
-            write_config(home, config)
-        print(PRODUCT + " settings ready in " + str(home / CONFIG_NAME))
-        print("API: http://127.0.0.1:" + str(args.port) + "/v1  Model: " + ALIAS)
-        print("API key file: " + str(home / "owner.key") + " (kept private; never printed)")
-        if MODEL == "duetomation":
-            print("Duet dispatch remains blocked until the owner explicitly allows shared Claude plan use.")
-        return
+            if current != config:
+                write_config(home, config)
+        connection_info(home, config)
+        if not guided:
+            return
+        if MODEL == "duetomation" and server.Ledger(home / "jobs.sqlite3").billing() == "blocked":
+            choice = choose("Claude 공유 플랜 사용이 차단돼 있습니다.",
+                            [("leave", "설정만 저장하고 종료"), ("allow", "공유 플랜 사용 승인 절차로 이동"),
+                             ("blocked", "차단 상태로 서버 시작")])
+            if choice == "leave":
+                return
+            if choice == "allow":
+                run_server(["allow-claude-plan"])
+        os.environ[MODEL.upper() + "_PORT"] = str(config["port"])
     if args.command == "login":
         if config["backend"] != "browser":
             parser.error("login is only for the browser backend.")
@@ -351,39 +658,21 @@ def main(argv=None):
         if account != DEFAULT_ACCOUNT and args.url is not None:
             named[account] = args.url
         url = browser_urls(config.get("url"), named)[account]
-        from browser_bridge import BrowserBridge
-        # The same exclusive server lock prevents login while another process is using this state.
-        with server.instance(home):
-            from browser_bridge import BrowserError
-            try:
-                bridge = BrowserBridge(MODEL, home, chromium_path(config.get("chromium")),
-                                       url=url, headless=False, account=account)
-            except BrowserError as exc:
-                parser.error("Browser setup failed: " + exc.code)
-            try:
-                print("Sign in in the dedicated browser window. No password or cookie is read by this CLI.")
-                print("Press Ctrl+C when finished; Chromium saves its own profile.")
-                while True:
-                    state = bridge.status()
-                    print(json.dumps({k: state[k] for k in ("ready", "code", "provider", "context") if k in state}),
-                          flush=True)
-                    if state.get("restart_required"):
-                        raise SystemExit("Browser stopped: " + state.get("code", "browser_unavailable"))
-                    time.sleep(5)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                bridge.close()
+        try:
+            with server.instance(home):
+                sign_in(home, config, account, url, False)
+        except KeyboardInterrupt:
+            pass
         return
-    values = ["server.py", "serve", "--api-product", "--keyless-chat",
-              "--port", str(args.port), "--worker-port", str(args.worker_port),
-              "--chat-wait", str(args.chat_wait)]
+    values = ["serve", "--api-product", "--keyless-chat",
+              "--port", str(config["port"]), "--worker-port", str(config["worker_port"]),
+              "--chat-wait", str(config["chat_wait"])]
     if args.dispatch_cap is not None:
         values += ["--duet-cap" if MODEL == "duetomation" else "--muse-cap", str(args.dispatch_cap)]
     if args.account_cap is not None:
         values += ["--account-cap", str(args.account_cap)]
     if config["backend"] == "browser":
-        values += ["--browser-chromium", chromium_path(config.get("chromium"))]
+        values += ["--browser-chromium", config["chromium"] if guided else browser_requirements(config.get("chromium"))]
         if config.get("url"):
             values += ["--browser-url", config["url"]]
         if args.headless:
@@ -392,9 +681,4 @@ def main(argv=None):
         if not config.get("gadget"):
             parser.error("Set up a paired --gadget executable first.")
         values += ["--muse-gadget", config["gadget"]]
-    original = sys.argv
-    try:
-        sys.argv = values
-        server.main()
-    finally:
-        sys.argv = original
+    run_server(values)
