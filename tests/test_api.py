@@ -179,10 +179,26 @@ class APITests(APIHarness):
                  "messages":[{"role":"system","content":"짧게"},
                              {"role":"user","content":[{"type":"text","text":"첫 줄"},
                                                        {"type":"text","text":"둘째 줄"}]}]}
-        self.assertEqual(self.call(path,stock,key="stock",status=202)["state"],"queued")
+        # The client asked for a stream, so the connection is held until the job ends, with its key too.
+        held = http.client.HTTPConnection("127.0.0.1",self.owner.server_port,timeout=5)
+        self.addCleanup(held.close)
+        held.request("POST",path,json.dumps(stock).encode(),
+                     {"Authorization":"Bearer "+self.auth["owner"],"Content-Type":"application/json",
+                      "Idempotency-Key":"stock"})
+        stream = held.getresponse()
+        self.assertTrue(stream.getheader("Content-Type").startswith("text/event-stream"))
         offer = self.worker("reserve",{})
-        task = self.worker("receive",{k:offer[k] for k in ("id","ticket")})
+        proof = {k:offer[k] for k in ("id","ticket")}
+        task = self.worker("receive",proof)
         self.assertIn('{"role":"user","content":"첫 줄\\n둘째 줄"}',task["input"])
+        self.worker("report",{**proof,"outcome":"completed","output":"끝"})
+        self.assertIn("끝",stream.read().decode())
+        # Without stream a keyed request that is still waiting gets 202 and the job.
+        plain = {k:v for k,v in stock.items() if k not in ("stream","stream_options")}
+        self.assertEqual(self.call(path,plain,key="plain",status=202)["state"],"queued")
+        waiting = self.worker("reserve",{})
+        self.worker("receive",{k:waiting[k] for k in ("id","ticket")})
+        self.worker("report",{**{k:waiting[k] for k in ("id","ticket")},"outcome":"completed","output":"끝"})
         half = {"role":"system","content":"가"*5600}
         for body, code in (({**self.chat,"tools":[{"type":"function"}]},"tools_unsupported"),
                            ({**self.chat,"response_format":{"type":"json_object"}},

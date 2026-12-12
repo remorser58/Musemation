@@ -175,6 +175,27 @@ class KeylessChat(unittest.TestCase):
         self.assertEqual(replay.getheader("X-Job-Id"), response.getheader("X-Job-Id"))
         self.assertEqual(self.frames(replay.read()), frames)
 
+    def test_a_stream_is_held_for_a_client_that_sent_its_own_key(self):
+        self.srv.keyless = False  # a key was sent: the flag for keyless clients plays no part
+        response = self.open({**self.chat, "stream":True}, **{"Idempotency-Key":"own-key-1"})
+        self.assertEqual((response.status, response.getheader("Content-Length")), (200, None))
+        self.assertTrue(response.getheader("Content-Type").startswith("text/event-stream"))
+        self.assertEqual(response.fp.readline(), b": waiting\n")
+        self.work()
+        self.assertEqual([f["choices"][0]["delta"].get("content") for f in self.frames(response.read())],
+                         [None, "answer", None])
+        # A failure inside such a stream is an event too, and starts no window of a keyless request.
+        other = {**self.chat, "messages":[{"role":"user", "content":"다른 질문"}], "stream":True}
+        with patch.object(self.db, "told") as told:
+            failed = self.open(other, **{"Idempotency-Key":"own-key-2"})
+            self.assertEqual(failed.fp.readline(), b": waiting\n")
+            job = self.work("failed")
+            self.assertEqual(self.frames(failed.read())[-1]["error"]["job_id"], job)
+        told.assert_not_called()
+        # Without stream the client's own key still gets the job to poll while it is unfinished.
+        third = {**self.chat, "messages":[{"role":"user", "content":"세 번째"}]}
+        self.assertEqual(self.post(third, 202, **{"Idempotency-Key":"own-key-3"})[1]["state"], "queued")
+
     def test_a_held_stream_reports_the_failure_and_the_next_request_starts_again(self):
         response = self.open({**self.chat, "stream":True})
         self.assertEqual(response.fp.readline(), b": waiting\n")
