@@ -118,6 +118,11 @@ class KeylessChat(unittest.TestCase):
             db.execute("UPDATE jobs SET ended_at=ended_at-3600 WHERE id=?", (job,))
         self.assertEqual(self.post(self.chat, 502)[0].getheader("X-Job-Id"), job)
         self.assertEqual(self.queued(), 0)
+        # The client can receive the bytes before the handler commits told().
+        deadline = time.monotonic() + 5
+        while self.told_at() == [None] and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertIsNotNone(self.told_at()[0], "The returned failure was not recorded")
         with patch.object(ledger, "FAILURE_SECONDS", 0):
             again = self.post(self.chat, 504)[0].getheader("X-Job-Id")
         self.assertNotEqual(again, job)

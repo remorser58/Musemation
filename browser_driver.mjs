@@ -177,8 +177,15 @@ export class CdpPipe {
       const timer = setTimeout(done, ms);
       child.once('exit', done);
     });
-    if (!exited()) child.kill('SIGTERM');
-    if (!(await waitExit(1000))) { child.kill('SIGKILL'); await waitExit(500); }
+    // Browser.close acknowledges the request before profile/helper shutdown
+    // finishes. Let that orderly exit complete before escalating to signals.
+    if (!(await waitExit(1000))) {
+      child.kill('SIGTERM');
+      if (!(await waitExit(500))) {
+        child.kill('SIGKILL');
+        if (!(await waitExit(500))) throw fail('browser_shutdown_incomplete');
+      }
+    }
   }
 }
 

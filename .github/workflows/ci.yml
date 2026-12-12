@@ -35,6 +35,17 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python }}
+      - name: Use a short canonical private temporary directory
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import tempfile
+
+          directory = Path(tempfile.mkdtemp(prefix="twoapi-ci-", dir=Path("/tmp").resolve(strict=True)))
+          directory.chmod(0o700)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write(f"TMPDIR={directory}\nTWOAPI_CI_TMP={directory}\n")
       - name: Select Node.js for offline browser fixtures
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -47,6 +58,26 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Run browser protocol and DOM fixtures
         run: node --test tests/browser_driver.test.mjs
+      - name: Remove the allocated CI temporary directory
+        if: always()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import shutil
+          import stat
+
+          allocated = os.environ.get("TWOAPI_CI_TMP")
+          if allocated:
+              directory = Path(allocated)
+              if directory.parent != Path("/tmp").resolve(strict=True) or not directory.name.startswith("twoapi-ci-"):
+                  raise SystemExit("Refusing an unrelated CI temporary directory.")
+              if directory.exists() or directory.is_symlink():
+                  info = directory.lstat()
+                  if (directory.resolve(strict=True) != directory or not stat.S_ISDIR(info.st_mode)
+                          or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                      raise SystemExit("Refusing a changed CI temporary directory.")
+                  shutil.rmtree(directory)
 
   source-artifact:
     name: Reproducible source archive

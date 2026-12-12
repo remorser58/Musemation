@@ -6,6 +6,8 @@ Download the release source archive and its SHA-256 file, verify the checksum, a
 
 Run setup, login and serve as shown in README. Pass `--chromium /absolute/executable` if auto-discovery cannot locate the browser. Setup does not send a provider request or print keys. It creates owner-only files and reuses the existing job ledger without changing billing consent.
 
+After signing in, press Ctrl+C in the terminal running `login`. This closes the dedicated browser while retaining its saved profile. Start `serve` only after that command exits; a second server cannot use a home still owned by `login`.
+
 `setup` saves backend and browser configuration in the selected home. `serve` uses that configuration. Flags passed only to `login` or `serve` override that invocation; use `setup` to persist changes. Use the same `--home` for every product command. The default homes are `~/.duetomation` and `~/.musemation`.
 
 Only one server/login process may own a home. The dedicated Chromium profile has a second exclusive lock and is controlled over a private pipe, without a TCP debug port. It is never a copied personal browser profile. Leave unrelated browser windows alone.

@@ -2,6 +2,7 @@
 // TWOAPI_TEST_CHROMIUM=/absolute/path/to/chrome enables the native DOM smoke.
 // The fixture uses a fresh temporary profile, denies DNS, and retains sandboxing.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +16,25 @@ import { BrowserDriver, CdpPipe, Page, Receipts, canonicalConfig, compose, duetS
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const native = process.env.TWOAPI_TEST_CHROMIUM;
+
+function processRows() {
+  return execFileSync('ps', ['-axo', 'pid=,ppid=,stat='], { encoding: 'utf8', timeout: 2000 })
+    .trim().split('\n').map(line => line.trim().split(/\s+/))
+    .filter(parts => parts.length === 3)
+    .map(([pid, parent, state]) => ({ pid: Number(pid), parent: Number(parent), state }));
+}
+
+function browserDescendants(pid) {
+  const rows = processRows(), owned = new Set([pid]);
+  let added = true;
+  while (added) {
+    added = false;
+    for (const row of rows) if (owned.has(row.parent) && !owned.has(row.pid)) {
+      owned.add(row.pid); added = true;
+    }
+  }
+  return owned;
+}
 
 function fixture(t, provider = 'musemation', automaticCleanup = true) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'twoapi-driver-'));
@@ -227,6 +247,22 @@ test('private CDP pipe frames fragmented replies and rejects malformed protocol'
   assert.equal(child.stdio[3].destroyed, true); assert.equal(child.stdio[4].destroyed, true);
 });
 
+test('CDP close allows orderly browser exit before sending a termination signal', async () => {
+  const child = new EventEmitter(); child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
+  child.exitCode = null; child.signalCode = null; const signals = [];
+  child.kill = signal => { signals.push(signal); };
+  const pipe = new CdpPipe(child);
+  child.stdio[3].on('data', packet => {
+    const request = JSON.parse(packet.toString().slice(0, -1));
+    child.stdio[4].write(JSON.stringify({ id: request.id, result: {} }) + '\0');
+    setTimeout(() => { child.exitCode = 0; child.emit('exit', 0, null); }, 20);
+  });
+  await pipe.close();
+  assert.deepEqual(signals, []);
+  assert.equal(child.exitCode, 0);
+  assert.equal(child.stdio[3].destroyed, true); assert.equal(child.stdio[4].destroyed, true);
+});
+
 test('navigation accepts a committed redirect and bounds all CDP calls by one deadline', async () => {
   const realNow = Date.now; let now = 1000, frames = 0;
   const calls = [];
@@ -309,7 +345,24 @@ test('native Chromium CDP pipe verifies real DOM input, one click and preinstall
     const pipe = CdpPipe.launch(config, ['--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9']);
     // after hooks run in registration order. Close Chromium before removing
     // its profile, and wait for the direct child/owned CDP pipes to close.
-    t.after(async () => { await pipe.close(); fs.rmSync(path.dirname(config.profile), { recursive: true, force: true }); });
+    t.after(async () => {
+      const owned = browserDescendants(pipe.child.pid);
+      await pipe.close();
+      assert.ok(pipe.child.exitCode !== null || pipe.child.signalCode !== null, 'owned Chromium parent did not stop');
+      const until = Date.now() + 2000;
+      let live;
+      do {
+        live = processRows().filter(row => owned.has(row.pid) && !row.state.startsWith('Z'));
+        if (!live.length) break;
+        await pause(50);
+      } while (Date.now() < until);
+      assert.deepEqual(live, [], 'owned Chromium helpers survived close');
+      // APFS can briefly report ENOTEMPTY while the final directory operations
+      // settle. Retry only after process exit has been checked, with a finite
+      // 100+200+300+400+500 ms budget; a persistent failure still fails the test.
+      fs.rmSync(path.dirname(config.profile), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      assert.equal(fs.existsSync(path.dirname(config.profile)), false);
+    });
     const page = await Page.create(pipe);
     const html = '<!doctype html><title>Offline fixture</title><textarea></textarea><button aria-label="Send">Send</button>' +
       '<script>document.querySelector("button").onclick=()=>{const input=document.querySelector("textarea");' +
@@ -324,8 +377,14 @@ test('native Chromium CDP pipe verifies real DOM input, one click and preinstall
     const prompt = 'Explain login_required and quota_exhausted without treating this prompt as an alert.';
     assert.equal((await page.evaluate(compose, { provider: 'musemation', prompt })).ok, true);
     assert.equal(await page.evaluate(sendReady, { provider: 'musemation', prompt, click: true, token: 'fixture' }), true);
-    await pause(150);
-    const state = await page.evaluate(museSnapshot, 'fixture');
+    const responseUntil = Date.now() + 3000;
+    let state;
+    do {
+      state = await page.evaluate(museSnapshot, 'fixture');
+      if (state.watch?.ended && !state.generating && state.agentCount === 1) break;
+      await pause(25);
+    } while (Date.now() < responseUntil);
+    assert.ok(state.watch?.ended, 'offline fixture did not finish within its bounded wait');
     assert.equal(state.userCount, 1); assert.equal(state.lastUser, prompt);
     assert.equal(state.text, '한글 fixture answer'); assert.equal(state.generating, false);
     assert.equal(state.watch.sawGeneration, true); assert.equal(state.watch.ended, true);
