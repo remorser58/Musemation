@@ -153,8 +153,13 @@ if HAS_SDK:
             self.assertEqual(self.db.quota()[self.model]["active"], {})
             with self.client.responses.create(model=self.alias, input="SDK failure", stream=True) as stream:
                 self.finish(outcome="failed")
-                with self.assertRaises(openai.APIError):
-                    list(stream)
+                events = list(stream)
+            # Responses exposes flat typed error events. HTTP errors still raise above.
+            self.assertEqual([event.type for event in events], ["error"])
+            self.assertEqual(events[0].code, "failed")
+            self.assertEqual(events[0].sequence_number, 0)
+            self.assertIsInstance(events[0].message, str)
+            self.assertTrue(events[0].message)
             self.assertEqual(self.db.quota()[self.model]["local_dispatches_5h"], 1)
 
 

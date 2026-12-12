@@ -16,9 +16,9 @@ import { BrowserDriver, CdpPipe, Page, Receipts, canonicalConfig, compose, duetS
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const native = process.env.TWOAPI_TEST_CHROMIUM;
 
-function fixture(t, provider = 'musemation') {
+function fixture(t, provider = 'musemation', automaticCleanup = true) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'twoapi-driver-'));
-  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  if (automaticCleanup) t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   const profile = path.join(folder, 'profile'), receipts = path.join(folder, 'receipts');
   fs.mkdirSync(profile, { mode: 0o700 }); fs.mkdirSync(receipts, { mode: 0o700 });
   fs.writeFileSync(path.join(profile, 'bridge-profile.json'), JSON.stringify({ format: 1, provider,
@@ -224,6 +224,27 @@ test('private CDP pipe frames fragmented replies and rejects malformed protocol'
   assert.deepEqual(await response, { value: 'ok' });
   const bad = pipe.call('Runtime.test'); child.stdio[4].write('not-json\0');
   await assert.rejects(bad, { code: 'browser_disconnected' });
+  assert.equal(child.stdio[3].destroyed, true); assert.equal(child.stdio[4].destroyed, true);
+});
+
+test('navigation accepts a committed redirect and bounds all CDP calls by one deadline', async () => {
+  const realNow = Date.now; let now = 1000, frames = 0;
+  const calls = [];
+  Date.now = () => now;
+  const page = new Page({ call: async (method, _args, _session, ms) => {
+    calls.push({ method, ms });
+    if (method === 'Page.navigate') { now += 7500; return { loaderId: 'initial-navigation' }; }
+    if (method === 'Page.getFrameTree') {
+      if (frames++ === 0) return { frameTree: { frame: { loaderId: 'old-document' } } };
+      now += 7500; return { frameTree: { frame: { loaderId: 'redirect-document' } } };
+    }
+    if (method === 'Runtime.evaluate') return { result: { value: true } };
+    throw new Error(method);
+  } }, 'fixture', 'fixture');
+  try {
+    await page.navigate('data:text/html,fixture');
+    assert.deepEqual(calls.map(call => call.ms), [20000, 20000, 12500, 5000]);
+  } finally { Date.now = realNow; }
 });
 
 test('stdin protocol has no arbitrary evaluate or alternate provider operation', async t => {
@@ -284,9 +305,11 @@ test('Duet persistent activity watcher retains a fast active-to-idle transition 
 
 test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',
   { skip: !native, timeout: 15000 }, async t => {
-    const config = fixture(t);
+    const config = fixture(t, 'musemation', false);
     const pipe = CdpPipe.launch(config, ['--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9']);
-    t.after(async () => { await pipe.close(); await pause(500); });
+    // after hooks run in registration order. Close Chromium before removing
+    // its profile, and wait for the direct child/owned CDP pipes to close.
+    t.after(async () => { await pipe.close(); fs.rmSync(path.dirname(config.profile), { recursive: true, force: true }); });
     const page = await Page.create(pipe);
     const html = '<!doctype html><title>Offline fixture</title><textarea></textarea><button aria-label="Send">Send</button>' +
       '<script>document.querySelector("button").onclick=()=>{const input=document.querySelector("textarea");' +
@@ -309,4 +332,14 @@ test('native Chromium CDP pipe verifies real DOM input, one click and preinstall
     assert.equal((await page.evaluate(pageFacts, 'musemation')).quota, false);
     assert.equal((await page.evaluate(pageFacts, 'musemation')).login, false);
     await page.evaluate(stopWatch, 'fixture');
+    const call = pipe.call.bind(pipe);
+    pipe.call = async (...args) => {
+      const result = await call(...args);
+      if (args[0] === 'Page.navigate') await pause(100);
+      return result;
+    };
+    try {
+      await page.navigate('data:text/html,' + encodeURIComponent('<script>location.replace("about:blank#offline-redirect")</script>'), 3000);
+      assert.equal(await page.evaluate(() => location.href), 'about:blank#offline-redirect');
+    } finally { pipe.call = call; }
   });

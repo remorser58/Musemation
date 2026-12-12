@@ -161,14 +161,24 @@ export class CdpPipe {
     this.dead = true;
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
     this.pending.clear();
+    // A browser helper can outlive its parent. Release our owned pipe ends
+    // even then; an inherited descriptor must not keep the driver alive.
+    this.child.stdio[3].destroy();
+    this.child.stdio[4].destroy();
   }
   async close() {
     try { if (!this.dead) await this.call('Browser.close', {}, undefined, 1000); } catch {}
     this.disconnect();
-    if (this.child.exitCode === null) this.child.kill('SIGTERM');
     const child = this.child;
-    const timer = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 1500);
-    timer.unref();
+    const exited = () => child.exitCode !== null || child.signalCode !== null;
+    const waitExit = ms => new Promise(resolve => {
+      if (exited()) return resolve(true);
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(exited()); };
+      const timer = setTimeout(done, ms);
+      child.once('exit', done);
+    });
+    if (!exited()) child.kill('SIGTERM');
+    if (!(await waitExit(1000))) { child.kill('SIGKILL'); await waitExit(500); }
   }
 }
 
@@ -187,17 +197,32 @@ export class Page {
     if (result.exceptionDetails || result.result?.subtype === 'error') throw fail('browser_page_changed');
     return result.result?.value;
   }
-  async navigate(url) {
-    const response = await this.pipe.call('Page.navigate', { url }, this.session);
+  async navigate(url, timeout = 20000) {
+    const until = Date.now() + timeout;
+    const remaining = () => {
+      const ms = until - Date.now();
+      if (ms <= 0) throw fail('browser_navigation_timeout');
+      return ms;
+    };
+    const previous = await this.pipe.call('Page.getFrameTree', {}, this.session, remaining());
+    const oldLoader = previous.frameTree?.frame?.loaderId;
+    const response = await this.pipe.call('Page.navigate', { url }, this.session, remaining());
     if (response.errorText) throw fail('browser_navigation_failed');
-    const until = Date.now() + 20000;
     while (Date.now() < until) {
       try {
-        const tree = await this.pipe.call('Page.getFrameTree', {}, this.session);
-        if ((!response.loaderId || tree.frameTree?.frame?.loaderId === response.loaderId) &&
-            await this.evaluate(() => document.readyState === 'complete')) return;
-      } catch {}
-      await sleep(100);
+        const tree = await this.pipe.call('Page.getFrameTree', {}, this.session, remaining());
+        const loader = tree.frameTree?.frame?.loaderId;
+        // Auth/application redirects can commit a different loader before the
+        // first poll. Require a fresh document, not the obsolete original ID.
+        const committed = !response.loaderId || loader === response.loaderId ||
+          (typeof oldLoader === 'string' && typeof loader === 'string' && loader !== oldLoader);
+        if (committed && await this.evaluate(() => document.readyState === 'complete', null, remaining())) {
+          remaining(); return;
+        }
+      } catch (error) {
+        if (error.code === 'browser_disconnected' || error.code === 'browser_navigation_timeout') throw error;
+      }
+      await sleep(Math.min(100, remaining()));
     }
     throw fail('browser_navigation_timeout');
   }
@@ -636,7 +661,9 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
   return { shutdown };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+let isEntrypoint = false;
+try { isEntrypoint = !!process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; } catch {}
+if (isEntrypoint) {
   process.umask(0o077);
   const server = serveProtocol(process.stdin, process.stdout);
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, async () => {
