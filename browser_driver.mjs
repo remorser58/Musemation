@@ -1,0 +1,692 @@
+// Persistent browser transport for Duetomation and Musemation. Node >= 22.
+// Only this fixed protocol reaches the private Chromium CDP pipes. No arbitrary
+// evaluate command, cookie export, token replay or alternate provider is exposed.
+//
+// Duet's observed page/channel contract was researched from agent-tincan:
+// Copyright (c) 2026 Matthew Charles Van Horn, MIT; extension/ops.js and send.js,
+// commit bfb7e057218511a35aed34fdc66f030ca5d558f6.
+// Muse selectors were researched from www222fff/muse2api (MIT, Copyright 2026
+// www222fff), e316a463756422d078cd30e493306ed86247e3a9, and conmale289/muse2api
+// (MIT, Copyright (c) 2026 MUSE2API Authors),
+// 3da31f6a21155554ea63f4edff2026b22f3781e5. See THIRD_PARTY_NOTICES.md.
+// This is a separately implemented bounded transport, not those projects' API.
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const FRAME = 1024 * 1024;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hash = value => createHash('sha256').update(value).digest('hex');
+const fail = code => Object.assign(new Error(code), { code });
+const bounded = (value, size) => typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value) <= size;
+const codeOf = error => /^[a-z_]{1,80}$/.test(error?.code ?? '') ? error.code : 'browser_operation_failed';
+
+export function canonicalConfig(raw) {
+  if (!raw || !['duetomation', 'musemation'].includes(raw.provider)) throw fail('unknown_browser_provider');
+  const duet = raw.provider === 'duetomation';
+  let url;
+  try { url = new URL(raw.url); } catch { throw fail('browser_url_refused'); }
+  if (url.protocol !== 'https:' || url.hostname !== (duet ? 'claude.ai' : 'muse.ai') ||
+      (url.port && url.port !== '443') || url.username || url.password || url.search || url.hash ||
+      !(duet ? /^\/duet(?:\/chan_[A-Za-z0-9]{8,64})?\/?$/.test(url.pathname) : /^\/(?:thread\/new\/?)?$/.test(url.pathname))) {
+    throw fail('browser_url_refused');
+  }
+  for (const name of ['chromium', 'profile', 'receipts']) {
+    if (typeof raw[name] !== 'string' || !path.isAbsolute(raw[name])) throw fail('browser_path_refused');
+  }
+  for (const name of ['profile', 'receipts']) {
+    const st = fs.lstatSync(raw[name]);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077) ||
+        fs.realpathSync(raw[name]) !== raw[name]) throw fail('browser_directory_refused');
+  }
+  const marker = readPrivate(path.join(raw.profile, 'bridge-profile.json'), 256);
+  if (marker?.provider !== raw.provider || marker?.format !== 1 || marker?.purpose !== 'dedicated-2api-browser') {
+    throw fail('browser_profile_refused');
+  }
+  return { provider: raw.provider, chromium: raw.chromium, profile: raw.profile, receipts: raw.receipts,
+    url: url.href, headless: raw.headless === true, channel: duet ? url.pathname.split('/')[2] || null : null };
+}
+
+function readPrivate(filename, maximum = FRAME) {
+  let fd;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) || st.nlink !== 1 || st.size > maximum) {
+      throw fail('browser_state_refused');
+    }
+    return JSON.parse(fs.readFileSync(fd, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw fail('browser_state_refused');
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function savePrivate(filename, value) {
+  const temp = filename + '.' + randomUUID() + '.tmp';
+  let fd;
+  try {
+    fd = fs.openSync(temp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600);
+    fs.writeFileSync(fd, JSON.stringify(value));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    fs.renameSync(temp, filename);
+    const directory = fs.openSync(path.dirname(filename), fs.constants.O_RDONLY);
+    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(temp); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
+export class Receipts {
+  constructor(folder, provider) { this.folder = folder; this.provider = provider; }
+  filename(id) { return path.join(this.folder, hash(id) + '.json'); }
+  get(id, prompt) {
+    const record = readPrivate(this.filename(id));
+    if (record === null) return null;
+    if (record.version !== 1 || record.provider !== this.provider || record.job_id !== id ||
+        record.prompt_sha256 !== hash(prompt) || !['click_started', 'acknowledged', 'completed'].includes(record.phase)) {
+      throw fail('browser_receipt_conflict');
+    }
+    if (record.phase === 'completed' && (!bounded(record.output, 65536) || !record.output.trim() || record.output.includes('\0'))) {
+      throw fail('browser_state_refused');
+    }
+    return record;
+  }
+  save(id, prompt, phase, output = null) {
+    savePrivate(this.filename(id), { version: 1, provider: this.provider, job_id: id,
+      prompt_sha256: hash(prompt), phase, output, at: new Date().toISOString() });
+  }
+  identity(value) {
+    const digest = hash(JSON.stringify(value));
+    const filename = path.join(this.folder, 'account-identity.json');
+    const saved = readPrivate(filename, 512);
+    if (saved !== null && (saved.version !== 1 || saved.provider !== this.provider || saved.sha256 !== digest)) {
+      throw fail('browser_account_changed');
+    }
+    if (saved === null) savePrivate(filename, { version: 1, provider: this.provider, sha256: digest });
+    return digest;
+  }
+}
+
+export class CdpPipe {
+  constructor(child) {
+    this.child = child; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false;
+    child.stdio[4].setEncoding('utf8');
+    child.stdio[4].on('data', chunk => {
+      this.buffer += chunk;
+      if (Buffer.byteLength(this.buffer) > 4 * FRAME) return this.disconnect();
+      for (let end; (end = this.buffer.indexOf('\0')) !== -1;) {
+        const packet = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
+        let data;
+        try { data = JSON.parse(packet); } catch { this.disconnect(); return; }
+        const waiting = this.pending.get(data.id);
+        if (waiting) {
+          this.pending.delete(data.id); clearTimeout(waiting.timer);
+          if (data.error) waiting.reject(fail('browser_protocol_error'));
+          else waiting.resolve(data.result || {});
+        }
+      }
+    });
+    child.once('error', () => this.disconnect());
+    child.once('exit', () => this.disconnect());
+    child.stdio[3].once('error', () => this.disconnect());
+    child.stdio[4].once('error', () => this.disconnect());
+    child.stdio[4].once('end', () => this.disconnect());
+  }
+  static launch(config, fixtureArgs = []) {
+    // fixtureArgs is only used by imported offline tests. The stdin protocol
+    // never accepts browser flags, a debug address, scripts or a target ID.
+    const args = ['--remote-debugging-pipe', '--user-data-dir=' + config.profile, '--no-first-run',
+      '--no-default-browser-check', '--disable-dev-shm-usage', '--disable-background-networking',
+      ...(config.headless ? ['--headless=new'] : []), ...fixtureArgs, 'about:blank'];
+    return new CdpPipe(spawn(config.chromium, args, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }));
+  }
+  call(method, params = {}, sessionId = undefined, ms = 15000) {
+    if (this.dead) return Promise.reject(fail('browser_disconnected'));
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0', error => {
+        if (error) this.disconnect();
+      });
+    });
+  }
+  disconnect() {
+    if (this.dead) return;
+    this.dead = true;
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
+    this.pending.clear();
+    // A browser helper can outlive its parent. Release our owned pipe ends
+    // even then; an inherited descriptor must not keep the driver alive.
+    this.child.stdio[3].destroy();
+    this.child.stdio[4].destroy();
+  }
+  async close() {
+    try { if (!this.dead) await this.call('Browser.close', {}, undefined, 1000); } catch {}
+    this.disconnect();
+    const child = this.child;
+    const exited = () => child.exitCode !== null || child.signalCode !== null;
+    const waitExit = ms => new Promise(resolve => {
+      if (exited()) return resolve(true);
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(exited()); };
+      const timer = setTimeout(done, ms);
+      child.once('exit', done);
+    });
+    // Browser.close acknowledges the request before profile/helper shutdown
+    // finishes. Let that orderly exit complete before escalating to signals.
+    if (!(await waitExit(1000))) {
+      child.kill('SIGTERM');
+      if (!(await waitExit(500))) {
+        child.kill('SIGKILL');
+        if (!(await waitExit(500))) throw fail('browser_shutdown_incomplete');
+      }
+    }
+  }
+}
+
+export class Page {
+  constructor(pipe, session, target) { this.pipe = pipe; this.session = session; this.target = target; }
+  static async create(pipe) {
+    const { targetId } = await pipe.call('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await pipe.call('Target.attachToTarget', { targetId, flatten: true });
+    await pipe.call('Page.enable', {}, sessionId);
+    await pipe.call('Runtime.enable', {}, sessionId);
+    return new Page(pipe, sessionId, targetId);
+  }
+  async evaluate(fn, arg = null, ms = 15000) {
+    const result = await this.pipe.call('Runtime.evaluate', { expression: '(' + fn.toString() + ')(' + JSON.stringify(arg) + ')',
+      awaitPromise: true, returnByValue: true, userGesture: false }, this.session, ms);
+    if (result.exceptionDetails || result.result?.subtype === 'error') throw fail('browser_page_changed');
+    return result.result?.value;
+  }
+  async navigate(url, timeout = 20000) {
+    const until = Date.now() + timeout;
+    const remaining = () => {
+      const ms = until - Date.now();
+      if (ms <= 0) throw fail('browser_navigation_timeout');
+      return ms;
+    };
+    const previous = await this.pipe.call('Page.getFrameTree', {}, this.session, remaining());
+    const oldLoader = previous.frameTree?.frame?.loaderId;
+    const response = await this.pipe.call('Page.navigate', { url }, this.session, remaining());
+    if (response.errorText) throw fail('browser_navigation_failed');
+    while (Date.now() < until) {
+      try {
+        const tree = await this.pipe.call('Page.getFrameTree', {}, this.session, remaining());
+        const loader = tree.frameTree?.frame?.loaderId;
+        // Auth/application redirects can commit a different loader before the
+        // first poll. Require a fresh document, not the obsolete original ID.
+        const committed = !response.loaderId || loader === response.loaderId ||
+          (typeof oldLoader === 'string' && typeof loader === 'string' && loader !== oldLoader);
+        if (committed && await this.evaluate(() => document.readyState === 'complete', null, remaining())) {
+          remaining(); return;
+        }
+      } catch (error) {
+        if (error.code === 'browser_disconnected' || error.code === 'browser_navigation_timeout') throw error;
+      }
+      await sleep(Math.min(100, remaining()));
+    }
+    throw fail('browser_navigation_timeout');
+  }
+}
+
+// These fixed functions execute inside the owned page. Arguments are JSON data;
+// no response, prompt, DOM text or model text is evaluated as host code.
+export function pageFacts(provider) {
+  const visible = node => node && !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length);
+  const first = selectors => selectors.flatMap(s => [...document.querySelectorAll(s)]).find(visible);
+  const duet = provider === 'duetomation';
+  const composer = first(duet ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
+  const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']);
+  const challenge = /just a moment|attention required/i.test(document.title) || !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
+  const notices = [...document.querySelectorAll('[role="alert"]')].filter(visible)
+    .filter(el => !el.closest('[class*="bubble"], [data-message-id]')).map(el => el.innerText || '').join('\n').slice(0, 1000);
+  const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
+  return { href: location.href, login, challenge, composer: !!composer, draft: !!composer?.value,
+    ready: document.readyState === 'complete' && !!composer && !composer.disabled &&
+      (!hydration || hydration.getAttribute('data-hatch-shell-hydration-state') === 'hydrated'),
+    quota: /out of credits|usage limit|limit reached|token limit/i.test(notices) };
+}
+
+export function museSnapshot(token = null) {
+  const shown = node => node && !!(node.offsetWidth || node.offsetHeight || node.getClientRects().length);
+  const all = [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')];
+  const users = all.filter(el => /chat-user-bubble/.test(el.className));
+  const agents = all.filter(el => /hatch-agent-bubble-bg/.test(el.className));
+  const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')].some(shown);
+  const input = [...document.querySelectorAll('textarea')].find(shown);
+  return { href: location.href, userCount: users.length, lastUser: (users.at(-1)?.innerText || '').trim(),
+    agentCount: agents.length, text: agents.map(el => (el.innerText || '').trim()).filter(Boolean).join('\n\n'), generating: stop,
+    approval: [...document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')].some(shown),
+    inputEmpty: !!input && !input.value,
+    watch: token && globalThis.__private2apiWatch?.token === token ? {
+      sawGeneration: globalThis.__private2apiWatch.sawGeneration,
+      ended: globalThis.__private2apiWatch.ended,
+      armed: globalThis.__private2apiWatch.armed } : null };
+}
+
+export function startMuseWatch({ token }) {
+  const previous = globalThis.__private2apiWatch;
+  previous?.stop?.();
+  const state = { token, provider: 'musemation', armed: false, sawGeneration: false, ended: false, active: false };
+  const sample = () => {
+    const visible = el => el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    const active = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')].some(visible);
+    if (state.armed) {
+      if (active) { state.sawGeneration = true; state.ended = false; }
+      else if (state.active && state.sawGeneration) state.ended = true;
+    }
+    state.active = active;
+  };
+  const observer = new MutationObserver(sample);
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'aria-label', 'data-testid'] });
+  state.stop = () => observer.disconnect();
+  globalThis.__private2apiWatch = state;
+  sample();
+  return { ok: !state.active };
+}
+
+export async function startDuetWatch({ token, channel, identity }) {
+  globalThis.__private2apiWatch?.stop?.();
+  const controller = new AbortController();
+  const state = { token, provider: 'duetomation', armed: false, sawGeneration: false, ended: false,
+    active: null, connected: false, closed: false, error: null };
+  const roots = new Map();
+  state.stop = () => controller.abort();
+  globalThis.__private2apiWatch = state;
+  let settle;
+  const initial = new Promise(resolve => { settle = resolve; });
+  const timer = setTimeout(() => { controller.abort(); settle(false); }, 5000);
+  void (async () => {
+    try {
+      const response = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
+        headers: { 'x-organization-uuid': identity.organization, 'anthropic-version': '2023-06-01', accept: 'text/event-stream' },
+        credentials: 'include', cache: 'no-store', signal: controller.signal });
+      if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('event-stream')) throw new Error('stream');
+      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > 131072) throw new Error('frame');
+        buffer = buffer.replace(/\r\n/g, '\n');
+        for (let end; (end = buffer.indexOf('\n\n')) !== -1;) {
+          const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+          if (block.match(/^event: ?(.*)$/m)?.[1] !== 'session_activity') continue;
+          const raw = block.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+          let event; try { event = JSON.parse(raw); } catch { throw new Error('event'); }
+          if (typeof event?.working !== 'boolean' || (event.thread_root_id != null && typeof event.thread_root_id !== 'string')) throw new Error('schema');
+          if (roots.size >= 1024 && !roots.has(event.thread_root_id || '')) throw new Error('roots');
+          roots.set(event.thread_root_id || '', event.working);
+          const active = [...roots.values()].some(Boolean);
+          if (state.armed) {
+            if (active) { state.sawGeneration = true; state.ended = false; }
+            else if (state.active && state.sawGeneration) state.ended = true;
+          }
+          state.active = active; state.connected = true;
+          clearTimeout(timer); settle(true);
+        }
+      }
+    } catch { state.error = 'browser_activity_disconnected'; }
+    finally { state.closed = true; clearTimeout(timer); settle(false); }
+  })();
+  const ok = await initial;
+  return { ok: ok && !state.active && !state.closed };
+}
+
+export function readDuetWatch(token) {
+  const state = globalThis.__private2apiWatch;
+  if (!state || state.token !== token || state.provider !== 'duetomation') return null;
+  return { active: state.active, connected: state.connected, closed: state.closed, error: state.error,
+    sawGeneration: state.sawGeneration, ended: state.ended, armed: state.armed };
+}
+
+export function stopWatch(token) {
+  const state = globalThis.__private2apiWatch;
+  if (state?.token === token) { state.stop?.(); delete globalThis.__private2apiWatch; }
+}
+
+export function compose({ provider, prompt }) {
+  const shown = el => el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const selectors = provider === 'duetomation' ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
+  const input = selectors.flatMap(s => [...document.querySelectorAll(s)]).find(shown);
+  if (!input || input.disabled) return { ok: false, code: 'browser_composer_missing' };
+  if (input.value) return { ok: false, code: 'browser_draft_present' };
+  input.focus();
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: input.value === prompt };
+}
+
+export function sendReady({ provider, prompt, click, token = null }) {
+  const shown = el => el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  const selectors = provider === 'duetomation' ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea'];
+  const input = selectors.flatMap(s => [...document.querySelectorAll(s)]).find(shown);
+  if (!input || input.value !== prompt || input.disabled) return false;
+  const button = [...document.querySelectorAll('button,[role="button"]')].find(el => shown(el) &&
+    (provider === 'duetomation' ? ['Send', '보내기'].includes(el.getAttribute('aria-label')) :
+      /send|보내기|发送|發送|submit/i.test((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('data-testid') || ''))));
+  if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+  if (click) {
+    const watch = globalThis.__private2apiWatch;
+    if (!token || watch?.token !== token || watch.provider !== provider || watch.active !== false || watch.closed) return false;
+    watch.armed = true; watch.sawGeneration = false; watch.ended = false;
+    button.click();
+  }
+  return true;
+}
+
+export async function duetSnapshot({ channel, streamMs = 2500, readActivity = true }) {
+  const read = async (url, headers = {}) => {
+    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const r = await fetch(url, { headers, credentials: 'include', cache: 'no-store', signal: controller.signal });
+      if (r.status === 401) return { error: 'login_required' };
+      if (r.status === 429) return { error: 'quota_exhausted' };
+      if (!r.ok || !r.headers.get('content-type')?.includes('json')) return { error: 'browser_channel_unavailable' };
+      if (!r.body) return { error: 'browser_page_changed' };
+      const reader = r.body.getReader(), decoder = new TextDecoder(); let text = '', size = 0;
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        size += value.byteLength;
+        if (size > 1024 * 1024) { await reader.cancel(); return { error: 'browser_page_changed' }; }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+      return JSON.parse(text);
+    } catch { return { error: 'browser_read_failed' }; }
+    finally { clearTimeout(timer); }
+  };
+  const organizations = await read('/api/organizations');
+  if (!Array.isArray(organizations)) return { code: organizations.error || 'browser_page_changed' };
+  if (!organizations.length) return { code: 'login_required' };
+  let record, headers, organization;
+  for (const org of organizations.slice(0, 16)) {
+    if (typeof org?.uuid !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(org.uuid)) continue;
+    const h = { 'x-organization-uuid': org.uuid, 'anthropic-version': '2023-06-01' };
+    const value = await read('/v1/code/channels/' + channel, h);
+    if (value.channel?.id === channel) { record = value.channel; headers = h; organization = org.uuid; break; }
+    if (value.error === 'login_required' || value.error === 'quota_exhausted') return { code: value.error };
+  }
+  if (!record) return { code: 'browser_channel_unavailable' };
+  if (record.membership?.role !== 'owner' || typeof record.membership.account_id !== 'string' || !record.membership.account_id ||
+      record.visibility !== 'private' || record.archived_at || record.disabled_at || record.members_truncated === true ||
+      !Array.isArray(record.members) || record.members.length > 1 ||
+      record.members.some(m => m?.role !== 'owner' || m.account_id !== record.membership.account_id) ||
+      !Array.isArray(record.guests) || record.guests.length ||
+      typeof record.agent_id !== 'string' || !record.agent_id) return { code: 'browser_channel_refused' };
+  const timeline = await read('/v1/code/channels/' + channel + '/timeline?limit=32', headers);
+  if (!Array.isArray(timeline.data)) return { code: timeline.error || 'browser_page_changed' };
+  const items = [];
+  for (const message of timeline.data) {
+    if (typeof message?.id !== 'string' || typeof message.created_at !== 'string' || !Number.isFinite(Date.parse(message.created_at))) return { code: 'browser_page_changed' };
+    if (message.server_notice === true || message.in_timeline === false) continue;
+    const role = message.author_account_id === record.membership.account_id ? 'owner' :
+      message.author_agent_id === record.agent_id ? 'assistant' : 'other';
+    items.push({ id: message.id, at: message.created_at, role, text: typeof message.body === 'string' ? message.body.slice(0, 131072) : '' });
+  }
+  items.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  if (!readActivity) return { code: 'ok', items, working: null, identity: { organization, owner: record.membership.account_id }, channel };
+  const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), streamMs);
+  const activity = []; let seen = false;
+  try {
+    const r = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
+      headers: { ...headers, accept: 'text/event-stream' }, credentials: 'include', cache: 'no-store', signal: controller.signal });
+    if (r.ok && r.body && r.headers.get('content-type')?.includes('event-stream')) {
+      const reader = r.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+      outer: for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+        if (buffer.length > 131072) break;
+        for (let end; (end = buffer.indexOf('\n\n')) !== -1;) {
+          const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+          const event = block.match(/^event: ?(.*)$/m)?.[1]; if (event === undefined) continue;
+          if (event !== 'session_activity') break outer;
+          try {
+            const data = JSON.parse(block.match(/^data: ?(.*)$/m)?.[1]);
+            if (typeof data?.working === 'boolean') { seen = true; activity.push({ root: data.thread_root_id || '', working: data.working }); }
+          } catch {}
+        }
+      }
+      await reader.cancel().catch(() => {});
+    }
+  } catch {} finally { clearTimeout(timer); controller.abort(); }
+  const ids = new Set(items.map(item => item.id));
+  const working = seen ? activity.some(item => item.working && (!item.root || ids.has(item.root))) : null;
+  return { code: 'ok', items, working, identity: { organization, owner: record.membership.account_id }, channel };
+}
+
+export class BrowserDriver {
+  constructor(config, { page = null, pipe = null } = {}) {
+    this.config = config; this.page = page; this.pipe = pipe; this.busy = false; this.closed = false;
+    this.receipts = new Receipts(config.receipts, config.provider); this.lastCode = 'browser_starting';
+  }
+  async start() {
+    if (!this.page) {
+      this.pipe = CdpPipe.launch(this.config);
+      this.page = await Page.create(this.pipe);
+      await this.page.navigate(this.config.url);
+    }
+    return { started: true, provider: this.config.provider };
+  }
+  details(code, ready = false, extra = {}) {
+    this.lastCode = code;
+    return { ready, code, provider: this.config.provider, transport: 'browser',
+      context: this.config.provider === 'duetomation' ? 'persistent_private_channel' : 'fresh_thread_per_job',
+      account_identity_verified: false, restart_required: this.closed || this.pipe?.dead === true, ...extra };
+  }
+  async facts() {
+    const facts = await this.page.evaluate(pageFacts, this.config.provider);
+    if (!facts || typeof facts.href !== 'string') throw fail('browser_page_changed');
+    const current = new URL(facts.href);
+    const host = this.config.provider === 'duetomation' ? 'claude.ai' : 'muse.ai';
+    if (current.hostname !== host || current.protocol !== 'https:') throw fail('login_required');
+    if (facts.challenge) throw fail('browser_human_check_required');
+    if (facts.login || /^\/(?:login|logout|signin|auth)(?:\/|$)/.test(current.pathname)) throw fail('login_required');
+    if (facts.quota) throw fail('quota_exhausted');
+    return facts;
+  }
+  async duet(readActivity = true, channel = this.config.channel) {
+    if (!channel) throw fail('browser_channel_required');
+    const facts = await this.facts();
+    if (new URL(facts.href).pathname.replace(/\/$/, '') !== '/duet/' + channel) throw fail('browser_channel_changed');
+    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity }, 22000);
+    if (!snapshot || snapshot.code !== 'ok') throw fail(snapshot?.code || 'browser_page_changed');
+    snapshot.identityHash = this.receipts.identity(snapshot.identity);
+    return snapshot;
+  }
+  async status() {
+    if (this.closed) return this.details('browser_closed');
+    if (this.busy) return this.details('browser_busy');
+    try {
+      const facts = await this.facts();
+      if (this.config.provider === 'duetomation' && !this.config.channel &&
+          !new URL(facts.href).pathname.startsWith('/duet/chan_')) return this.details('browser_channel_required');
+      if (!facts.ready) return this.details('browser_page_not_ready');
+      if (facts.draft) return this.details('browser_draft_present');
+      if (this.config.provider === 'duetomation') {
+        if (!this.config.channel) {
+          // Setup may discover a channel the owner opened. It cannot send until the
+          // server starts with that channel explicitly bound to the profile.
+          const selected = new URL(facts.href).pathname.match(/^\/duet\/(chan_[A-Za-z0-9]{8,64})\/?$/);
+          if (!selected) return this.details('browser_channel_required');
+          const checked = await this.duet(false, selected[1]);
+          return this.details('browser_channel_selected', false,
+            { account_identity_verified: true, channel: checked.channel });
+        }
+        const state = await this.duet();
+        return this.details(state.working === false ? 'ready' : 'browser_provider_busy', state.working === false,
+          { account_identity_verified: true, account_identity_sha256: state.identityHash, channel: this.config.channel });
+      }
+      const state = await this.page.evaluate(museSnapshot);
+      return this.details(state.generating || state.approval ? 'browser_provider_busy' : 'ready', !state.generating && !state.approval);
+    } catch (error) { return this.details(codeOf(error)); }
+  }
+  async ask(id, prompt, seconds) {
+    if (this.busy || this.closed) return { outcome: 'failed', output: null, code: 'browser_busy' };
+    if (typeof id !== 'string' || !/^[A-Za-z0-9._:-]{1,96}$/.test(id) || !bounded(prompt, 49152) || !prompt.trim() || prompt.includes('\0') ||
+        typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 1 || seconds > 86400) return { outcome: 'failed', output: null, code: 'invalid_browser_request' };
+    this.busy = true;
+    let attempted = false, watchToken = null;
+    const until = Date.now() + seconds * 1000;
+    const remaining = () => { if (this.closed || Date.now() >= until) throw fail('browser_turn_timeout'); };
+    try {
+      const saved = this.receipts.get(id, prompt);
+      if (saved) return { outcome: saved.phase === 'completed' ? 'completed' : 'uncertain', output: saved.phase === 'completed' ? saved.output : null, replay: true };
+      remaining();
+      if (this.config.provider === 'musemation') await this.page.navigate('https://muse.ai/thread/new');
+      let facts;
+      while (true) {
+        remaining(); facts = await this.facts();
+        if (facts.ready) break;
+        await sleep(150);
+      }
+      if (facts.draft) throw fail('browser_draft_present');
+      let base;
+      if (this.config.provider === 'duetomation') {
+        base = await this.duet();
+        if (base.working !== false) throw fail('browser_provider_busy');
+      } else {
+        base = await this.page.evaluate(museSnapshot);
+        if (new URL(base.href).pathname.replace(/\/$/, '') !== '/thread/new' || base.userCount || base.agentCount || base.generating || base.approval) {
+          throw fail('browser_fresh_thread_unverified');
+        }
+      }
+      watchToken = randomUUID();
+      const watched = this.config.provider === 'duetomation' ?
+        await this.page.evaluate(startDuetWatch, { token: watchToken, channel: this.config.channel, identity: base.identity }, 7000) :
+        await this.page.evaluate(startMuseWatch, { token: watchToken });
+      if (!watched?.ok) throw fail('browser_activity_unavailable');
+      const filled = await this.page.evaluate(compose, { provider: this.config.provider, prompt });
+      if (!filled?.ok) throw fail(filled?.code || 'browser_composer_changed');
+      while (true) {
+        remaining(); await this.facts();
+        if (await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: false })) break;
+        await sleep(100);
+      }
+      if (this.config.provider === 'duetomation') {
+        // Re-check the channel after typing and immediately before crossing the fence.
+        base = await this.duet();
+        if (base.working !== false) throw fail('browser_provider_busy');
+      }
+      remaining();
+      this.receipts.save(id, prompt, 'click_started');
+      attempted = true;
+      if (!(await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken }))) throw fail('browser_send_unconfirmed');
+      const output = this.config.provider === 'duetomation' ? await this.waitDuet(id, prompt, base, remaining, watchToken) : await this.waitMuse(id, prompt, base, remaining, watchToken);
+      if (!bounded(output, 65536) || !output.trim() || output.includes('\0')) throw fail('browser_output_invalid');
+      this.receipts.save(id, prompt, 'completed', output);
+      return { outcome: 'completed', output };
+    } catch (error) {
+      const code = codeOf(error);
+      return { outcome: attempted ? 'uncertain' : ['login_required', 'quota_exhausted'].includes(code) ? code : 'failed', output: null, code };
+    } finally {
+      if (watchToken) { try { await this.page.evaluate(stopWatch, watchToken, 1000); } catch {} }
+      this.busy = false;
+    }
+  }
+  async waitMuse(id, prompt, base, remaining, watchToken) {
+    let acknowledged = false, last = '', stableAt = Date.now(), thread = null;
+    while (true) {
+      remaining(); await this.facts();
+      const state = await this.page.evaluate(museSnapshot, watchToken);
+      const current = new URL(state.href);
+      if (current.hostname !== 'muse.ai' || !/^\/thread\/[A-Za-z0-9_-]+\/?$/.test(current.pathname)) throw fail('browser_thread_changed');
+      if (state.approval) throw fail('browser_approval_required');
+      if (!state.watch?.armed) throw fail('browser_activity_disconnected');
+      if (state.userCount > base.userCount + 1) throw fail('browser_concurrent_user_message');
+      if (!acknowledged && state.userCount === base.userCount + 1 && state.lastUser === prompt.trim() && state.inputEmpty && current.pathname !== '/thread/new') {
+        acknowledged = true; thread = current.pathname;
+        this.receipts.save(id, prompt, 'acknowledged');
+      }
+      if (acknowledged && (state.userCount !== base.userCount + 1 || state.lastUser !== prompt.trim())) {
+        throw fail('browser_user_message_changed');
+      }
+      if (thread && current.pathname !== thread) throw fail('browser_thread_changed');
+      if (state.text !== last || state.generating) { last = state.text; stableAt = Date.now(); }
+      // No timeout-based forced completion: observe the active->inactive UI
+      // transition and this request's new message before accepting the answer.
+      if (acknowledged && state.watch.sawGeneration && state.watch.ended && state.agentCount > base.agentCount && state.text && !state.generating && Date.now() - stableAt >= 1500) return state.text;
+      await sleep(100);
+    }
+  }
+  async waitDuet(id, prompt, base, remaining, watchToken) {
+    const prior = new Set(base.items.map(item => item.id));
+    let acknowledged = null, last = '', stableAt = Date.now();
+    while (true) {
+      remaining(); const state = await this.duet(false);
+      const watch = await this.page.evaluate(readDuetWatch, watchToken);
+      if (!watch?.armed || !watch.connected || watch.closed || watch.error) throw fail('browser_activity_disconnected');
+      const fresh = state.items.filter(item => !prior.has(item.id));
+      const owner = fresh.filter(item => item.role === 'owner');
+      if (owner.length > 1 || (owner.length === 1 && owner[0].text.trim() !== prompt.trim())) throw fail('browser_concurrent_user_message');
+      if (!acknowledged && owner.length === 1) {
+        acknowledged = owner[0]; this.receipts.save(id, prompt, 'acknowledged');
+      }
+      // A limited timeline cannot prove completeness once this turn's own
+      // message has left the page. Never return a truncated tail as a result.
+      if (acknowledged && !state.items.some(item => item.id === acknowledged.id)) throw fail('browser_timeline_window_exceeded');
+      if (fresh.some(item => item.role === 'other')) throw fail('browser_channel_changed');
+      const replies = acknowledged ? fresh.filter(item => item.role === 'assistant' && Date.parse(item.at) >= Date.parse(acknowledged.at)) : [];
+      const text = replies.map(item => item.text).filter(Boolean).join('\n\n');
+      if (text !== last || watch.active !== false) { last = text; stableAt = Date.now(); }
+      if (acknowledged && watch.sawGeneration && watch.ended && text && watch.active === false && Date.now() - stableAt >= 1500) return text;
+      await sleep(150);
+    }
+  }
+  async close() { this.closed = true; await this.pipe?.close(); }
+}
+
+export function serveProtocol(input, output, factory = config => new BrowserDriver(config)) {
+  let buffer = '', driver = null, initializing = false, closed = false;
+  const emit = (id, result, error) => {
+    if (closed) return;
+    output.write(JSON.stringify(error ? { id, error } : { id, result }) + '\n');
+  };
+  const handle = async line => {
+    let request;
+    try { request = JSON.parse(line); } catch { return; }
+    if (!request || !Number.isSafeInteger(request.id) || request.id < 1) return;
+    try {
+      if (request.op === 'start') {
+        if (driver || initializing) throw fail('browser_already_started');
+        initializing = true;
+        if (Number(process.versions.node.split('.')[0]) < 22) throw fail('node_version_unsupported');
+        try { driver = factory(canonicalConfig(request)); emit(request.id, await driver.start()); }
+        finally { initializing = false; }
+      } else {
+        if (!driver || initializing) throw fail('browser_not_started');
+        if (request.op === 'status') emit(request.id, await driver.status());
+        else if (request.op === 'ask') emit(request.id, await driver.ask(request.job_id, request.prompt, request.timeout));
+        else throw fail('unknown_browser_operation');
+      }
+    } catch (error) { emit(request.id, null, codeOf(error)); }
+  };
+  input.setEncoding('utf8');
+  input.on('data', chunk => {
+    buffer += chunk;
+    if (Buffer.byteLength(buffer) > FRAME) { closed = true; driver?.close(); input.destroy(); return; }
+    for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); void handle(line);
+    }
+  });
+  const shutdown = async () => { if (!closed) { closed = true; await driver?.close(); } };
+  input.once('end', shutdown);
+  return { shutdown };
+}
+
+let isEntrypoint = false;
+try { isEntrypoint = !!process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; } catch {}
+if (isEntrypoint) {
+  process.umask(0o077);
+  const server = serveProtocol(process.stdin, process.stdout);
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, async () => {
+    await server.shutdown(); process.exit(0);
+  });
+}

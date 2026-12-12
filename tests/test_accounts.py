@@ -1,6 +1,7 @@
 """Account ownership across SQLite restarts, the two HTTP listeners and stateless MCP.
 All keys, requests, replies and project files in these tests are disposable."""
 import concurrent.futures as cf
+import http.client
 import json
 import os
 from pathlib import Path
@@ -367,6 +368,68 @@ class AccountAPITests(APIHarness):
         self.assertTrue(self.worker("report", report, red)["replay"])
         self.assertEqual(self.call("/v1/jobs/" + job["id"])["output"], "red only")
         self.assertEqual(self.call("/v1/accounts")["data"][-1]["dispatches_5h"], 1)
+
+    def test_2api_account_header_separates_replay_keys_in_both_text_apis(self):
+        self.owner.product = True
+        self.owner.keyless = True
+        messages = {"model":MODEL, "messages":[{"role":"user", "content":"same question"}]}
+        response = {"model":MODEL, "input":"same question", "background":True}
+        for path, data, status in [("/v1/chat/completions", messages, 504), ("/v1/responses", response, 200)]:
+            with self.subTest(path=path):
+                self.call(path, data, hdr={"X-Worker-Account":"absent"}, status=404)
+                self.call(path, data, hdr={"X-Worker-Account":"../red"}, status=400)
+                ids = []
+                for name in ("red", "blue", "red"):
+                    conn = http.client.HTTPConnection("127.0.0.1", self.owner.server_port, timeout=5)
+                    try:
+                        conn.request("POST", path, json.dumps(data).encode(), {
+                            "Content-Type":"application/json", "Authorization":"Bearer " + self.auth["owner"],
+                            "X-Worker-Account":name})
+                        reply = conn.getresponse()
+                        body = reply.read()
+                        self.assertEqual(reply.status, status, body)
+                        ids.append(reply.getheader("X-Job-Id"))
+                    finally:
+                        conn.close()
+                    self.assertEqual(self.db.get(ids[-1])["account"], name)
+                self.assertEqual(ids[0], ids[2])
+                self.assertNotEqual(ids[0], ids[1])
+                self.assertEqual(self.proof("blue")["id"], ids[1])
+                for uid in set(ids):
+                    self.db.cancel(uid)
+
+    def test_readiness_needs_contact_from_an_enabled_account(self):
+        self.owner.product = True
+        self.call("/v1/accounts/default/pause", {})
+        self.worker("reserve", {}, "account.red")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.call("/v1/accounts/red/pause", {})
+        self.assertIsNone(self.call("/v1/accounts")["paused"])
+        waiting = self.call("/v1/readiness", status=503)
+        self.assertEqual((waiting["ready"], waiting["code"]), (False, "connector_requires_worker"))
+        self.rpc("initialize", {"protocolVersion":"2025-06-18"}, "account.red")
+        self.assertFalse(self.call("/v1/readiness", status=503)["ready"])
+
+        self.rpc("initialize", {"protocolVersion":"2025-06-18"}, "account.blue")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.assertEqual(self.worker("reserve", {}, "account.red")["reason"], "manual")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+        self.call("/v1/accounts/blue/pause", {})
+        self.assertEqual(self.call("/v1/readiness", status=503)["code"], "manual")
+        self.call("/v1/accounts/red/resume", {})
+        self.assertTrue(self.call("/v1/readiness")["ready"])
+
+    def test_completed_reply_from_capped_account_does_not_qualify_unseen_workers(self):
+        self.owner.product = True
+        self.db.account_cap = 1
+        self.submit_to("red", "red-only")
+        self.complete("account.red", "reply")
+        waiting = self.call("/v1/readiness", status=503)
+        self.assertTrue(waiting["provider_live_verified"])
+        self.assertEqual(waiting["code"], "connector_requires_worker")
+        self.assertIsNotNone(self.call("/v1/capabilities")["connection"]["worker_seen_at"])
+        self.rpc("tools/call", {"name":"reserve", "arguments":{}}, "account.blue")
+        self.assertTrue(self.call("/v1/readiness")["ready"])
 
     def test_provider_hold_and_manual_route_pause_are_independent(self):
         job = self.submit_to("red", "first")

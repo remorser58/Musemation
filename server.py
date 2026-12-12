@@ -10,12 +10,15 @@ import re
 import secrets
 import signal
 import socket
+from socketserver import TCPServer
 import stat
 import sys
 import threading
 import time
 
 import chat
+import api_product
+import responses_api
 import gadget
 from ledger import (ACCOUNT_NAME, ACTIVE_JOBS, DEFAULT_ACCOUNT, FAILURE_SECONDS, FINAL, MAX_ACCOUNTS, MAX_RUNS,
                     MODELS, RUN_PAGE, OUTPUT_BYTES, PROMPT_BYTES, REPLAY_SECONDS, TTL_SECONDS, VERSION,
@@ -32,6 +35,8 @@ ERROR_TYPES = {401:"authentication_error", 403:"permission_error", 429:"rate_lim
 # What to do next, by error code. Programs branch on the code; this text is for people.
 HINTS = {
     "unauthorized": "Use owner.key on the owner port and the worker key on the connector port.",
+    "invalid_browser_binding": "Use the dedicated browser profile created by the 2api entry point.",
+    "browser_account_unsupported": "Use a browser account listed by GET /v1/accounts or register it with setup --account.",
     "invalid_account": "Use a worker account from GET /v1/accounts with 1 to 32 lowercase ID characters.",
     "invalid_accounts": "Use distinct worker accounts including default and a positive local account cap.",
     "unknown_account": "Check the active accounts with GET /v1/accounts on the owner port.",
@@ -134,6 +139,9 @@ def error_body(status, code, detail=None, **extra):
         detail, extra = REASONS[detail], {"reason":detail, **extra}
     return {"error":{"code":code, "type":kind,
                      "message":detail or HINTS.get(code) or code.replace("_", " "), **extra}}
+
+
+HINTS.update(responses_api.HINTS)
 
 
 def failure(job):
@@ -242,18 +250,21 @@ class ConnectionStatus:
     def __init__(self, clock):
         self._lock = threading.Lock()
         self._clock = clock
-        self._worker = self._reply = None
+        self._workers = {}
+        self._reply = None
 
-    def observe(self, action, result):
+    def observe(self, action, result, account=DEFAULT_ACCOUNT):
         with self._lock:
-            self._worker = int(self._clock())
+            self._workers[account] = int(self._clock())
             if (action == "report" and result.get("state") == "completed"
                     and result.get("replay") is False):
-                self._reply = self._worker
+                self._reply = self._workers[account]
 
-    def snapshot(self, transport):
+    def snapshot(self, transport, *, eligible=None):
         with self._lock:
-            return {"transport":transport, "worker_seen_at":self._worker,
+            last = max((at for account, at in self._workers.items()
+                        if eligible is None or account in eligible), default=None)
+            return {"transport":transport, "worker_seen_at":last,
                     "reply_seen_at":self._reply}
 
 
@@ -268,13 +279,21 @@ class Endpoint(ThreadingHTTPServer):
     keepalive = 15  # seconds between comment lines on a held stream
     held = 8        # streams kept open at once, well below the request slots
 
-    def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30, keyless=False):
+    def __init__(self, port, store, auth, owner, public_host=None, chat_wait=30, keyless=False,
+                 product=False):
         self.store, self.auth, self.owner = store, auth, owner
+        self.product = product
         self.activity = connection_status(store)
         self.public_host, self.chat_wait, self.keyless = public_host, chat_wait, keyless
         self.slots = threading.BoundedSemaphore(32 if owner else 12)
         self.holds = threading.BoundedSemaphore(self.held)
         super().__init__(("127.0.0.1", port), Handler)
+
+    def server_bind(self):
+        # Both listeners use numeric loopback. Binding must not wait for a
+        # reverse DNS lookup; Host authentication is checked separately.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def drain(self, seconds):
         """Let held streams send their last event before the process exits."""
@@ -330,6 +349,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_object(self):
         require("Transfer-Encoding" not in self.headers, "unsupported_encoding")
+        if (self.server.owner and self.server.product and
+                re.fullmatch(r"/v1/responses/resp_[0-9a-f-]{36}/cancel", self.path)
+                and self.header("Content-Length", None) in (None, "0")):
+            return {}
         require(self.header("Content-Type").split(";")[0].strip().lower() == "application/json",
                 "json_only", 415)
         size = self.header("Content-Length")
@@ -387,10 +410,13 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             sock.settimeout(wait)
 
-    def hold(self, key, job, extra):
+    def hold(self, key, job, extra, completion=None, stream_error=None):
         """Keep one stream open until its job ends. False when no hold is free.
         `key` is the key the server made for a keyless request, or None for the client's own."""
         db = self.server.store
+        completion = completion or chat.completion
+        stream_error = stream_error or chat.stream_error
+        self.api_stream_error = stream_error
         if not self.server.holds.acquire(blocking=False):
             return False
         try:
@@ -409,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
                 job = db.get(job["id"], self.server.keepalive)
             done = job["state"] == "completed"
             tell = key is not None and not done and job["state"] in FINAL and not self.gone()
-            self.wfile.write(chat.completion(job, True) if done else chat.stream_error(failure(job)[1]))
+            self.wfile.write(completion(job, True) if done else stream_error(failure(job)[1]))
             self.finished = True
             if tell:
                 # Only a failure written to a client that had not closed starts the window.
@@ -427,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.committed:
             return self.send(status, body)
         try:
-            self.wfile.write(chat.stream_error(body))
+            self.wfile.write(getattr(self, "api_stream_error", chat.stream_error)(body))
         except OSError:
             pass
 
@@ -436,19 +462,31 @@ class Handler(BaseHTTPRequestHandler):
         require(db.routes[model] == "connector", "inactive_transport", 403)
         require(account in db.worker_accounts(model), "unauthorized", 401)
         require(self.command == "POST", "post_only", 405)
+
+        def observe(action, result):
+            self.server.activity.observe(action, result, account)
+
         if self.path == "/mcp":
             require(self.header("MCP-Protocol-Version", worker.VERSIONS[0]) in worker.VERSIONS,
                     "unsupported_protocol")
-            result = worker.rpc(db, model, data, account=account, observe=self.server.activity.observe, explain=error_body)
+            result = worker.rpc(db, model, data, account=account, observe=observe, explain=error_body)
             return self.send(202 if result is None else 200, result)
         m = re.fullmatch(r"/work/(reserve|receive|report|skill_read|workspace_[a-z]{1,16})", self.path)
         require(m, "not_found", 404)
         result = worker.invoke(db, model, m.group(1), data, account=account)
-        self.server.activity.observe(m.group(1), result)
+        observe(m.group(1), result)
         return self.send(200, result)
 
     def route_owner(self, data):
         db, path = self.server.store, self.path
+        if self.server.product:
+            data = api_product.normalize(data)
+            if self.command == "POST" and path == "/v1/responses":
+                expected = self.header("X-Muse-Transport", None)
+                require(expected is None or expected == db.routes["musemation"],
+                        "muse_transport_changed", 409)
+            if api_product.route(self, data, failure=failure, error_body=error_body):
+                return
         if self.command == "GET":
             if path == "/v1/models":
                 return self.send(200, {"object":"list", "data":[
@@ -461,6 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                               "ttl_seconds":list(TTL_SECONDS), "active_jobs":ACTIVE_JOBS,
                               "request_bytes":LIMIT},
                     "chat_controls_ignored":list(chat.IGNORED),
+                    **({"api_product":api_product.capabilities(db)} if self.server.product else {}),
                     "keyless_chat":{"enabled":self.server.keyless, "replay_seconds":REPLAY_SECONDS,
                                     "failure_seconds":FAILURE_SECONDS,
                                     "same_request":"joins_or_replays",
@@ -507,6 +546,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(201 if fresh else 200, job)
         if path == "/v1/chat/completions":
             normalized, stream = chat.parse(data)
+            if self.server.product:
+                account = self.header("X-Worker-Account", None)
+                if account is not None:
+                    normalized["account"] = account
             key = self.header("Idempotency-Key", None)
             keyless = key is None and self.server.keyless
             if keyless:
@@ -521,9 +564,8 @@ class Handler(BaseHTTPRequestHandler):
             job = db.get(job["id"], self.server.chat_wait)
             if job["state"] == "completed":
                 return self.send(200, chat.completion(job, stream), headers)
-            if job["state"] not in FINAL and not keyless and not stream:
-                # A job to poll is the answer for a keyed request without stream only. A stream
-                # that found no free hold gets still_running, like a keyless one.
+            # Only legacy clients poll a 202 job. SDKs parse every 2xx as a completed chat.
+            if not self.server.product and not keyless and not stream and job["state"] not in FINAL:
                 return self.send(202, job, headers)
             code, body = failure(job)
             if code == 504:
@@ -594,6 +636,28 @@ def run(args, home):
         auth = keys(home)
         worker_keys = {label:key for label,key in auth.items() if label != "owner"}
         accounts = tuple(worker_account(label) for label in worker_keys)
+        browser_chromium = getattr(args, "browser_chromium", None)
+        bridges = {}
+        browser_binding = None
+        if browser_chromium:
+            if accounts != (DEFAULT_ACCOUNT,):
+                raise SystemExit("Keep named connector keys in a separate --home from browser accounts.")
+            from browser_bridge import BrowserBridge, BrowserError
+            from browser_queue import BrowserRunner, binding
+            saved = api_product.read_config(home)
+            urls = api_product.browser_urls(getattr(args, "browser_url", None) or saved.get("url"),
+                                            saved.get("browser_accounts", {}))
+            browser_binding = {}
+            try:
+                for name, url in urls.items():
+                    bridge = BrowserBridge(MODELS[0], home, browser_chromium, url=url, account=name,
+                                           headless=getattr(args, "browser_headless", False))
+                    stack.callback(bridge.close)
+                    bridge._prepare()
+                    browser_binding[name] = binding(bridge, MODELS[0], bridge.url)
+                    bridges[name] = bridge
+            except BrowserError as exc:
+                raise SystemExit("Browser setup failed: " + exc.code) from None
         profile = None
         if getattr(args, "omp_profile", False):
             try:
@@ -618,7 +682,9 @@ def run(args, home):
                 raise SystemExit(workspace.REASONS.get(str(exc), str(exc))) from None
             stack.callback(ws.close)
         db = Ledger(home / "jobs.sqlite3", gadget=bool(args.muse_gadget), workspace=ws, profile=profile,
-                    accounts=accounts, account_cap=getattr(args, "account_cap", None), caps={"musemation":args.muse_cap})
+                    accounts=accounts, account_cap=getattr(args, "account_cap", None),
+                    browser_binding=browser_binding, caps={"musemation":args.muse_cap})
+        db.recover_browser()
         if getattr(args, "require_idle", False):
             with db.tx(read_only=True) as conn:
                 if conn.execute("SELECT 1 FROM jobs WHERE state IN "
@@ -626,10 +692,17 @@ def run(args, home):
                     raise SystemExit("미완료 작업이 있어 자동 시작하지 않습니다.")
         owner = stack.enter_context(Endpoint(args.port, db, {"owner":auth["owner"]}, True,
                                              chat_wait=args.chat_wait,
-                                             keyless=getattr(args, "keyless_chat", False)))
+                                             keyless=getattr(args, "keyless_chat", False),
+                                             product=getattr(args, "api_product", False)))
         connector = stack.enter_context(Endpoint(args.worker_port, db, worker_keys,
                                                   False, args.public_host))
         db.recover_gadget()
+        if bridges:
+            db.browser_runners = {name: BrowserRunner(db, bridge, owner.activity, name)
+                                  for name, bridge in bridges.items()}
+            for runner in db.browser_runners.values():
+                stack.callback(runner.close)
+                runner.start()
         for server in (owner, connector):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -697,6 +770,10 @@ def main():
     profile.add_argument("--skills", action="append", default=[], metavar="FOLDER",
                          help="Another folder of skills, one SKILL.md per subfolder. Repeatable.")
     serve = cmds.add_parser("serve", help="Run both local listeners in the foreground.")
+    serve.add_argument("--api-product", action="store_true", help="Enable the 2api model alias and Responses API.")
+    serve.add_argument("--browser-chromium", help="Dedicated browser transport executable; use the 2api CLI.")
+    serve.add_argument("--browser-url", help="Dedicated provider channel URL.")
+    serve.add_argument("--browser-headless", action="store_true", help="Use an already signed-in profile.")
     serve.add_argument("--require-idle", action="store_true",
                        help="Refuse startup if the ledger has unfinished jobs.")
     serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))
@@ -749,6 +826,10 @@ def main():
             (args.muse_cap, args.account_cap)) or args.port == args.worker_port or
             any(p < 1 or p > 65535 for p in (args.port,args.worker_port))):
         parser.error("Check the port, wait or dispatch cap.")
+    if args.browser_chromium and (not args.api_product or args.workspace or args.omp_profile):
+        parser.error("Browser mode requires --api-product and supports text without workspace or OMP tools.")
+    if (args.browser_url or args.browser_headless) and not args.browser_chromium:
+        parser.error("Browser options require --browser-chromium.")
     if args.allow_write and not args.workspace:
         parser.error("--allow-write requires --workspace.")
     if args.allow_exec and not args.allow_write:
@@ -767,6 +848,8 @@ def main():
             parser.error("Keep the project separate from the server source and its private storage.")
     if args.public_host and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]",args.public_host):
         parser.error("Pass the exact DNS name, without a scheme or port.")
+    if args.muse_gadget is not None and args.browser_chromium:
+        parser.error("Select one transport: browser or gadget.")
     if args.muse_gadget is not None and args.omp_profile:
         parser.error("The device path takes text only. Use --omp-profile in connector mode.")
     if args.muse_gadget is not None and args.workspace:

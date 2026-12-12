@@ -1,8 +1,74 @@
-# Musemation
+# Musemation · Muse2api (뮺동화)
 
-Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받습니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Python 3.10 이상, macOS 또는 Linux용입니다.
+**Musemation(뮺동화·뮺쫀쿠)**는 Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받는 프로젝트입니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Python 3.10 이상, macOS 또는 Linux용입니다.
 
-## 처음 연결할 때
+이 프로젝트는 [MIT 라이선스](LICENSE)로 배포합니다. 외부 프로젝트에서 가져온 부분은 [제3자 고지](THIRD_PARTY_NOTICES.md)를 확인하세요.
+
+## 프로젝트 이름과 관련 저장소
+
+**Muse2api**, **뮺동화**, **뮺쫀쿠**, **뮺2api**는 이 Musemation 프로젝트를 가리킵니다. 저장소 이름은 `Musemation`, API 모델 ID는 `musemation`입니다.
+
+- [Duetomation · Duet2api(듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 연결 프로젝트입니다.
+- [Dotomation(닷동화)](https://github.com/remorser58/dotomation): Dots 에이전트의 작업 배정·진행 기록·작업 루프를 관리합니다.
+- [Gemination(제미네이션)](https://github.com/remorser58/gemination): Gemini Web과 로컬 MCP 클라이언트를 작업 폴더에 연결합니다.
+
+## 터미널에서 시작하기
+
+저장소 또는 압축을 푼 폴더에서 실행하세요.
+
+```sh
+python3 muse2api.py
+```
+
+처음에는 연결 방식을 선택합니다. Enter를 누르면 브라우저 연결에 필요한 Node.js 22 이상과 Chrome 또는 Chromium을 확인합니다. 포트가 사용 중이면 비어 있는 포트를 선택해 저장할 수 있습니다. 전용 브라우저 창에서 Muse에 로그인하면 입력창을 확인한 뒤 서버가 시작됩니다.
+
+다음에는 같은 명령에서 저장된 계정으로 시작하거나 계정을 추가하고 다시 로그인할 수 있습니다. 서버가 실행 중이면 다른 터미널에서 같은 명령을 실행해 계정 상태와 배정 건수를 확인하고 계정별로 일시정지·재개할 수 있습니다. `q`로 메뉴를 닫아도 기존 서버는 유지됩니다.
+
+설정만 점검할 때는 `python3 muse2api.py doctor`를 사용하세요. 별도 상태 폴더는 `python3 muse2api.py start --home` 뒤에 폴더 경로를 지정하고 다른 명령에도 같은 `--home`을 사용하세요. 자동화에서 대화형 메뉴를 생략하려면 아래의 `setup`, `login`, `serve`를 사용하세요.
+
+## Muse2api로 직접 요청하기
+
+Muse2api는 같은 저장소에 포함된 OpenAI 호환 **텍스트 API** 실행 모드입니다. Python 3.10+, Node.js 22+와 Chrome/Chromium이 필요합니다. 브라우저는 다른 브라우저 프로필과 분리된 전용 프로필에서 실행하며, 로그인은 공식 페이지에서 직접 합니다. 요청은 Meta Muse에만 전송합니다.
+
+```sh
+python3 -B muse2api.py setup
+python3 -B muse2api.py login
+python3 -B muse2api.py serve
+```
+
+Muse는 요청마다 새 대화를 열고, 전송한 사용자 메시지와 새 답변의 연결 및 생성 종료를 확인합니다. 기존 브라우저 쿠키나 다른 프로필을 가져오지 않습니다. 서버는 전경에서 실행되며 Ctrl+C로 종료합니다. 로그인한 프로필로 창 없이 실행하려면 `serve --headless`를 사용합니다.
+
+| 설정 | 값 |
+| --- | --- |
+| Base URL | `http://127.0.0.1:8089/v1` |
+| 모델 ID | `muse2api` 또는 기존 `musemation` |
+| API 키 파일 | `~/.musemation/owner.key` |
+| Chat Completions | `POST /v1/chat/completions` |
+| Responses | 생성, 조회, 백그라운드 작업 취소 |
+| 준비 상태 | `python3 -B muse2api.py status` |
+
+브라우저 모드에서는 계정별 전용 프로필로 텍스트 요청을 처리합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
+
+완료된 답변을 저장한 뒤 JSON 또는 SSE로 반환합니다. SSE는 실시간 토큰 스트림이 아닙니다. 도구 호출·이미지 입력·토큰 사용량·서버가 이어 주는 `previous_response_id`는 지원하지 않으며 지원하지 않는 입력을 먼저 거절합니다. [API 계약과 클라이언트 예시](API.md), [재시작·업데이트·복구](OPERATIONS.md)를 확인하세요.
+
+2API 모드에서는 요청 키가 있어도 채팅 대기 시간이 지나면 HTTP 504와 `still_running`을 반환합니다. 같은 키와 본문으로 다시 요청하면 기존 작업의 결과를 받습니다. 커넥터 모드에서는 이번 실행 중 접속한 계정 중 하나 이상이 현재 배정 가능해야 `ready`가 참입니다. 답변 완료 기록은 `reply_seen_at`에서 별도로 확인하세요.
+
+### 브라우저 계정 풀
+
+기본 계정(`default`)을 설정한 뒤 서버를 멈춘 상태에서 소유하거나 사용 권한이 있는 계정을 추가하세요. Muse는 계정별 프로필에서 요청마다 새 대화를 엽니다. 웹에서 계정 ID를 검증할 수 없으므로 로그인한 계정은 각 창에서 직접 확인하세요.
+
+```sh
+python3 -B muse2api.py setup --account team-a
+python3 -B muse2api.py login --account team-a
+# 로그인이 끝나면 Ctrl+C로 창을 닫은 뒤 서버를 시작합니다.
+python3 -B muse2api.py serve --account-cap 3 --dispatch-cap 5
+```
+
+예시의 최근 5시간 배정 상한은 계정당 3건, 전체 5건입니다. 계정마다 동시에 한 건을 처리합니다. 계정을 지정하지 않으면 준비된 작업자가 대기열에서 먼저 가져갑니다. Chat Completions와 Responses는 `X-Worker-Account: team-a` 헤더로, `POST /v1/jobs`는 `account` 필드로 계정을 고정합니다. 이미 배정된 요청은 다른 계정으로 재전송하지 않습니다.
+
+`python3 -B muse2api.py status`에서 프로필별 접속 상태를, `python3 -B client.py accounts`에서 배정·정지 내역을 봅니다. `client.py account-pause team-a`로 멈추고 상태 확인 후 `client.py account-resume team-a`로 재개합니다. 풀 구성 변경 전에는 브라우저 작업을 완료하거나 취소하세요. 서버를 멈추고 `python3 -B muse2api.py account-remove --account team-a`를 실행하면 등록만 해제되고 프로필과 영수증은 유지됩니다.
+
+## 기존 커넥터로 처음 연결할 때
 
 저장소 폴더에서 한 번 실행하고 터미널을 열어 두세요.
 
@@ -222,7 +288,7 @@ Chat Completions의 텍스트 요청 예시입니다.
 {"model":"musemation","messages":[{"role":"user","content":"1 더하기 2는?"}],"stream":false}
 ```
 
-채팅은 기본 30초까지 기다립니다. 완료 시 200, 기다리는 중이면 202 JSON과 작업 ID, Location을 돌려줍니다. `--chat-wait`는 0~600초입니다. `stream=true`는 답이 나올 때까지 연결을 유지하고(동시에 8개까지), 완성된 답변을 SSE로 일괄 반환합니다. 키를 붙인 요청도 같습니다. 실시간 토큰 단위 전송, 이미지, 함수 호출, 모델의 시스템 권한 또는 토큰 집계는 지원하지 않습니다. 앱이 요청 키나 202를 지원하지 않으면 아래의 `--keyless-chat`을 켜거나 비동기 작업 API 또는 MCP를 사용하세요.
+기존 `server.py serve` 모드는 채팅 답변을 기본 30초까지 기다립니다. 완료 시 200을 반환하며, 키를 붙인 일반 요청이 대기 중이면 202와 작업 ID, Location을 돌려줍니다. `--chat-wait`는 0~600초입니다. `stream=true`는 답이 나올 때까지 연결을 유지하고(동시에 8개까지), 완성된 답변을 SSE로 일괄 반환합니다. 키를 붙인 요청도 같습니다. 실시간 토큰 단위 전송, 이미지, 함수 호출, 모델의 시스템 권한 또는 토큰 집계는 지원하지 않습니다. 앱이 요청 키나 202를 지원하지 않으면 아래의 `--keyless-chat`을 켜거나 비동기 작업 API 또는 MCP를 사용하세요.
 
 일반 OpenAI 클라이언트가 기본으로 보내는 `temperature`, `max_tokens`, `stop`, `seed`, `user` 같은 조절값은 받되 적용하지 않습니다. 전체 목록은 `GET /v1/capabilities`의 `chat_controls_ignored`에 있습니다. 메시지 본문은 문자열 또는 `{"type":"text"}` 조각 배열을 받습니다. `stream_options.include_usage`를 보내도 사용량은 알 수 없어 내보내지 않습니다. 도구 호출과 JSON 응답 형식은 400 `tools_unsupported`, `response_format_unsupported`로 거절합니다. 전체 이력이 32 KiB를 넘으면 400 `context_length_exceeded`입니다.
 
@@ -254,7 +320,7 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 - 키가 없는 요청은 같은 대화 이력을 한 작업으로 묶습니다. 메시지 안의 필드 순서나 적용하지 않는 조절값은 구분하지 않습니다. 작업이 진행 중이면 다시 보낸 요청이 그 작업에 합류하고, 완료 후 10분 동안은 저장된 답을 돌려줍니다. 그 뒤에 같은 내용을 보내면 새 작업을 시작합니다.
 - 실패한 작업은 같은 요청에 저장된 실패를 돌려줍니다. 실패를 처음 돌려준 때부터 60초 동안은 계속 그 실패를 돌려주고, 그 뒤에 같은 요청이 오면 새 작업을 시작합니다. 응답을 쓰기 전에 연결을 닫은 클라이언트는 돌려받은 것으로 세지 않습니다. 요청을 보낸 뒤 보내는 쪽만 먼저 닫는 클라이언트도 같습니다. 응답이 유실되거나 클라이언트가 스스로 재시도해도 두 번째 전송이 생기지 않게 하기 위해서입니다. 더 빨리 다시 시도하려면 요청 내용을 바꾸거나 `Idempotency-Key`를 직접 붙이세요. 이 묶음 기록은 마지막 사용 후 이틀이 지나면 지워집니다.
 - `stream=true`이면 답이 나올 때까지 연결을 유지하고 15초마다 주석 줄을 보냅니다. 연결을 유지하는 중에 생긴 실패는 스트림 안의 `error` 이벤트로 전달합니다. 요청이 도착했을 때 이미 저장돼 있던 실패는 스트림을 열지 않고 HTTP 오류로 돌려줍니다. 서버가 종료될 때는 `still_running` 이벤트로 스트림을 끝냅니다. 동시에 유지하는 스트림은 8개까지입니다. 넘으면 연결을 유지하지 않고 아래의 스트림 아닌 요청처럼 `--chat-wait`초만 기다리며, 그 안에 답이 나오면 SSE로 돌려줍니다.
-- 스트림이 아니면 `--chat-wait`초를 기다린 뒤 504 `still_running`을 반환합니다. 이 응답만 재시도를 허용합니다(`X-Should-Retry: true`). 다시 보낸 요청은 같은 작업에 합류합니다. 키를 붙인 요청은 이전처럼 202를 받습니다.
+- 스트림이 아니면 `--chat-wait`초를 기다린 뒤 504 `still_running`을 반환합니다. 이 응답만 재시도를 허용합니다(`X-Should-Retry: true`). 다시 보낸 요청은 같은 작업에 합류합니다. 기존 `server.py serve` 모드에서 키를 붙인 일반 채팅 요청만 202를 받습니다.
 - `POST /jobs`는 이 옵션과 관계없이 키가 필요합니다. 배정 정지와 로컬 배정 상한도 그대로 적용됩니다.
 - 전송 방식을 바꿔 서버를 다시 띄워도 대기 중이던 작업은 이전 전송 방식에 남고, 키 없는 같은 요청은 그 작업에 합류합니다. 전환할 때는 `--require-idle`로 미완료 작업이 없는지 먼저 확인하세요.
 
