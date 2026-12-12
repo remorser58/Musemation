@@ -1,0 +1,47 @@
+# Muse2api operations
+
+## Install and start
+
+Download the release source archive and its SHA-256 file, verify the checksum, and extract into a versioned directory. Keep private state outside the source directory. Requirements are Python 3.10+, Node.js 22+ and Chrome/Chromium on macOS or Linux. A visible login session requires a desktop display; `--headless` is for a profile that is already signed in. Windows is not supported by this release.
+
+Run setup, login and serve as shown in README. Pass `--chromium /absolute/executable` if auto-discovery cannot locate the browser. Setup does not send a provider request or print keys. It creates owner-only files and reuses the existing job ledger without changing billing consent.
+
+`setup` saves backend and browser configuration in the selected home. `serve` uses that configuration. Flags passed only to `login` or `serve` override that invocation; use `setup` to persist changes. Use the same `--home` for every product command. The default homes are `~/.duetomation` and `~/.musemation`.
+
+Only one server/login process may own a home. The dedicated Chromium profile has a second exclusive lock and is controlled over a private pipe, without a TCP debug port. It is never a copied personal browser profile. Leave unrelated browser windows alone.
+
+## Status
+
+`python3 muse2api.py status` reads authenticated readiness without making a model request. Process health, browser readiness and a completed live reply are separate observations. A signed-in session may later expire, reach a quota or encounter a changed web UI.
+
+Common browser reasons include login required, missing channel, changed account/channel, existing draft, layout mismatch, driver disconnected, or restart required. Inspect the same dedicated browser window. The gadget backend requires a previously paired official Linux SDK and does not install or pair it automatically.
+
+## Interruption and recovery
+
+A durable accepted job is recorded before the driver can click Send. The driver writes a private receipt before dispatch and uses the receipt to prevent a second click for the same job. A completed receipt can replay its stored text. An incomplete receipt cannot prove non-delivery and becomes uncertain.
+
+After a crash, previously running browser jobs become `uncertain` and the route is held. Confirm the earlier turn in the provider UI, inspect the job with `client.py get`, and then explicitly resume the route using the existing owner API/CLI. Resuming allows subsequent jobs; it does not retry the old job. A transport timeout/cancel closes the driver; after owner resume the runner can recreate it with the same profile and receipts.
+
+For a changed profile, channel or transport, old queued jobs stay on their original route. Restore the original setup to process them, or cancel them and make a deliberate new request. Active connector/device jobs must be finished or cancelled before entering browser mode.
+
+The server stops with Ctrl+C or SIGTERM. Held API streams are notified before the listeners close. Private state and completed job results remain. It does not install a daemon, tunnel, login hook or system service.
+
+## Update and rollback
+
+1. Stop the foreground server and confirm no request is still being delivered.
+2. Back up the entire private home while stopped, including the ledger, keys, settings, browser receipts and profile. This backup contains credentials managed by the browser and must remain private.
+3. Extract the new version into a separate directory; keep the same private home.
+4. Run its offline tests, start it, and check capabilities/readiness before submitting a new request.
+
+Version 0.6.0 adds Responses metadata without replacing jobs or bumping the legacy SQLite user version. Existing connector state remains valid. For a rollback after using browser mode, first use the current version to resolve/cancel queued work and recover any uncertain turn; an older server cannot perform the new browser recovery. Never replace a live ledger with an older backup to make a request retry.
+
+## Build and validation
+
+```sh
+python3 -B -m unittest discover -s tests -v
+node --test tests/browser_driver.test.mjs
+python3 tools/build_release.py --output dist
+```
+
+The builder requires a clean Git checkout and creates a deterministic source ZIP, a file manifest and SHA-256 checksums. It never packages a home directory, keys, browser profiles or local logs. CI runs Python regression suites on Linux/macOS and Node protocol/DOM fixtures. Offline fixtures use synthetic responses and never prove real provider availability. Native browser and provider account checks are release evidence recorded separately.
+

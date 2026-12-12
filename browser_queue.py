@@ -1,0 +1,141 @@
+"""One durable, non-retrying browser lane over the existing job ledger."""
+import hashlib
+import json
+import threading
+import time
+from ledger import MODELS, FINAL, DEFAULT_ACCOUNT, Problem, digest
+
+
+def binding(bridge, provider, url):
+    profile = bridge.profile_path
+    info = profile.stat()
+    value = [provider, str(profile.resolve()), info.st_dev, info.st_ino, url or ""]
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+class BrowserRunner:
+    def __init__(self, db, bridge, activity=None):
+        self.db, self.bridge, self.activity = db, bridge, activity
+        self.provider = MODELS[0]
+        self.route = db.routes[self.provider]
+        self.stop = threading.Event()
+        self._lock = threading.Lock()
+        self._state = {"ready": False, "code": "browser_starting", "provider": self.provider,
+                       "transport": "browser"}
+        self._active_cancel = None
+        self._reply_seen_at = None
+        self._thread = None
+
+    def status(self):
+        with self._lock:
+            result = dict(self._state)
+            result["reply_seen_at"] = self._reply_seen_at
+        result["transport"] = "browser"
+        return result
+
+    def _set(self, state):
+        # Keep only documented metadata. No page content, prompt, token, ticket or raw diagnostics.
+        safe = {k: v for k, v in state.items() if k in (
+            "ready", "code", "provider", "transport", "context", "account_identity_verified",
+            "restart_required")}
+        safe["checked_at"] = int(time.time())
+        with self._lock:
+            self._state = safe
+
+    def start(self):
+        if self._thread is not None:
+            raise RuntimeError("Browser runner already started")
+        self._thread = threading.Thread(target=self._loop, name="2api-browser", daemon=True)
+        self._thread.start()
+        return self
+
+    def _monitor(self, job_id, proof, cancelled, done):
+        while not done.wait(.2):
+            try:
+                allowed = not self.stop.is_set() and not self.db.stop.is_set() and self.db._may_run(job_id, proof)
+            except Exception:
+                allowed = False
+            if not allowed:
+                cancelled.set()
+                return
+
+    def once(self):
+        state = self.bridge.status()
+        if (state.get("restart_required") and not self.stop.is_set() and not self.db.stop.is_set()
+                and not self.db.quota()[self.provider]["paused"]):
+            # A failed turn pauses dispatch. Only the owner's explicit resume permits a new
+            # browser process. Receipts survive; the earlier job is never asked again.
+            state = self.bridge.restart()
+        self._set(state)
+        if not state.get("ready") or self.stop.is_set() or self.db.stop.is_set():
+            return False
+        offer = self.db.offer(self.provider, self.route, DEFAULT_ACCOUNT)
+        if not offer["available"]:
+            return False
+        uid, ticket = offer["id"], offer["ticket"]
+        # accept commits running + accepted_at and clears the queued prompt before UI input can begin.
+        item = self.db.accept(self.provider, uid, ticket, self.route, DEFAULT_ACCOUNT)
+        cancelled, done = threading.Event(), threading.Event()
+        self._active_cancel = cancelled
+        proof = digest(ticket)
+        monitor = threading.Thread(target=self._monitor, args=(uid, proof, cancelled, done), daemon=True)
+        monitor.start()
+        self._set({**state, "ready": False, "code": "provider_busy"})
+        try:
+            if self.stop.is_set() or self.db.stop.is_set() or not self.db._may_run(uid, proof):
+                cancelled.set()
+                outcome, output = "uncertain", None
+            else:
+                wait = max(1, min(600, item["deadline"] - int(self.db.clock())))
+                try:
+                    outcome, output = self.bridge.ask(uid, item["instructions"] + "\n\n" + item["input"],
+                                                      wait, cancel_event=cancelled)
+                except Exception:
+                    # Once the turn has entered the transport an exception cannot prove non-delivery.
+                    outcome, output = "uncertain", None
+                if cancelled.is_set() and outcome == "completed":
+                    outcome, output = "uncertain", None
+            if outcome not in ("completed", "failed", "uncertain", "quota_exhausted", "login_required"):
+                outcome, output = "uncertain", None
+            if outcome != "completed":
+                output = None
+            try:
+                result = self.db.finish(self.provider, uid, ticket, outcome, output, self.route,
+                                        DEFAULT_ACCOUNT)
+                if outcome == "completed":
+                    with self._lock:
+                        self._reply_seen_at = int(self.db.clock())
+                if self.activity is not None and outcome == "completed":
+                    self.activity.observe("report", result)
+            except Problem:
+                # Cancellation or approval revocation wins. Never overwrite that outcome.
+                if self.db.get(uid)["state"] not in FINAL:
+                    raise
+            return True
+        finally:
+            done.set()
+            monitor.join(1)
+            self._active_cancel = None
+
+    def _loop(self):
+        while not self.stop.is_set() and not self.db.stop.is_set():
+            try:
+                worked = self.once()
+                delay = .25 if worked else 2
+            except Problem as exc:
+                self._set({"ready": False, "code": exc.code, "provider": self.provider})
+                delay = 2
+            except Exception:
+                self._set({"ready": False, "code": "browser_unavailable", "provider": self.provider})
+                delay = 5
+            self.stop.wait(delay)
+
+    def close(self):
+        self.stop.set()
+        if self._active_cancel is not None:
+            self._active_cancel.set()
+        if self._thread is not None:
+            self._thread.join(3)
+        self.bridge.close()
+        if self._thread is not None:
+            self._thread.join(3)

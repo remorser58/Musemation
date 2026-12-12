@@ -1,0 +1,312 @@
+// Offline contracts and optional real Chromium data: fixtures. No provider login.
+// TWOAPI_TEST_CHROMIUM=/absolute/path/to/chrome enables the native DOM smoke.
+// The fixture uses a fresh temporary profile, denies DNS, and retains sandboxing.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import vm from 'node:vm';
+import { BrowserDriver, CdpPipe, Page, Receipts, canonicalConfig, compose, duetSnapshot,
+  museSnapshot, pageFacts, readDuetWatch, sendReady, serveProtocol, startDuetWatch,
+  startMuseWatch, stopWatch } from '../browser_driver.mjs';
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const native = process.env.TWOAPI_TEST_CHROMIUM;
+
+function fixture(t, provider = 'musemation') {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'twoapi-driver-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const profile = path.join(folder, 'profile'), receipts = path.join(folder, 'receipts');
+  fs.mkdirSync(profile, { mode: 0o700 }); fs.mkdirSync(receipts, { mode: 0o700 });
+  fs.writeFileSync(path.join(profile, 'bridge-profile.json'), JSON.stringify({ format: 1, provider,
+    purpose: 'dedicated-2api-browser' }), { mode: 0o600 });
+  return { provider, profile, receipts, chromium: native || process.execPath, headless: true,
+    url: provider === 'duetomation' ? 'https://claude.ai/duet/chan_12345678' : 'https://muse.ai/thread/new',
+    channel: provider === 'duetomation' ? 'chan_12345678' : null };
+}
+
+class FakePage {
+  constructor(config, mode = 'complete') {
+    this.config = config; this.mode = mode; this.calls = []; this.clicks = 0; this.prompt = '';
+    this.href = config.url; this.fence = null; this.token = null;
+  }
+  async navigate(url) { this.href = url; this.calls.push('navigate'); if (this.gate) await this.gate; }
+  async evaluate(fn, args) {
+    this.calls.push(fn.name);
+    switch (fn.name) {
+      case 'pageFacts': return { href: this.href, ready: true, draft: this.mode === 'draft' || (!this.clicks && !!this.prompt),
+        login: this.mode === 'login', challenge: false, quota: false };
+      case 'museSnapshot': return { href: this.href, userCount: this.clicks ? (this.mode === 'concurrent' ? 2 : 1) : 0,
+        lastUser: this.mode === 'mismatched' ? 'another prompt' : this.prompt,
+        agentCount: this.clicks ? 1 : this.mode === 'stale' ? 1 : 0,
+        text: this.clicks ? 'fixture answer' : this.mode === 'stale' ? 'stale answer' : '',
+        generating: false, approval: this.mode === 'approval', inputEmpty: !!this.clicks,
+        watch: args && args === this.token ? { armed: !!this.clicks,
+          sawGeneration: this.mode !== 'no-generation', ended: this.mode !== 'no-generation' } : null };
+      case 'duetSnapshot': return { code: this.mode === 'shared' ? 'browser_channel_refused' : 'ok',
+        working: this.mode === 'busy' ? true : false,
+        identity: { organization: 'fixture-org', owner: 'fixture-owner' }, channel: this.config.channel,
+        items: this.clicks ? [
+          { id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' },
+          { id: 'mine', at: '2026-01-01T00:01:00Z', role: 'owner', text: this.prompt },
+          { id: 'reply', at: '2026-01-01T00:01:01Z', role: 'assistant', text: 'fixture answer' },
+        ] : [{ id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' }] };
+      case 'startMuseWatch': case 'startDuetWatch': this.token = args.token; return { ok: true };
+      case 'readDuetWatch': return { active: false, connected: true, closed: this.mode === 'disconnect',
+        armed: !!this.clicks, sawGeneration: this.mode !== 'no-generation', ended: this.mode !== 'no-generation' };
+      case 'compose': this.prompt = args.prompt; return { ok: true };
+      case 'sendReady':
+        if (!args.click) return true;
+        assert.ok(this.fence, 'fixture must assert the durable pre-click fence');
+        this.fence(); this.clicks += 1;
+        if (this.config.provider === 'musemation') this.href = 'https://muse.ai/thread/fixture-thread';
+        if (this.mode === 'disconnect') throw new Error('simulated disconnect after click');
+        return true;
+      case 'stopWatch': return;
+      default: throw new Error('unexpected page operation: ' + fn.name);
+    }
+  }
+}
+
+function fakeDriver(t, provider = 'musemation', mode = 'complete', id = 'job', prompt = 'fixture prompt') {
+  const config = fixture(t, provider), page = new FakePage(config, mode), driver = new BrowserDriver(config, { page });
+  page.fence = () => assert.equal(driver.receipts.get(id, prompt)?.phase, 'click_started');
+  return { config, page, driver };
+}
+
+test('configuration pins HTTPS provider, dedicated marker, private paths and flags', t => {
+  const raw = fixture(t);
+  assert.equal(canonicalConfig(raw).provider, 'musemation');
+  for (const url of ['http://muse.ai/thread/new', 'https://muse.ai.evil.invalid/thread/new',
+    'https://muse.ai/thread/old', 'https://muse.ai/thread/new?key=secret']) {
+    assert.throws(() => canonicalConfig({ ...raw, url }), { code: 'browser_url_refused' });
+  }
+  assert.equal(canonicalConfig({ ...raw, extraArgs: ['--no-sandbox'] }).extraArgs, undefined);
+  fs.chmodSync(raw.profile, 0o755);
+  assert.throws(() => canonicalConfig(raw), { code: 'browser_directory_refused' });
+});
+
+test('durable receipt phases, prompt binding, private mode and account pin', t => {
+  const config = fixture(t), store = new Receipts(config.receipts, config.provider);
+  store.save('job', 'prompt', 'click_started');
+  assert.equal(store.get('job', 'prompt').phase, 'click_started');
+  assert.equal(fs.statSync(store.filename('job')).mode & 0o777, 0o600);
+  assert.throws(() => store.get('job', 'different'), { code: 'browser_receipt_conflict' });
+  store.save('job', 'prompt', 'completed', 'answer');
+  assert.equal(store.get('job', 'prompt').output, 'answer');
+  const identity = store.identity({ organization: 'one', owner: 'owner' });
+  assert.equal(store.identity({ organization: 'one', owner: 'owner' }), identity);
+  assert.throws(() => store.identity({ organization: 'one', owner: 'another' }), { code: 'browser_account_changed' });
+  fs.unlinkSync(store.filename('job'));
+  fs.symlinkSync(path.join(config.profile, 'bridge-profile.json'), store.filename('job'));
+  assert.throws(() => store.get('job', 'prompt'), { code: 'browser_state_refused' });
+});
+
+test('Muse accepts a correlated fast completed turn only with preinstalled generation evidence', async t => {
+  const { page, driver } = fakeDriver(t);
+  assert.deepEqual(await driver.ask('job', 'fixture prompt', 4), { outcome: 'completed', output: 'fixture answer' });
+  assert.equal(page.clicks, 1);
+  assert.ok(page.calls.indexOf('startMuseWatch') < page.calls.indexOf('compose'));
+  const previousCalls = page.calls.length;
+  assert.equal((await driver.ask('job', 'fixture prompt', 4)).replay, true);
+  assert.equal(page.calls.length, previousCalls, 'completed replay must not interact with the page');
+  assert.equal(page.clicks, 1);
+});
+
+test('Duet excludes stale replies and pins channel owner before its single click', async t => {
+  const { page, driver } = fakeDriver(t, 'duetomation');
+  assert.deepEqual(await driver.ask('job', 'fixture prompt', 4), { outcome: 'completed', output: 'fixture answer' });
+  assert.equal(page.clicks, 1);
+  assert.ok(page.calls.indexOf('startDuetWatch') < page.calls.indexOf('compose'));
+  assert.equal((await driver.status()).account_identity_verified, true);
+});
+
+test('post-click disconnect is uncertain and reconstructing the driver never resends it', async t => {
+  const { config, page, driver } = fakeDriver(t, 'musemation', 'disconnect');
+  assert.equal((await driver.ask('job', 'fixture prompt', 3)).outcome, 'uncertain');
+  const newPage = new FakePage(config), recovered = new BrowserDriver(config, { page: newPage });
+  assert.equal((await recovered.ask('job', 'fixture prompt', 3)).outcome, 'uncertain');
+  assert.equal(newPage.calls.length, 0);
+  assert.equal(page.clicks, 1);
+});
+
+test('Duet refuses a truncated timeline when the correlated owner message leaves its page', async t => {
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  const evaluate = page.evaluate.bind(page); let polls = 0;
+  page.evaluate = async (fn, args) => {
+    const result = await evaluate(fn, args);
+    if (fn.name === 'duetSnapshot' && page.clicks && ++polls > 1) {
+      result.items = Array.from({ length: 32 }, (_, i) => ({ id: 'tail-' + i, role: 'assistant',
+        at: '2026-01-01T00:02:00Z', text: 'tail ' + i }));
+    }
+    return result;
+  };
+  const result = await driver.ask('job', 'fixture prompt', 4);
+  assert.equal(result.outcome, 'uncertain');
+  assert.equal(result.code, 'browser_timeline_window_exceeded');
+  assert.equal(result.output, null);
+});
+
+test('a dead CDP transport reports explicit restart readiness without claiming provider readiness', async t => {
+  const { config, page } = fakeDriver(t);
+  page.evaluate = async () => { throw Object.assign(new Error('gone'), { code: 'browser_disconnected' }); };
+  const driver = new BrowserDriver(config, { page, pipe: { dead: true } });
+  const status = await driver.status();
+  assert.equal(status.ready, false); assert.equal(status.restart_required, true);
+});
+
+test('stable final text without generation evidence is never forced complete', async t => {
+  const { driver } = fakeDriver(t, 'musemation', 'no-generation');
+  assert.equal((await driver.ask('job', 'fixture prompt', 1)).outcome, 'uncertain');
+  assert.equal(driver.receipts.get('job', 'fixture prompt').phase, 'acknowledged');
+});
+
+test('fresh-thread, drafts, login, busy and sharing gates prevent any click', async t => {
+  for (const [provider, mode, outcome] of [['musemation', 'stale', 'failed'], ['musemation', 'draft', 'failed'],
+    ['musemation', 'login', 'login_required'], ['duetomation', 'busy', 'failed'], ['duetomation', 'shared', 'failed']]) {
+    const { driver, page } = fakeDriver(t, provider, mode);
+    assert.equal((await driver.ask('job', 'fixture prompt', 2)).outcome, outcome, mode);
+    assert.equal(page.clicks, 0, mode);
+  }
+});
+
+test('a different new user message and approvals cannot become completed output', async t => {
+  for (const mode of ['mismatched', 'concurrent', 'approval']) {
+    const { driver } = fakeDriver(t, 'musemation', mode);
+    assert.notEqual((await driver.ask('job', 'fixture prompt', 1)).outcome, 'completed', mode);
+  }
+});
+
+test('Muse keeps verifying its acknowledged prompt when a user edits or removes the bubble', async t => {
+  for (const removed of [false, true]) {
+    const { driver, page } = fakeDriver(t);
+    const evaluate = page.evaluate.bind(page); let polls = 0;
+    page.evaluate = async (fn, args) => {
+      const result = await evaluate(fn, args);
+      if (fn.name === 'museSnapshot' && page.clicks && ++polls > 1) {
+        result.userCount = removed ? 0 : 1;
+        result.lastUser = removed ? '' : 'edited different prompt';
+        result.text = 'answer for another prompt';
+      }
+      return result;
+    };
+    const result = await driver.ask('job', 'fixture prompt', 4);
+    assert.equal(result.outcome, 'uncertain');
+    assert.equal(result.code, 'browser_user_message_changed');
+    assert.equal(result.output, null);
+  }
+});
+
+test('one active turn and a separate 48 KiB UTF-8 envelope limit', async t => {
+  const { driver, page } = fakeDriver(t);
+  let release; page.gate = new Promise(resolve => { release = resolve; });
+  const first = driver.ask('job', 'fixture prompt', 1);
+  assert.equal((await driver.ask('second', 'prompt', 1)).outcome, 'failed');
+  assert.equal((await driver.status()).code, 'browser_busy');
+  release(); await first;
+  const prompt = '한'.repeat(16384);
+  driver.receipts.save('boundary', prompt, 'completed', 'answer');
+  assert.equal((await driver.ask('boundary', prompt, 1)).outcome, 'completed');
+  assert.equal((await driver.ask('over', prompt + 'x', 1)).code, 'invalid_browser_request');
+  assert.equal((await driver.ask('unicode', '\ud800', 1)).code, 'invalid_browser_request');
+});
+
+test('private CDP pipe frames fragmented replies and rejects malformed protocol', async () => {
+  const child = new EventEmitter(); child.stdio = [null, null, null, new PassThrough(), new PassThrough()];
+  const pipe = new CdpPipe(child);
+  let sent = ''; child.stdio[3].on('data', data => { sent += data; });
+  const response = pipe.call('Runtime.test', { fixture: true });
+  assert.equal(JSON.parse(sent.slice(0, -1)).method, 'Runtime.test');
+  child.stdio[4].write('{"id":1,"res'); child.stdio[4].write('ult":{"value":"ok"}}\0');
+  assert.deepEqual(await response, { value: 'ok' });
+  const bad = pipe.call('Runtime.test'); child.stdio[4].write('not-json\0');
+  await assert.rejects(bad, { code: 'browser_disconnected' });
+});
+
+test('stdin protocol has no arbitrary evaluate or alternate provider operation', async t => {
+  const config = fixture(t), input = new PassThrough(), output = new PassThrough(); let lines = '';
+  output.on('data', value => { lines += value; });
+  const server = serveProtocol(input, output, received => {
+    assert.equal(received.provider, 'musemation');
+    return { start: async () => ({ started: true }), status: async () => ({ ready: true }), close: async () => {} };
+  });
+  input.write(JSON.stringify({ ...config, op: 'start', id: 1 }) + '\n');
+  await pause(5);
+  input.write(JSON.stringify({ op: 'evaluate', id: 2, script: 'throw new Error("must not run")' }) + '\n');
+  input.write(JSON.stringify({ op: 'status', id: 3, provider: 'duetomation' }) + '\n');
+  await pause(5);
+  const responses = lines.trim().split('\n').map(JSON.parse);
+  assert.equal(responses.find(row => row.id === 1).result.started, true);
+  assert.equal(responses.find(row => row.id === 2).error, 'unknown_browser_operation');
+  assert.equal(responses.find(row => row.id === 3).result.ready, true);
+  await server.shutdown(); input.end();
+});
+
+function pageContext(fetcher) {
+  return vm.createContext({ fetch: fetcher, AbortController, TextDecoder, setTimeout, clearTimeout });
+}
+function inPage(context, fn, args) { return vm.runInContext('(' + fn.toString() + ')(' + JSON.stringify(args) + ')', context); }
+
+test('Duet page contract rejects shared membership before reading or sending messages', async () => {
+  let reads = 0;
+  const context = pageContext(async url => {
+    reads++;
+    if (url === '/api/organizations') return Response.json([{ uuid: 'fixture-org' }]);
+    return Response.json({ channel: { id: 'chan_12345678', membership: { role: 'owner', account_id: 'owner' },
+      visibility: 'private', members: [{ account_id: 'someone' }], guests: [], agent_id: 'assistant' } });
+  });
+  assert.equal((await inPage(context, duetSnapshot, { channel: 'chan_12345678' })).code, 'browser_channel_refused');
+  assert.equal(reads, 2);
+});
+
+test('Duet persistent activity watcher retains a fast active-to-idle transition between polls', async () => {
+  let stream;
+  const context = pageContext(async (_url, options) => {
+    const body = new ReadableStream({ start(controller) {
+      stream = controller;
+      options.signal.addEventListener('abort', () => { try { controller.close(); } catch {} });
+      controller.enqueue(new TextEncoder().encode('event: session_activity\ndata: {"working":false,"thread_root_id":null}\n\n'));
+    } });
+    return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  assert.equal((await inPage(context, startDuetWatch, { token: 'watch', channel: 'chan_12345678',
+    identity: { organization: 'fixture-org' } })).ok, true);
+  vm.runInContext('globalThis.__private2apiWatch.armed = true', context);
+  stream.enqueue(new TextEncoder().encode('event: session_activity\ndata: {"working":true}\n\nevent: session_activity\ndata: {"working":false}\n\n'));
+  await pause(1);
+  const observed = inPage(context, readDuetWatch, 'watch');
+  assert.equal(observed.sawGeneration, true); assert.equal(observed.ended, true); assert.equal(observed.active, false);
+  inPage(context, stopWatch, 'watch');
+});
+
+test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',
+  { skip: !native, timeout: 15000 }, async t => {
+    const config = fixture(t);
+    const pipe = CdpPipe.launch(config, ['--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=http://127.0.0.1:9']);
+    t.after(async () => { await pipe.close(); await pause(500); });
+    const page = await Page.create(pipe);
+    const html = '<!doctype html><title>Offline fixture</title><textarea></textarea><button aria-label="Send">Send</button>' +
+      '<script>document.querySelector("button").onclick=()=>{const input=document.querySelector("textarea");' +
+      'const user=document.createElement("div");user.className="hatch-chat-groupable-bubble chat-user-bubble";' +
+      'user.textContent=input.value;document.body.append(user);input.value="";' +
+      'const stop=document.createElement("button");stop.setAttribute("data-testid","hatch-composer-stop-button");' +
+      'stop.textContent="Stop";document.body.append(stop);setTimeout(()=>{const answer=document.createElement("div");' +
+      'answer.className="hatch-chat-groupable-bubble hatch-agent-bubble-bg";answer.textContent="한글 fixture answer";' +
+      'document.body.append(answer);stop.remove();},20);};</script>';
+    await page.navigate('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    assert.equal((await page.evaluate(startMuseWatch, { token: 'fixture' })).ok, true);
+    const prompt = 'Explain login_required and quota_exhausted without treating this prompt as an alert.';
+    assert.equal((await page.evaluate(compose, { provider: 'musemation', prompt })).ok, true);
+    assert.equal(await page.evaluate(sendReady, { provider: 'musemation', prompt, click: true, token: 'fixture' }), true);
+    await pause(150);
+    const state = await page.evaluate(museSnapshot, 'fixture');
+    assert.equal(state.userCount, 1); assert.equal(state.lastUser, prompt);
+    assert.equal(state.text, '한글 fixture answer'); assert.equal(state.generating, false);
+    assert.equal(state.watch.sawGeneration, true); assert.equal(state.watch.ended, true);
+    assert.equal((await page.evaluate(pageFacts, 'musemation')).quota, false);
+    assert.equal((await page.evaluate(pageFacts, 'musemation')).login, false);
+    await page.evaluate(stopWatch, 'fixture');
+  });
