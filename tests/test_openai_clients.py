@@ -38,10 +38,14 @@ class KeylessChat(unittest.TestCase):
         self.auth = keys(self.home, True)
         self.db = store(self.home)
         self.srv = Endpoint(0, self.db, {"owner":self.auth["owner"]}, True, chat_wait=0, keyless=True)
+        # A handler can still be recording a failure after the client reads the body.
+        # Let server_close join it before the temporary ledger directory is removed.
+        self.srv.daemon_threads = False
         self.srv.keepalive = .05
         threading.Thread(target=self.srv.serve_forever, args=(.01,), daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
+        self.addCleanup(self.db.halt)
         self.chat = {"model":MODEL, "messages":[{"role":"user", "content":"질문"}]}
 
     def open(self, body, **headers):
