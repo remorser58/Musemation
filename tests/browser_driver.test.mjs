@@ -904,6 +904,99 @@ test('a Chrome tab its owner closed, or a Chrome that has quit, ends the session
   assert.equal(quit.chrome.asked().length, before);
 });
 
+// Chrome stops a page it shows nowhere. Window 77 is its owner's and lies over the session's.
+const OVER = [{ id: '77', tab: '1077', url: 'https://mail.example/inbox' }];
+const moves = (chrome, from) => chrome.asked().slice(from).filter(row => ['front', 'activate', 'forward', 'open'].includes(row.op))
+  .map(row => [row.op, row.window ?? row.app ?? null]);
+
+test("a Chrome window that shows nowhere takes no job; for one it goes on top of Chrome's own and back after", async t => {
+  const script = { page: musePage, front: 'com.apple.Terminal', hidden: 'covered' };
+  const { chrome, config } = chromeSession(t, script, OVER);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const mine = chrome.windows().find(row => row.id !== '77').id;
+  assert.deepEqual(chrome.windows().map(row => row.id), ['77', mine]);
+  const covered = await driver.status();
+  assert.deepEqual([covered.code, covered.ready, covered.restart_required], ['browser_window_hidden', false, false]);
+  // A look alone moves nothing. With a job waiting the window goes on top of Chrome's own: the
+  // terminal stays the application in front, and nothing takes its keyboard.
+  let from = chrome.asked().length;
+  const seen = await driver.sight();
+  assert.deepEqual([seen.code, seen.ready], ['ready', true]);
+  assert.deepEqual(moves(chrome, from), [['front', mine]]);
+  assert.equal(chrome.front(), 'com.apple.Terminal');
+  // The turn is over (this one before anything was typed), and window 77 is on top again.
+  chrome.set({ ...script, page: { ...musePage, pageFacts: { ...musePage.pageFacts, draft: true } } });
+  from = chrome.asked().length;
+  const turn = await driver.ask('job-seen', 'hello', 5);
+  assert.deepEqual([turn.outcome, turn.code], ['failed', 'browser_draft_present']);
+  assert.deepEqual(moves(chrome, from), [['front', '77']]);
+  assert.deepEqual(chrome.windows().map(row => row.id), ['77', mine]);
+  // So it is when no job came: the next look puts it back and says what it sees.
+  chrome.set(script);
+  await driver.sight();
+  from = chrome.asked().length;
+  assert.equal((await driver.status()).code, 'browser_window_hidden');
+  assert.deepEqual(moves(chrome, from), [['front', '77']]);
+  await driver.close();
+});
+
+test('with Chrome in front the window stays where it is, and a turn ends before anything is typed', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, hidden: 'covered' }, OVER);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const from = chrome.asked().length;
+  // On top of the window its owner works in, it would take what they type.
+  assert.equal((await driver.sight()).code, 'browser_window_hidden');
+  const turn = await driver.ask('job-unseen', 'hello', 5);
+  assert.deepEqual([turn.outcome, turn.code, turn.output], ['failed', 'browser_window_hidden', null]);
+  assert.deepEqual(chrome.asked().slice(from).filter(row => row.op !== 'evaluate' || row.fn !== 'pageFacts'), []);
+  assert.equal(chrome.windows()[0].id, '77');
+  await driver.close();
+});
+
+test('when its owner comes to Chrome, a window that was put on top goes back under theirs', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, front: 'com.apple.Terminal', hidden: 'covered' }, OVER);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const mine = chrome.windows().find(row => row.id !== '77').id;
+  assert.equal((await driver.sight()).code, 'ready');
+  assert.equal(chrome.windows()[0].id, mine);
+  fs.writeFileSync(path.join(chrome.folder, 'chrome.front'), 'com.google.Chrome');
+  const from = chrome.asked().length;
+  await driver.page.sight();
+  assert.deepEqual(moves(chrome, from), [['front', '77']]);
+  assert.equal((await driver.sight()).code, 'browser_window_hidden');
+  assert.deepEqual(chrome.windows().map(row => row.id), ['77', mine]);
+  await driver.close();
+});
+
+test('a turn whose time ran out in a window that shows nowhere says so, and one in sight does not', async t => {
+  const page = { ...musePage, museSnapshot: { href: null, generating: false, approval: false, userCount: 0, agentCount: 0, lastUser: '',
+    text: '', inputEmpty: true, watch: { armed: true, sawGeneration: false, ended: false } },
+  startMuseWatch: { ok: true }, compose: { ok: true }, sendReady: true };
+  const script = { page, front: 'com.apple.Terminal' };
+  const { chrome, config } = chromeSession(t, script, OVER);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const clicked = id => written(chrome.folder, () => chrome.asked().some(row => row.fn === 'sendReady' && row.arg.click));
+  const plain = await driver.ask('job-plain', 'hello', 1);
+  assert.deepEqual([plain.outcome, plain.code], ['uncertain', 'browser_turn_timeout']);
+  // The message has gone when the page stops showing, wherever its window is put.
+  fs.rmSync(path.join(chrome.folder, 'chrome.log'));
+  const turn = driver.ask('job-hidden', 'hello again', 3);
+  assert.equal(await clicked(), true);
+  chrome.set({ ...script, hidden: true });
+  const stopped = await turn;
+  assert.deepEqual([stopped.outcome, stopped.code, stopped.output], ['uncertain', 'browser_window_hidden', null]);
+  assert.equal(chrome.windows()[0].id, '77');
+  await driver.close();
+});
+
 test('a prompt reaches the Chrome tab as data, in plain ASCII lines, whatever characters it carries', async t => {
   const { chrome, config } = chromeSession(t, { page: musePage });
   const driver = new BrowserDriver(config);

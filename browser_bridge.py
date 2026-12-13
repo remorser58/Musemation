@@ -347,14 +347,27 @@ class BrowserBridge:
         return data
 
     def status(self):
+        return self._look("status")
+
+    def _look(self, op):
         try:
             self._start()
-            return self._rpc("status", {}, 25)
+            return self._rpc(op, {}, 25)
         except BrowserError as exc:
             return {"ready": False, "code": exc.code, "provider": self.provider, "transport": "browser",
                     "restart_required": self._closed or self._process is not None}
 
     start = status
+
+    def sight(self):
+        """Put the session's window where its browser shows it, and return the status that follows.
+
+        A browser stops a page it shows nowhere, and status() then says browser_window_hidden. The
+        window moves only where that takes nothing from its owner: never over the application they
+        work in. It goes back after the next turn, or at the next status() when no turn came.
+        Never sends anything.
+        """
+        return self._look("sight")
 
     def show(self, reason=""):
         """Show the tab of an attached profile to its owner, with `reason` as the note. Never sends anything.

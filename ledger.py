@@ -623,37 +623,52 @@ class Ledger:
         with self.tx() as db:
             now = int(self.clock())
             self._expire(db, now)
-            accounts = self._accounts(db, model, now)
-            require(account in accounts, "unknown_account", 404)
-            usage = self._usage(db, model, now, accounts)
-            paused = usage["paused"] or accounts[account]["paused"]
-            if paused:
-                return dict(available=False, reason=paused)
-            mine = db.execute("""SELECT * FROM jobs WHERE model=? AND state IN ('offered','running')
-                                 AND COALESCE(account,?)=?""", (model, DEFAULT_ACCOUNT, account)).fetchone()
-            if mine and mine["state"] == "offered" and mine["transport"] == transport and len(accounts) > 1:
+            kind, row = self._next(db, model, transport, account, now)
+            if kind is None:
+                return dict(available=False, reason=row)
+            token = secrets.token_urlsafe(24)
+            if kind == "again":
                 # The same account asks again, as after a lost answer: the same reservation with a new
                 # ticket and the same deadline. The earlier ticket stops working. No task text was sent.
-                token = secrets.token_urlsafe(24)
-                db.execute("UPDATE jobs SET ticket=?,account=? WHERE id=?", (digest(token), account, mine["id"]))
-                return dict(available=True, id=mine["id"], role=mine["role"], ticket=token,
-                            accept_by=mine["offer_until"])
-            if mine:
-                return dict(available=False, reason="busy")
-            # A command can still be winding down after its job was cancelled or reported.
-            row = db.execute("""SELECT * FROM jobs WHERE state='queued' AND model=? AND transport=?
-                                AND (account IS NULL OR account=?)
-                                AND (workspace<>'write' OR (? AND NOT EXISTS(SELECT 1 FROM jobs w
-                                     WHERE w.state IN ('offered','running') AND w.workspace='write')))
-                                ORDER BY created_at,rowid LIMIT 1""",
-                             (model, transport, account, not self._exec.locked())).fetchone()
-            if not row:
-                return dict(available=False, reason="empty")
-            token = secrets.token_urlsafe(24)
+                db.execute("UPDATE jobs SET ticket=?,account=? WHERE id=?", (digest(token), account, row["id"]))
+                return dict(available=True, id=row["id"], role=row["role"], ticket=token,
+                            accept_by=row["offer_until"])
             expiry = min(row["deadline"], now + LEASE)
             db.execute("UPDATE jobs SET state='offered',offer_until=?,ticket=?,account=? WHERE id=?",
                        (expiry, digest(token), account, row["id"]))
             return dict(available=True, id=row["id"], role=row["role"], ticket=token, accept_by=expiry)
+
+    def _next(self, db, model, transport, account, now):
+        """What `account` would be offered now: ("job", the queued row), ("again", the row it already
+        holds an offer for) or (None, the reason for nothing). Reserves nothing."""
+        accounts = self._accounts(db, model, now)
+        require(account in accounts, "unknown_account", 404)
+        usage = self._usage(db, model, now, accounts)
+        paused = usage["paused"] or accounts[account]["paused"]
+        if paused:
+            return None, paused
+        mine = db.execute("""SELECT * FROM jobs WHERE model=? AND state IN ('offered','running')
+                             AND COALESCE(account,?)=?""", (model, DEFAULT_ACCOUNT, account)).fetchone()
+        if mine and mine["state"] == "offered" and mine["transport"] == transport and len(accounts) > 1:
+            return "again", mine
+        if mine:
+            return None, "busy"
+        # A command can still be winding down after its job was cancelled or reported.
+        row = db.execute("""SELECT * FROM jobs WHERE state='queued' AND model=? AND transport=?
+                            AND (account IS NULL OR account=?)
+                            AND (workspace<>'write' OR (? AND NOT EXISTS(SELECT 1 FROM jobs w
+                                 WHERE w.state IN ('offered','running') AND w.workspace='write')))
+                            ORDER BY created_at,rowid LIMIT 1""",
+                         (model, transport, account, not self._exec.locked())).fetchone()
+        return ("job", row) if row else (None, "empty")
+
+    def waiting(self, model, transport="connector", account=DEFAULT_ACCOUNT):
+        """Whether offer() would hand `account` a job now. Reserves nothing."""
+        require(self.routes.get(model) == transport, "inactive_transport", 403)
+        with self.tx() as db:
+            now = int(self.clock())
+            self._expire(db, now)
+            return self._next(db, model, transport, account, now)[0] is not None
 
     def _proof(self, db, model, transport, job_id, ticket, account=DEFAULT_ACCOUNT):
         require(self.routes.get(model) == transport, "inactive_transport", 403)

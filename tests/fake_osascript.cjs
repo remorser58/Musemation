@@ -14,6 +14,8 @@
 //   hang          true: the next script never answers (the setting is taken back as it is used)
 //   dropTabAfter  the owner closes the tab after this many page functions
 //   front         the application its owner works in when the session starts (default: Chrome itself)
+//   hidden        'covered': Chrome shows a page only while its window is the front one of Chrome's
+//                 true: it shows no page, whatever the order of its windows
 //   activation    false: macOS does not let the helper bring another application forward
 // As osascript it runs the helper source it is given, unchanged, against that Chrome. Everything
 // Chrome is asked goes to `<dir>/chrome.log`, one JSON object a line. `<dir>/chrome.windows` holds
@@ -57,11 +59,17 @@ const refuse = number => Object.assign(new Error('refused'), { errorNumber: numb
 const pages = new Map();  // tab id -> the document it shows, with its own script world
 let asked = 0;
 
-function world(url) {
+// Whether Chrome shows the page of a tab.
+const shown = tab => {
+  const how = live().hidden, rows = windows(), row = rows.find(item => item.tab === String(tab));
+  return !how || (how === 'covered' && !!row && rows[0].id === row.id);
+};
+function world(url, tab) {
   const page = { url, waiting: [], next: null };
   // A move the page's own script makes begins like one Chrome is asked for.
   const replace = target => { note({ op: 'replace', url: target }); page.next = { url: target, wait: live().startAfter || 0, left: live().commitAfter || 0 }; };
-  page.context = vm.createContext({ location: { href: url, protocol: new URL(url).protocol, replace }, document: { readyState: 'complete' } });
+  page.context = vm.createContext({ location: { href: url, protocol: new URL(url).protocol, replace },
+    document: { readyState: 'complete', get visibilityState() { return shown(tab) ? 'visible' : 'hidden'; } } });
   return page;
 }
 function tabObject(windowId, tabId) {
@@ -74,7 +82,7 @@ function tabObject(windowId, tabId) {
   const shut = () => keep(windows().filter(item => item.tab !== String(tabId)));
   const page = () => {
     const found = row();
-    if (!pages.has(found.tab)) pages.set(found.tab, world(found.url));
+    if (!pages.has(found.tab)) pages.set(found.tab, world(found.url, found.tab));
     return pages.get(found.tab);
   };
   return {
@@ -90,7 +98,7 @@ function tabObject(windowId, tabId) {
       if (!shown.next || shown.next.wait > 0 || shown.next.left-- > 0) return shown;
       const { url } = shown.next;
       keep(windows().map(item => item.tab === String(tabId) ? { ...item, url } : item));
-      pages.set(String(tabId), world(url));
+      pages.set(String(tabId), world(url, tabId));
       note({ op: 'commit', url });
       return pages.get(String(tabId));
     },

@@ -464,6 +464,8 @@ function chromeHelper() {
     } catch { return null; }
   };
   let owned = null;
+  // Puts a window on top of Chrome's own, unless it is in the Dock.
+  const top = id => { try { const window = chrome.windows.byId(id); if (!window.minimized()) window.index = 1; } catch {} };
   const act = request => {
     // The windows that are open before the session asks for its own, the front one first.
     if (request.op === 'windows') return { ids: chrome.running() ? chrome.windows().map(window => String(window.id())) : [], app: working() };
@@ -486,7 +488,29 @@ function chromeHelper() {
     if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
     if (request.op === 'state') return { loading: tab(request).loading() === true };
     if (request.op === 'front') { const all = chrome.windows(); return { window: all.length ? String(all[0].id()) : null, app: working() }; }
-    if (request.op === 'raise') { try { const window = chrome.windows.byId(request.window); if (!window.minimized()) window.index = 1; } catch {} return {}; }
+    if (request.op === 'raise') { top(request.window); return {}; }
+    if (request.op === 'sight') {
+      // Chrome stops a page it shows nowhere. With another application in front, the session's
+      // window goes on top of Chrome's own, which takes nothing from that application. With
+      // Chrome in front it would take the keyboard: it stays, and one that was put on top goes
+      // back under the window it was put over.
+      const mine = String(request.window), all = chrome.windows(), first = all.length ? String(all[0].id()) : null;
+      const front = working(), away = typeof front === 'string' && front !== 'com.google.Chrome';
+      if (first === mine) {
+        if (away || request.under == null) return {};
+        top(request.under);
+        return { under: null };
+      }
+      if (!request.unseen || !away || chrome.windows.byId(request.window).minimized()) return { under: null };
+      chrome.windows.byId(request.window).index = 1;
+      return { moved: true, under: first };
+    }
+    // The window the session's was put over is on top again, unless its owner changed the order since.
+    if (request.op === 'settle') {
+      const all = chrome.windows();
+      if (all.length && String(all[0].id()) === String(request.window)) top(request.under);
+      return {};
+    }
     if (request.op === 'own') owned = { window: request.window, tab: request.tab };
     else if (request.op === 'goto') tab(request).url = request.url;
     else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
@@ -585,7 +609,7 @@ export class ChromeLink {
 
 // The same two operations as Page, carried out in the attached profile's tab.
 export class ChromePage {
-  constructor(link, where) { this.link = link; this.where = where; }
+  constructor(link, where) { this.link = link; this.where = where; this.under = null; }
   static async create(link, config, wait = 20000) {
     // LaunchServices hands the request to the Chrome that runs already, or starts it, so Chrome is
     // never a child of this process. The marked page tells the new window from the owner's own.
@@ -670,6 +694,26 @@ export class ChromePage {
     throw fail('browser_navigation_timeout');
   }
   async show() { await this.link.call('show', this.where); }
+  // Chrome stops a page it shows nowhere: one whose window is covered whole, is in the Dock or is
+  // on another desktop. Such a page takes no message and ends no answer until it shows again.
+  async unseen() { return await this.evaluate(() => document.visibilityState === 'hidden', null, 3000) === true; }
+  // Sees to it that the page shows, where that takes nothing from its owner, and says whether it
+  // does. `under` is the window this one was put over, which gets its place back.
+  async sight() {
+    const unseen = await this.unseen();
+    if (!unseen && this.under == null) return true;
+    const answer = await this.link.call('sight', { window: this.where.window, under: this.under, unseen });
+    if ('under' in answer) this.under = answer.under;
+    if (!unseen) return true;
+    if (!answer.moved) return false;
+    for (const until = Date.now() + 2000; Date.now() < until; await sleep(100)) if (!(await this.unseen())) return true;
+    return false;
+  }
+  async settle() {
+    const under = this.under;
+    this.under = null;
+    if (under != null) await this.link.call('settle', { window: this.where.window, under });
+  }
 }
 
 // These fixed functions execute inside the owned page. Arguments are JSON data;
@@ -1007,8 +1051,23 @@ export class BrowserDriver {
   async status() {
     if (this.closed) return this.details('browser_closed');
     if (this.busy) return this.details('browser_busy');
+    // A window that was put on top for a job that did not come goes back under.
+    try { await this.page.settle?.(); } catch (error) { return this.details(codeOf(error)); }
+    return this.look();
+  }
+  // The queue asks for this when a job waits and the session's window shows nowhere.
+  async sight() {
+    if (this.closed) return this.details('browser_closed');
+    if (this.busy) return this.details('browser_busy');
+    try { await this.page.sight?.(); } catch (error) { return this.details(codeOf(error)); }
+    return this.look();
+  }
+  // Before anything is typed, a window that shows nowhere ends the turn: nothing was sent.
+  async inSight() { if (this.page.sight && !(await this.page.sight())) throw fail('browser_window_hidden'); }
+  async look() {
     try {
       const facts = await this.facts();
+      if (await this.page.unseen?.()) return this.details('browser_window_hidden');
       if (this.config.provider === 'duetomation' && !this.config.channel &&
           !new URL(facts.href).pathname.startsWith('/duet/chan_')) return this.details('browser_channel_required');
       if (!facts.ready) return this.details('browser_page_not_ready');
@@ -1042,11 +1101,11 @@ export class BrowserDriver {
     try {
       const saved = this.receipts.get(id, prompt);
       if (saved) return { outcome: saved.phase === 'completed' ? 'completed' : 'uncertain', output: saved.phase === 'completed' ? saved.output : null, replay: true };
-      remaining();
+      remaining(); await this.inSight();
       if (this.config.provider === 'musemation') await this.page.navigate('https://muse.ai/thread/new');
       let facts;
       while (true) {
-        remaining(); facts = await this.facts();
+        remaining(); await this.inSight(); facts = await this.facts();
         if (facts.ready) break;
         await sleep(150);
       }
@@ -1069,7 +1128,7 @@ export class BrowserDriver {
       const filled = await this.page.evaluate(compose, { provider: this.config.provider, prompt });
       if (!filled?.ok) throw fail(filled?.code || 'browser_composer_changed');
       while (true) {
-        remaining(); await this.facts();
+        remaining(); await this.inSight(); await this.facts();
         if (await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: false })) break;
         await sleep(100);
       }
@@ -1078,7 +1137,7 @@ export class BrowserDriver {
         base = await this.duet();
         if (base.working !== false) throw fail(activityCode(base.working));
       }
-      remaining();
+      remaining(); await this.inSight();
       this.receipts.save(id, prompt, 'click_started');
       attempted = true;
       if (!(await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken }))) throw fail('browser_send_unconfirmed');
@@ -1087,17 +1146,20 @@ export class BrowserDriver {
       this.receipts.save(id, prompt, 'completed', output);
       return { outcome: 'completed', output };
     } catch (error) {
-      const code = codeOf(error);
+      let code = codeOf(error);
+      // A turn that ran out of time in a window that shows nowhere stopped there, not at the provider.
+      if (code === 'browser_turn_timeout' && !this.closed) { try { if (await this.page.unseen?.()) code = 'browser_window_hidden'; } catch {} }
       return { outcome: attempted ? 'uncertain' : ['login_required', 'quota_exhausted'].includes(code) ? code : 'failed', output: null, code };
     } finally {
       if (watchToken) { try { await this.page.evaluate(stopWatch, watchToken, 1000); } catch {} }
+      try { await this.page.settle?.(); } catch {}
       this.busy = false;
     }
   }
   async waitMuse(id, prompt, base, remaining, watchToken) {
     let acknowledged = false, last = '', stableAt = Date.now(), thread = null;
     while (true) {
-      remaining(); await this.facts();
+      remaining(); await this.page.sight?.(); await this.facts();
       const state = await this.page.evaluate(museSnapshot, watchToken);
       const current = new URL(state.href);
       if (current.hostname !== 'muse.ai' || !/^\/thread\/[A-Za-z0-9_-]+\/?$/.test(current.pathname)) throw fail('browser_thread_changed');
@@ -1123,7 +1185,7 @@ export class BrowserDriver {
     const prior = new Set(base.items.map(item => item.id));
     let acknowledged = null, last = '', stableAt = Date.now();
     while (true) {
-      remaining(); const state = await this.duet(false);
+      remaining(); await this.page.sight?.(); const state = await this.duet(false);
       const watch = await this.page.evaluate(readDuetWatch, watchToken);
       if (!watch?.armed || !watch.connected || watch.closed || watch.error) throw fail('browser_activity_disconnected');
       const fresh = state.items.filter(item => !prior.has(item.id));
@@ -1174,6 +1236,7 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
         if (!driver || initializing) throw fail('browser_not_started');
         if (request.op === 'status') emit(request.id, await driver.status());
         else if (request.op === 'show') emit(request.id, await driver.show(request.reason));
+        else if (request.op === 'sight') emit(request.id, await driver.sight());
         else if (request.op === 'ask') emit(request.id, await driver.ask(request.job_id, request.prompt, request.timeout));
         else throw fail('unknown_browser_operation');
       }

@@ -244,6 +244,9 @@ def session_states(sessions):
                     until = time.monotonic() + 8
                     while True:
                         code = bridge.status()["code"]
+                        if code == "browser_window_hidden":
+                            # The window opened behind its owner's. Chrome reads no page it does not show.
+                            code = bridge.sight()["code"]
                         # A page that still loads its app says nothing about the account yet.
                         if code != "browser_page_not_ready" or time.monotonic() >= until:
                             return code
@@ -290,6 +293,7 @@ def choose_session(account, attached):
         else:
             note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘",
                     "browser_human_check_required": "본인 확인 필요", "browser_page_not_ready": "화면 준비 안 됨",
+                    "browser_window_hidden": "창이 가려져 확인하지 못함",
                     "chrome_automation_denied": "Chrome 제어 허용 필요", "quota_exhausted": "사용량 한도"}.get(code, code)
             others.append((session, f"{browser} 프로필 사용  ·  {shown}  ·  {note}"))
     options = [*signed, (None, "전용 창에서 새로 로그인"), *others]
@@ -435,6 +439,8 @@ def sign_in(home, config, account, url, guided):
     try:
         while True:
             state = bridge.status()
+            if state["code"] == "browser_window_hidden":
+                state = bridge.sight()
             code = state["code"]
             if state.get("restart_required") or code in ("node_missing", "node_version_unsupported",
                     "browser_directory_refused", "browser_profile_refused", "browser_profile_busy",
@@ -461,6 +467,7 @@ def sign_in(home, config, account, url, guided):
                     "browser_human_check_required": "브라우저에 표시된 본인 확인을 마쳐 주세요.",
                     "browser_draft_present": "입력 중인 초안을 직접 정리해 주세요.",
                     "browser_page_not_ready": "입력창을 기다리고 있습니다. 로그인이 필요하면 열린 창에서 진행하세요.",
+                    "browser_window_hidden": SESSION_HELP["browser_window_hidden"],
                     "browser_rate_limited": "제공자가 요청을 잠시 제한했습니다. 곧 다시 확인합니다.",
                     "browser_activity_unavailable": "작업 상태를 읽지 못했습니다. 곧 다시 확인합니다.",
                     "chrome_scripting_off": SESSION_HELP["chrome_scripting_off"] + " 켜면 자동으로 이어집니다.",
@@ -478,7 +485,8 @@ def sign_in(home, config, account, url, guided):
 
 # Page states that wait for the owner to act in the tab.
 OWNER_ACTION = ("login_required", "browser_channel_required", "browser_channel_refused", "browser_channel_changed",
-                "browser_human_check_required", "browser_draft_present", "chrome_scripting_off")
+                "browser_human_check_required", "browser_draft_present", "chrome_scripting_off",
+                "browser_window_hidden")
 # What the owner does when an attached Aside or Chrome profile cannot be reached.
 SESSION_HELP = {
     "aside_missing": "Aside CLI를 찾을 수 없습니다. Aside를 설치하거나 전용 창 로그인을 선택하세요.",
@@ -491,6 +499,8 @@ SESSION_HELP = {
     "chrome_automation_denied": "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 이 터미널의 Google Chrome 제어를 허용하세요.",
     "chrome_scripting_off": "그 Chrome 프로필 창의 메뉴에서 보기 > 개발자 > 'Apple Events의 JavaScript 허용'을 켜세요.",
     "chrome_scripting_blocked": "관리 정책이 Chrome의 스크립트 실행을 막고 있습니다. 전용 창 로그인을 선택하세요.",
+    "browser_window_hidden": "Chrome은 화면 어디에도 보이지 않는 창의 페이지를 멈춥니다. 이 세션의 창이 일부라도 보이게 두세요. "
+                             "완전히 가려졌거나, Dock에 들어갔거나, 다른 데스크탑에 있으면 요청이 기다립니다.",
 }
 
 
@@ -648,7 +658,8 @@ def manage_accounts(home, config):
                 code = paused or table["paused"] or state.get("code") or status["code"]
                 code = {"duet_credit_source_unverified":"공유 플랜 미승인", "login_required":"로그인 필요",
                         "connector_requires_worker":"작업자 연결 대기", "ready":"준비됨", "manual":"일시정지",
-                        "browser_starting":"시작 중", "provider_busy":"처리 중"}.get(code, code)
+                        "browser_starting":"시작 중", "provider_busy":"처리 중",
+                        "browser_window_hidden":"창이 가려짐"}.get(code, code)
                 action = "상한 확인" if paused == "account_dispatch_cap" else "재개" if paused else "일시정지"
                 label = f"{row['account']}  {code}  5시간 {used}건  진행 {row['in_flight']}건  · {action}"
                 options.append((row, label))

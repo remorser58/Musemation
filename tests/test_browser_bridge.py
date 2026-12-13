@@ -195,6 +195,46 @@ class BrowserBridgeTests(unittest.TestCase):
         self.assertEqual(bridge.receipts.stat().st_mode & 0o777, 0o700)
 
     @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_a_chrome_window_that_shows_nowhere_is_put_in_sight_only_when_asked(self):
+        page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
+                              "challenge": False, "quota": False},
+                "museSnapshot": {"href": None, "generating": False, "approval": False}}
+        root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
+        theirs = {"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}
+        (root / "chrome.windows").write_text(json.dumps([theirs]))
+        bridge = self.chrome_attached(root)
+        order = lambda: [row["id"] for row in json.loads((root / "chrome.windows").read_text())]
+        state = bridge.status()
+        self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("browser_window_hidden", False, False))
+        self.assertEqual(order()[0], "77")
+        state = bridge.sight()
+        self.assertEqual((state["code"], state["ready"]), ("ready", True))
+        self.assertEqual(order()[1], "77")
+        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+        # No turn followed, and the next look puts the window back under its owner's.
+        self.assertEqual(bridge.status()["code"], "browser_window_hidden")
+        self.assertEqual(order()[0], "77")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_setup_reads_a_chrome_profile_whose_window_opened_behind_another(self):
+        import api_product
+        page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
+                              "challenge": False, "quota": False},
+                "museSnapshot": {"href": None, "generating": False, "approval": False}}
+        root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
+        theirs = [{"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}]
+        (root / "chrome.windows").write_text(json.dumps(theirs))
+        tools = {"command": str(root / "osascript"), "opener": str(root / "open")}
+        with patch("browser_bridge.chrome_tools", return_value=tools), \
+                patch("browser_bridge.chrome_root", return_value=root / "profiles"), \
+                patch.object(api_product, "MODEL", "musemation"):
+            states = api_product.session_states([("chrome", "Profile 7")])
+        self.assertEqual(states, {("chrome", "Profile 7"): "ready"})
+        # The look is over: its window is closed and the terminal never left the front.
+        self.assertEqual(json.loads((root / "chrome.windows").read_text()), theirs)
+        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
     def test_attached_chrome_profile_that_takes_no_scripts_names_the_cause_and_stays_open(self):
         root = self.chrome(scripting=False)
         state = self.chrome_attached(root).status()

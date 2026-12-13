@@ -72,6 +72,10 @@ class BrowserRunner:
             self._set({"ready": False, "code": "browser_profile_changed", "provider": self.provider})
             return False
         state = self.bridge.status()
+        if state.get("code") == "browser_window_hidden" and self.db.waiting(self.provider, self.route, self.account):
+            # A browser stops a page it shows nowhere. With a job to do, the window is put where it
+            # shows, when that takes nothing from its owner.
+            state = self.bridge.sight()
         if state.get("restart_required") and not self.stop.is_set() and not self.db.stop.is_set():
             quota, accounts = self.db.dispatch_status(self.provider)
             if not quota["paused"] and not accounts[self.account]["paused"]:

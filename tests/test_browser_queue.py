@@ -25,10 +25,17 @@ class FixtureBridge:
         self.on_ask = None
         self.result = ("completed", "local fixture 한국어")
         self.code = "ready"
+        self.sights, self.in_sight = 0, True
 
     def status(self):
-        return {"ready": not self.closed, "code": self.code, "provider": MODEL,
+        return {"ready": not self.closed and self.code == "ready", "code": self.code, "provider": MODEL,
                 "transport": "browser", "restart_required": self.closed}
+
+    def sight(self):
+        self.sights += 1
+        if self.in_sight:
+            self.code = "ready"
+        return self.status()
 
     def ask(self, job_id, prompt, timeout, cancel_event=None):
         self.calls.append((job_id, prompt, timeout))
@@ -164,6 +171,27 @@ class BrowserQueueTests(unittest.TestCase):
         self.assertFalse(self.runner.once())
         self.assertEqual(self.db.get(job["id"])["state"], "queued")
         self.assertEqual(self.bridge.calls, [])
+
+    def test_a_window_that_shows_nowhere_is_put_in_sight_only_for_a_job(self):
+        self.bridge.code = "browser_window_hidden"
+        self.assertFalse(self.runner.once())
+        self.assertEqual((self.bridge.sights, self.runner.status()["code"]), (0, "browser_window_hidden"))
+        job = self.submit()
+        # Where the window cannot be shown the job waits, untouched, and the status says why.
+        self.bridge.in_sight = False
+        self.assertFalse(self.runner.once())
+        self.assertEqual((self.bridge.sights, self.bridge.calls), (1, []))
+        self.assertEqual((self.db.get(job["id"])["state"], self.runner.status()["code"]), ("queued", "browser_window_hidden"))
+        self.bridge.in_sight = True
+        self.assertTrue(self.runner.once())
+        self.assertEqual((self.bridge.sights, len(self.bridge.calls)), (2, 1))
+        self.assertEqual(self.db.get(job["id"])["state"], "completed")
+        # A paused route has no job to hand out, so nothing moves.
+        self.bridge.code = "browser_window_hidden"
+        self.submit("held")
+        self.db.control(MODEL, True)
+        self.assertFalse(self.runner.once())
+        self.assertEqual(self.bridge.sights, 2)
 
     def test_named_account_is_rejected_and_connector_still_allows_it(self):
         named = self.open(accounts=(DEFAULT_ACCOUNT, "team"))

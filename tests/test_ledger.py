@@ -235,6 +235,26 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem,"workspace disabled"):
             self.submit(workspace="read")
 
+    def test_waiting_tells_what_offer_would_hand_out_and_reserves_nothing(self):
+        self.assertFalse(self.db.waiting(self.model))
+        job = self.submit()
+        self.assertTrue(self.db.waiting(self.model))
+        self.assertTrue(self.db.waiting(self.model))
+        self.assertEqual(self.db.get(job)["state"], "queued")
+        self.db.control(self.model, True)
+        self.assertFalse(self.db.waiting(self.model))
+        self.db.control(self.model, False)
+        uid, ticket = self.reserve()
+        # Its one account holds that job now, and the next waits behind it.
+        self.submit("two")
+        self.assertFalse(self.db.waiting(self.model))
+        self.db.accept(self.model, uid, ticket)
+        self.db.finish(self.model, uid, ticket, "completed", "done")
+        self.assertTrue(self.db.waiting(self.model))
+        with self.assertRaises(Problem) as refused:
+            self.db.waiting(self.model, "browser")
+        self.assertEqual(refused.exception.code, "inactive_transport")
+
     def test_get_refreshes_only_expired_offers(self):
         job = self.submit()
         self.reserve()
