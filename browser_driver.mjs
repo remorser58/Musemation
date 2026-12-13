@@ -164,8 +164,11 @@ export class CdpPipe {
   static launch(config, fixtureArgs = []) {
     // fixtureArgs is only used by imported offline tests. The stdin protocol
     // never accepts browser flags, a debug address, scripts or a target ID.
+    // Chromium stops the page of a window that another covers whole, and a turn there neither
+    // sends nor ends. The three switches after the first row ask it to keep such a page going.
     const args = ['--remote-debugging-pipe', '--user-data-dir=' + config.profile, '--no-first-run',
       '--no-default-browser-check', '--disable-dev-shm-usage', '--disable-background-networking',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       ...(config.headless ? ['--headless=new'] : []), ...fixtureArgs, 'about:blank'];
     return new CdpPipe(spawn(config.chromium, args, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }));
   }
