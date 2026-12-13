@@ -242,7 +242,8 @@ export function pageFacts(provider) {
   const first = selectors => selectors.flatMap(s => [...document.querySelectorAll(s)]).find(visible);
   const duet = provider === 'duetomation';
   const composer = first(duet ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
-  const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']);
+  const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']) ||
+    (provider === 'musemation' && !!first(['input[autocomplete~="username"][inputmode="email"]']));
   const challenge = /just a moment|attention required/i.test(document.title) || !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
   const notices = [...document.querySelectorAll('[role="alert"]')].filter(visible)
     .filter(el => !el.closest('[class*="bubble"], [data-message-id]')).map(el => el.innerText || '').join('\n').slice(0, 1000);

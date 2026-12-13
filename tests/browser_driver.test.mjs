@@ -307,6 +307,24 @@ function pageContext(fetcher) {
 }
 function inPage(context, fn, args) { return vm.runInContext('(' + fn.toString() + ')(' + JSON.stringify(args) + ')', context); }
 
+test('Muse status distinguishes a visible username webauthn login from a loading page', async t => {
+  const config = fixture(t);
+  const username = { offsetWidth: 240, getClientRects: () => [] };
+  const inputs = new Map([['input[autocomplete~="username"][inputmode="email"]', [username]]]);
+  const context = vm.createContext({ location: { href: config.url }, document: {
+    title: 'Muse', readyState: 'complete', querySelector: () => null,
+    querySelectorAll: selector => inputs.get(selector) || [],
+  } });
+  const page = { evaluate: (fn, args) => inPage(context, fn, args) };
+  const driver = new BrowserDriver(config, { page });
+  assert.equal((await driver.status()).code, 'login_required');
+  assert.equal(inPage(context, pageFacts, 'duetomation').login, false);
+  username.offsetWidth = 0;
+  assert.equal((await driver.status()).code, 'browser_page_not_ready');
+  inputs.set('textarea', [{ offsetWidth: 300 }]);
+  assert.equal((await driver.status()).code, 'ready');
+});
+
 test('Duet onboarding discovers the selected owner channel without sending or changing the active binding', async t => {
   const { driver, page } = fakeDriver(t, 'duetomation');
   driver.config.channel = null;
@@ -430,6 +448,10 @@ test('native Chromium CDP pipe verifies real DOM input, one click and preinstall
       assert.equal(fs.existsSync(path.dirname(config.profile)), false);
     });
     const page = await Page.create(pipe);
+    const signedOut = '<!doctype html><form><input autocomplete="username webauthn" inputmode="email"></form>';
+    await page.navigate('data:text/html;charset=utf-8,' + encodeURIComponent(signedOut));
+    assert.equal((await page.evaluate(pageFacts, 'musemation')).login, true);
+    assert.equal((await page.evaluate(pageFacts, 'duetomation')).login, false);
     const html = '<!doctype html><title>Offline fixture</title><textarea></textarea><button aria-label="Send">Send</button>' +
       '<script>document.querySelector("button").onclick=()=>{const input=document.querySelector("textarea");' +
       'const user=document.createElement("div");user.className="hatch-chat-groupable-bubble chat-user-bubble";' +
