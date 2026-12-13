@@ -551,8 +551,8 @@ function fakeAside(t, script) {
   const command = path.join(folder, 'aside');
   fs.copyFileSync(new URL('./fake_aside.cjs', import.meta.url), command); fs.chmodSync(command, 0o700);
   fs.writeFileSync(command + '.json', JSON.stringify(script));
-  return { command, asked: () => fs.readFileSync(command + '.log', 'utf8').trim().split('\n')
-    .map(line => JSON.parse(line)).filter(row => row.op !== 'exit') };
+  const noted = () => { try { return fs.readFileSync(command + '.log', 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
+  return { folder, command, noted, asked: () => noted().filter(row => row.op !== 'exit') };
 }
 function attached(t, script) {
   const { receipts, url } = fixture(t), aside = fakeAside(t, script);
@@ -575,13 +575,45 @@ test('the driver works one tab of an attached Aside profile and closes it on the
   await driver.start();
   const status = await driver.status();
   assert.deepEqual([status.code, status.ready, status.restart_required], ['ready', true, false]);
+  // Aside keeps the tab out of its owner's sight until it is handed over, with the reason.
+  await driver.show('Sign in here.');
   await driver.show();
   await driver.close();
   const asked = aside.asked();
   assert.deepEqual(asked.filter(row => row.op !== 'evaluate'), [{ op: 'session', profile: ASIDE },
-    { op: 'openTab', url: 'https://muse.ai/thread/new' }, { op: 'show' }, { op: 'closeTab' }]);
+    { op: 'openTab', url: 'https://muse.ai/thread/new' }, { op: 'handOff', reason: 'Sign in here.' },
+    { op: 'handOff', reason: 'Muse2api needs you in this tab.' }, { op: 'closeTab' }]);
   assert.deepEqual(asked.filter(row => row.op === 'evaluate').map(row => [row.fn, row.arg]),
     [['pageFacts', 'musemation'], ['museSnapshot', null]]);
+});
+
+test('an Aside that cannot hand a tab over still has the tab brought forward', async t => {
+  const { aside, config } = attached(t, { profiles: signedIn, page: musePage, handOff: false });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  await driver.show('Sign in here.');
+  await driver.close();
+  assert.deepEqual(aside.asked().map(row => row.op), ['session', 'openTab', 'show', 'closeTab']);
+});
+
+test('the Aside tab goes with the session, even when the driver is killed outright', async t => {
+  const { aside, config } = attached(t, { profiles: signedIn, page: musePage });
+  const driver = spawn(process.execPath, [fileURLToPath(new URL('../browser_driver.mjs', import.meta.url))],
+    { stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => driver.kill('SIGKILL'));
+  const lines = readline.createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+  const ask = async request => { driver.stdin.write(JSON.stringify(request) + '\n'); return JSON.parse((await lines.next()).value); };
+  assert.deepEqual((await ask({ id: 1, op: 'start', provider: config.provider, receipts: config.receipts, url: config.url,
+    aside: config.aside })).result, { started: true, provider: 'musemation' });
+  assert.equal((await ask({ id: 2, op: 'status' })).result.code, 'ready');
+  const gone = new Promise(resolve => driver.once('exit', resolve));
+  const left = written(aside.folder, () => aside.noted().at(-1)?.op === 'exit');
+  driver.kill('SIGKILL');
+  await gone;
+  assert.equal(await left, true);
+  // Aside was asked to close the tab before it was let go.
+  assert.deepEqual(aside.noted().slice(-2).map(row => row.op), ['closeTab', 'exit']);
 });
 
 test('an attached profile that is closed, unknown or without its CLI fails the start with a cause', async t => {
@@ -666,7 +698,17 @@ test('a prompt reaches the attached tab as data, whatever characters it carries'
 const CHROME = 'Profile 7';
 // osascript and open as scripted executables in a private directory, with the Chrome they reach.
 // asked() is what that Chrome was asked. set() changes how it behaves from then on.
-function fakeChrome(t, script) {
+// Resolves once `seen()` holds for a folder another process writes into, or after `ms`.
+function written(folder, seen, ms = 5000) {
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); watcher.close(); resolve(seen()); };
+    const watcher = fs.watch(folder, () => { if (seen()) done(); });
+    const timer = setTimeout(done, ms);
+    if (seen()) done();
+  });
+}
+
+function fakeChrome(t, script, open = []) {
   const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-chrome-'));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   for (const name of ['osascript', 'open']) {
@@ -676,13 +718,17 @@ function fakeChrome(t, script) {
   const set = value => fs.writeFileSync(path.join(folder, 'chrome.json'), JSON.stringify(value));
   const text = name => { try { return fs.readFileSync(path.join(folder, name), 'utf8'); } catch { return ''; } };
   set(script);
-  return { command: path.join(folder, 'osascript'), opener: path.join(folder, 'open'), set,
-    asked: () => text('chrome.log').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
-      .filter(row => !['session', 'exit'].includes(row.op)),
+  fs.writeFileSync(path.join(folder, 'chrome.windows'), JSON.stringify(open));
+  const noted = () => text('chrome.log').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  return { folder, command: path.join(folder, 'osascript'), opener: path.join(folder, 'open'), set,
+    asked: () => noted().filter(row => !['session', 'exit', 'look'].includes(row.op)),
+    // The tabs whose address Chrome was asked for.
+    looked: () => [...new Set(noted().filter(row => row.op === 'look').map(row => row.tab))],
+    front: () => text('chrome.front'),
     windows: () => JSON.parse(text('chrome.windows') || '[]') };
 }
-function chromeSession(t, script) {
-  const { receipts, url } = fixture(t), chrome = fakeChrome(t, script);
+function chromeSession(t, script, open = []) {
+  const { receipts, url } = fixture(t), chrome = fakeChrome(t, script, open);
   return { chrome, config: canonicalConfig({ provider: 'musemation', receipts, url,
     chrome: { profile: CHROME, command: chrome.command, opener: chrome.opener } }) };
 }
@@ -705,6 +751,7 @@ test('the driver works a window of its own in an attached Chrome profile and clo
   t.after(() => driver.close());
   await driver.start();
   assert.equal(chrome.windows().length, 1);
+  const mine = chrome.windows()[0].id;
   const status = await driver.status();
   assert.deepEqual([status.code, status.ready, status.restart_required], ['ready', true, false]);
   await driver.show();
@@ -715,10 +762,44 @@ test('the driver works a window of its own in an attached Chrome profile and clo
   assert.match(opened.args[7], /^data:text\/plain,2api-[0-9a-f-]{36}$/);
   const url = 'https://muse.ai/thread/new';
   assert.deepEqual(asked.filter(row => row.op !== 'evaluate'),
-    [{ op: 'goto', url }, { op: 'commit', url }, { op: 'front' }, { op: 'activate' }, { op: 'close' }]);
+    [{ op: 'replace', url }, { op: 'commit', url }, { op: 'front', window: mine }, { op: 'activate' }, { op: 'close' }]);
   assert.deepEqual(asked.filter(row => row.op === 'evaluate').map(row => [row.fn, row.arg]),
     [['pageFacts', 'musemation'], ['museSnapshot', null]]);
   assert.deepEqual(chrome.windows(), []);
+});
+
+test("the session looks at no tab of its owner's windows, and gives the front back to what had it", async t => {
+  const theirs = [{ id: '77', tab: '1077', url: 'https://mail.example/inbox' }, { id: '77', tab: '1078', url: 'https://bank.example/' },
+    { id: '78', tab: '1079', url: 'https://notes.example/' }];
+  const { chrome, config } = chromeSession(t, { page: musePage, front: 'com.apple.Terminal' }, theirs);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const mine = chrome.windows().find(row => !['77', '78'].includes(row.id));
+  // Only the address of its own tab was ever asked for.
+  assert.deepEqual(chrome.looked(), [mine.tab]);
+  // The new window had taken the front, and Chrome with it. Before the session goes anywhere,
+  // window 77 is the front window again and the terminal is the application in front.
+  assert.deepEqual(chrome.asked().slice(0, 4).map(row => [row.op, row.window ?? row.app ?? row.url ?? null]),
+    [['open', null], ['front', '77'], ['forward', 'com.apple.Terminal'], ['replace', 'https://muse.ai/thread/new']]);
+  // The page's own script made the move. An address given to Chrome would bring the window forward again.
+  assert.equal(chrome.asked().some(row => ['goto', 'activate'].includes(row.op)), false);
+  assert.deepEqual(chrome.windows().map(row => row.tab), ['1077', '1078', mine.tab, '1079']);
+  assert.equal(chrome.front(), 'com.apple.Terminal');
+  assert.equal((await driver.status()).code, 'ready');
+  await driver.close();
+  assert.deepEqual(chrome.windows(), theirs);
+});
+
+test('where the helper may not bring an application forward, the system is asked to', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, front: 'com.apple.Terminal', activation: false });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  assert.deepEqual(chrome.asked().filter(row => row.op === 'forward').map(row => [row.by, row.app]),
+    [['helper', 'com.apple.Terminal'], ['open', 'com.apple.Terminal']]);
+  assert.equal(chrome.front(), 'com.apple.Terminal');
+  await driver.close();
 });
 
 test('a move in the Chrome tab is over only when the new document is there', async t => {
@@ -730,8 +811,8 @@ test('a move in the Chrome tab is over only when the new document is there', asy
   // a new document tells the move from the old page.
   chrome.set({ page: musePage, startAfter: 2, commitAfter: 3 });
   await driver.page.navigate('https://muse.ai/thread/new');
-  assert.deepEqual(chrome.asked().filter(row => ['goto', 'commit'].includes(row.op)).map(row => row.op),
-    ['goto', 'commit', 'goto', 'commit']);
+  assert.deepEqual(chrome.asked().filter(row => ['goto', 'replace', 'commit'].includes(row.op)).map(row => row.op),
+    ['replace', 'commit', 'replace', 'commit']);
   await driver.close();
 });
 
@@ -784,6 +865,8 @@ test('a Chrome profile that takes no scripts keeps its window and says so until 
   await driver.start();
   const off = await driver.status();
   assert.deepEqual([off.code, off.ready, off.restart_required, chrome.windows().length], ['chrome_scripting_off', false, false, 1]);
+  // With no script to make the move, Chrome itself was given the address.
+  assert.deepEqual(chrome.asked().filter(row => ['goto', 'replace'].includes(row.op)).map(row => row.op), ['goto']);
   chrome.set({ page: musePage });
   assert.equal((await driver.status()).code, 'ready');
   await driver.close();
@@ -847,10 +930,10 @@ test('the Chrome window goes with the session, even when the driver is killed ou
   assert.equal(chrome.windows().length, 1);
   assert.equal((await ask({ id: 2, op: 'status' })).result.code, 'ready');
   const gone = new Promise(resolve => driver.once('exit', resolve));
+  const closed = written(chrome.folder, () => chrome.windows().length === 0);
   driver.kill('SIGKILL');
   await gone;
-  for (const until = Date.now() + 5000; chrome.windows().length && Date.now() < until;) await pause(20);
-  assert.deepEqual(chrome.windows(), []);
+  assert.equal(await closed, true);
   assert.equal(chrome.asked().at(-1).op, 'close');
 });
 

@@ -4,6 +4,7 @@
 //   profiles      what `aside host profiles --json` lists: [{ profileId, label, connected }]
 //   page          what the tab answers each fixed page function, by function name
 //   dropTabAfter  the owner closes the tab after this many page functions
+//   handOff       false: an Aside that cannot hand a tab over to its owner
 // Everything it is asked goes to `<dir>/aside.log`, one JSON object a line.
 'use strict';
 const fs = require('node:fs');
@@ -53,6 +54,10 @@ const context = vm.createContext({
   openTab: async url => openTab(url),
   closeTab: async tab => { open = open.filter(item => item !== tab); note({ op: 'closeTab' }); },
   listBrowserTabs: async () => open.map(tab => ({ targetId: tab.targetId, url: tab.url })),
+  ...(script.handOff === false ? {} : { handOff: async (tab, options) => {
+    note({ op: 'handOff', reason: options && options.reason });
+    return { shown: 'tab-strip', notified: true };
+  } }),
 });
 
 async function repl(code) {

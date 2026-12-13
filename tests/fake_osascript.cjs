@@ -13,8 +13,11 @@
 //   commitAfter   once begun, it takes this many later steps (scripts or such questions) to arrive
 //   hang          true: the next script never answers (the setting is taken back as it is used)
 //   dropTabAfter  the owner closes the tab after this many page functions
+//   front         the application its owner works in when the session starts (default: Chrome itself)
+//   activation    false: macOS does not let the helper bring another application forward
 // As osascript it runs the helper source it is given, unchanged, against that Chrome. Everything
-// Chrome is asked goes to `<dir>/chrome.log`, one JSON object a line.
+// Chrome is asked goes to `<dir>/chrome.log`, one JSON object a line. `<dir>/chrome.windows` holds
+// the open tabs as [{ id, tab, url }], a window's tabs sharing its id, the front window first.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -26,14 +29,25 @@ const live = () => JSON.parse(fs.readFileSync(file('chrome.json'), 'utf8'));
 const note = entry => fs.appendFileSync(file('chrome.log'), JSON.stringify(entry) + '\n');
 const windows = () => { try { return JSON.parse(fs.readFileSync(file('chrome.windows'), 'utf8')); } catch { return []; } };
 const keep = rows => fs.writeFileSync(file('chrome.windows'), JSON.stringify(rows));
+// The application in front, by bundle ID.
+const front = () => { try { return fs.readFileSync(file('chrome.front'), 'utf8'); } catch { return live().front || 'com.google.Chrome'; } };
+const forward = app => fs.writeFileSync(file('chrome.front'), app);
 const args = process.argv.slice(2);
 
+if (path.basename(process.argv[1]) === 'open' && args.length === 2 && args[0] === '-b') {
+  note({ op: 'forward', by: 'open', app: args[1] });
+  forward(args[1]);
+  process.exit(0);
+}
 if (path.basename(process.argv[1]) === 'open') {
   note({ op: 'open', args });
   if (live().openFails) process.exit(1);
+  forward(front());  // what was in front is on record before Chrome comes forward
   if (live().window !== false) {
+    forward('com.google.Chrome');  // a new window brings Chrome itself to the front
     const rows = windows(), number = 500 + rows.length + 1;
-    keep([...rows, { id: String(number), tab: String(number + 1000), url: args.at(-1) }]);
+    // A new window takes the front.
+    keep([{ id: String(number), tab: String(number + 1000), url: args.at(-1) }, ...rows]);
   }
   process.exit(0);
 }
@@ -44,8 +58,11 @@ const pages = new Map();  // tab id -> the document it shows, with its own scrip
 let asked = 0;
 
 function world(url) {
-  return { url, waiting: [], next: null, context: vm.createContext({
-    location: { href: url, protocol: new URL(url).protocol }, document: { readyState: 'complete' } }) };
+  const page = { url, waiting: [], next: null };
+  // A move the page's own script makes begins like one Chrome is asked for.
+  const replace = target => { note({ op: 'replace', url: target }); page.next = { url: target, wait: live().startAfter || 0, left: live().commitAfter || 0 }; };
+  page.context = vm.createContext({ location: { href: url, protocol: new URL(url).protocol, replace }, document: { readyState: 'complete' } });
+  return page;
 }
 function tabObject(windowId, tabId) {
   const row = () => {
@@ -62,7 +79,7 @@ function tabObject(windowId, tabId) {
   };
   return {
     id: () => row().tab,
-    get url() { return () => row().url; },
+    get url() { return () => { note({ op: 'look', tab: String(tabId) }); return row().url; }; },
     set url(value) {
       note({ op: 'goto', url: value });
       page().next = { url: value, wait: live().startAfter || 0, left: live().commitAfter || 0 };
@@ -112,14 +129,18 @@ function tabObject(windowId, tabId) {
   };
 }
 function windowObject(id) {
-  const tabs = () => windows().filter(item => item.id === String(id)).map(item => tabObject(id, item.tab));
+  const mine = () => { const rows = windows().filter(item => item.id === String(id)); if (!rows.length) throw refuse(-1728); return rows; };
+  const tabs = () => mine().map(item => tabObject(id, item.tab));
   tabs.byId = tab => tabObject(id, tab);
-  return { id: () => String(id), tabs,
-    set index(value) { if (!windows().some(item => item.id === String(id))) throw refuse(-1728); note({ op: 'front' }); } };
+  return { id: () => String(id), tabs, minimized: () => mine() && false,
+    set index(value) {
+      note({ op: 'front', window: String(id) });
+      keep([...mine(), ...windows().filter(item => item.id !== String(id))]);
+    } };
 }
 function Application(id) {
   if (id !== 'com.google.Chrome') throw new Error('unknown application');
-  const all = () => { if (live().denied) throw refuse(-1743); return windows().map(item => windowObject(item.id)); };
+  const all = () => { if (live().denied) throw refuse(-1743); return [...new Set(windows().map(item => item.id))].map(windowObject); };
   all.byId = windowObject;
   return { running: () => live().running !== false, windows: all, activate: () => note({ op: 'activate' }) };
 }
@@ -147,6 +168,11 @@ $.NSFileHandle = {
   fileHandleWithStandardOutput: { writeData: data => fs.writeSync(1, data.bytes) },
 };
 $.NSString = { alloc: { initWithDataEncoding: data => ({ js: data.bytes.toString('latin1') }) } };
+$.NSRunLoop = { currentRunLoop: { runUntilDate() {} } };
+$.NSDate = { dateWithTimeIntervalSinceNow: seconds => seconds };
+$.NSWorkspace = { sharedWorkspace: { get frontmostApplication() { return { bundleIdentifier: { js: front() } }; } } };
+$.NSRunningApplication = { runningApplicationsWithBundleIdentifier: app => ({ count: '1', objectAtIndex: () => ({
+  activateWithOptions: () => { note({ op: 'forward', by: 'helper', app }); if (live().activation !== false) forward(app); } }) }) };
 
 note({ op: 'session' });
 vm.runInContext(args[3] + '\nrun();', vm.createContext({ ObjC: { import() {} }, $, Application }));

@@ -356,13 +356,13 @@ class BrowserBridge:
 
     start = status
 
-    def show(self):
-        """Bring the tab of an attached profile forward for its owner. Never sends anything.
+    def show(self, reason=""):
+        """Show the tab of an attached profile to its owner, with `reason` as the note. Never sends anything.
 
-        True when the tab came forward. A session that is gone reports that through status().
+        True when the tab was shown. A session that is gone reports that through status().
         """
         try:
-            self._rpc("show", {}, 10)
+            self._rpc("show", {"reason": reason if isinstance(reason, str) else ""}, 15)
         except BrowserError:
             return False
         return True

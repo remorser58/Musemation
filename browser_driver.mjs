@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const FRAME = 1024 * 1024;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -260,9 +260,10 @@ export class Page {
 }
 
 // A helper process that answers each JSON line it is given with one JSON line of the same id.
+// `input` is where the lines go, when that is not the input of the process that was started.
 class LineLink {
-  constructor(child) {
-    this.child = child; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false;
+  constructor(child, input = child.stdin) {
+    this.child = child; this.input = input; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false; this.ended = false;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       this.buffer += chunk;
@@ -277,10 +278,11 @@ class LineLink {
         waiting.resolve(data);
       }
     });
-    child.once('error', () => this.disconnect());
-    child.once('exit', () => this.disconnect());
-    child.stdin.on('error', () => this.disconnect());
-    child.stdout.once('end', () => this.disconnect());
+    // The far end of the pipes may outlive the process that was started here, so the end of the
+    // output, not the exit of that process, is the end of the link.
+    child.once('error', () => { this.ended = true; this.disconnect(); });
+    input.on('error', () => this.disconnect());
+    child.stdout.once('end', () => { this.ended = true; this.disconnect(); });
   }
   // Sends the line `message` makes of a fresh id and gives the line that answers it.
   send(message, ms) {
@@ -289,7 +291,7 @@ class LineLink {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(message(id) + '\n', error => {
+      this.input.write(message(id) + '\n', error => {
         if (error) this.disconnect();
       });
     });
@@ -300,39 +302,81 @@ class LineLink {
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
     this.pending.clear();
   }
-  // Ends the helper's input and waits for it to go. A helper that stays is stopped.
-  async leave() {
+  // Ends the helper's input and waits, for `ms`, until its output ends. A helper that stays is stopped.
+  async leave(ms = 1000) {
     this.disconnect();
     const child = this.child;
-    const exited = () => child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
-    const waitExit = ms => new Promise(resolve => {
-      if (exited()) return resolve(true);
-      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(exited()); };
-      const timer = setTimeout(done, ms);
-      child.once('exit', done);
+    const waitEnd = wait => new Promise(resolve => {
+      if (this.ended) return resolve(true);
+      const done = () => { clearTimeout(timer); child.stdout.removeListener('end', done); resolve(this.ended); };
+      const timer = setTimeout(done, wait);
+      child.stdout.once('end', done);
     });
-    child.stdin.destroy();
-    if (!(await waitExit(1000))) {
+    this.input.destroy();
+    if (!(await waitEnd(ms))) {
       child.kill('SIGTERM');
-      if (!(await waitExit(500))) { child.kill('SIGKILL'); await waitExit(500); }
+      if (!(await waitEnd(500))) { child.kill('SIGKILL'); await waitEnd(500); }
     }
     child.stdout.destroy();
   }
 }
 
+// Stands between the driver and `aside mcp` and outlives the driver. Aside stops at the first
+// signal and leaves its tab open when it goes, so a stop that reaches every process of the
+// product at once would leave the tab in its owner's browser. This process is therefore started
+// outside the product's process tree. When its input ends, however the driver went, it has Aside
+// close the session's tab and only then lets Aside go. It ends within seconds of that.
+function asideRelay(command, profile, title) {
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {});
+  const aside = spawn(command, ['mcp', '--profile', profile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const leave = () => process.exit(0);
+  let closing = false, tail = '';
+  aside.once('error', leave);
+  aside.stdin.on('error', () => {});
+  process.stdout.on('error', () => {});  // the driver is gone and nobody reads the answers
+  aside.stdout.setEncoding('utf8');
+  aside.stdout.on('data', chunk => {
+    if (!closing) return void process.stdout.write(chunk);
+    tail += chunk;
+    for (let end; (end = tail.indexOf('\n')) !== -1;) {
+      const line = tail.slice(0, end); tail = tail.slice(end + 1);
+      try { if (JSON.parse(line).id === '2api-close') aside.stdin.end(); } catch {}
+    }
+  });
+  aside.stdout.once('end', leave);
+  process.stdin.on('data', chunk => { aside.stdin.write(chunk); });
+  const close = () => {
+    if (closing) return;
+    closing = true;
+    aside.stdin.write(wire({ jsonrpc: '2.0', id: '2api-close', method: 'tools/call', params: { name: 'repl', arguments: {
+      code: 'if (typeof twoapiTab !== "undefined") await closeTab(twoapiTab);', agent: 'other', title } } }) + '\n');
+    // An Aside that does not answer is let go all the same.
+    setTimeout(() => aside.stdin.end(), 5000);
+    setTimeout(() => { aside.kill('SIGKILL'); leave(); }, 8000);
+  };
+  // The driver's end of the pipe is gone, whether it was closed or broke.
+  process.stdin.once('end', close);
+  process.stdin.once('error', close);
+}
+
 // An Aside Browser profile its owner already signed in to, reached through Aside's own MCP
-// server. The driver opens one background tab there and runs the same fixed page functions in
-// it. It reads no other tab, cookie or saved password, and Aside closes the tab when this
-// process ends.
+// server. The driver opens one tab there, which Aside keeps out of its owner's tab strip, and
+// runs the same fixed page functions in it. It takes nothing from any other tab and no cookie or
+// saved password. The tab is closed when the session ends.
 export class AsideLink extends LineLink {
-  constructor(child, title) { super(child); this.title = title; }
+  constructor(child, title) { super(child, child.stdio[3]); this.title = title; }
   static async open(config) {
-    const link = new AsideLink(spawn(config.aside.command, ['mcp', '--profile', config.aside.profile],
-      { stdio: ['pipe', 'pipe', 'ignore'] }), config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api');
+    const title = config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api';
+    // `&` leaves the relay to the system once this shell is gone, so it is no descendant of the
+    // product. Its input is a pipe of its own, on fd 3: Node closes the input of a process it
+    // started as soon as that process, here the shell, is gone.
+    const link = new AsideLink(spawn('/bin/sh', ['-c', '"$@" <&3 3<&- &', 'sh', process.execPath,
+      fileURLToPath(import.meta.url), '--aside-relay', config.aside.command, config.aside.profile, title],
+    { stdio: ['ignore', 'pipe', 'ignore', 'pipe'], detached: true }), title);
     try {
       await link.call('initialize', { protocolVersion: '2025-06-18', capabilities: {},
         clientInfo: { name: '2api-browser', version: '1' } }, 15000);
-      link.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      link.input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     } catch { await link.close(); throw fail('aside_unavailable'); }
     return link;
   }
@@ -359,11 +403,8 @@ export class AsideLink extends LineLink {
       'catch (error) { console.log(' + mark + ' + JSON.stringify({ ok: false })); }', ms);
     try { return JSON.parse(answer); } catch { return { ok: false }; }
   }
-  // Aside also closes the tabs of an MCP session when its process ends.
-  async close() {
-    if (!this.dead) { try { await this.run('if (typeof twoapiTab !== "undefined") await closeTab(twoapiTab); return true;', 2000); } catch {} }
-    await this.leave();
-  }
+  // The relay closes the tab when this end of its input goes, and then ends itself.
+  async close() { await this.leave(7000); }
 }
 
 // The same two operations as Page, carried out in the attached profile's tab.
@@ -399,29 +440,53 @@ export class AsidePage {
     }
     throw fail('browser_navigation_timeout');
   }
-  async show() { await this.link.run('await twoapiTab.bringToFront(); return true;', 5000); }
+  // Aside shows a session's tab to its owner only when the tab is handed over, with a note of why.
+  async show(reason) {
+    await this.link.run('if (typeof handOff === "function") await handOff(twoapiTab, { reason: ' + wire(reason) + ' }); ' +
+      'else await twoapiTab.bringToFront(); return true;', 10000);
+  }
 }
 
 // What the driver has osascript run to reach Google Chrome on macOS: one JSON line in, one out,
-// ASCII only. It touches the one tab it is told about and nothing else of the browser.
+// ASCII only. It works the one tab of the session. To find that tab it looks at the address of
+// windows that opened after the session asked for its own, and at no other tab's.
 function chromeHelper() {
   const chrome = Application('com.google.Chrome');
   const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
   const tab = request => chrome.windows.byId(request.window).tabs.byId(request.tab);
   const gone = () => Object.assign(new Error('gone'), { errorNumber: -1728 });
+  // The application its owner is working in, by bundle ID. Asking takes no permission. The run
+  // loop keeps that answer current, and nothing else in this program ever runs it.
+  const working = () => {
+    try {
+      $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.01));
+      return $.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js;
+    } catch { return null; }
+  };
   let owned = null;
   const act = request => {
+    // The windows that are open before the session asks for its own, the front one first.
+    if (request.op === 'windows') return { ids: chrome.running() ? chrome.windows().map(window => String(window.id())) : [], app: working() };
     if (request.op === 'find') {
       if (!chrome.running()) return {};
-      for (const window of chrome.windows()) for (const item of window.tabs()) {
-        if (String(item.url()).endsWith(request.marker)) return owned = { window: window.id(), tab: item.id() };
+      for (const window of chrome.windows()) {
+        if (request.before.includes(String(window.id()))) continue;
+        const tabs = window.tabs();
+        if (tabs.length === 1 && String(tabs[0].url()).endsWith(request.marker)) return owned = { window: window.id(), tab: tabs[0].id() };
       }
+      return {};
+    }
+    if (request.op === 'activate') {
+      const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(request.app);
+      if (Number(apps.count) > 0) apps.objectAtIndex(0).activateWithOptions(2);
       return {};
     }
     // An event to a Chrome that has quit would start it again.
     if (!chrome.running()) throw gone();
     if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
     if (request.op === 'state') return { loading: tab(request).loading() === true };
+    if (request.op === 'front') { const all = chrome.windows(); return { window: all.length ? String(all[0].id()) : null, app: working() }; }
+    if (request.op === 'raise') { try { const window = chrome.windows.byId(request.window); if (!window.minimized()) window.index = 1; } catch {} return {}; }
     if (request.op === 'own') owned = { window: request.window, tab: request.tab };
     else if (request.op === 'goto') tab(request).url = request.url;
     else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
@@ -476,7 +541,7 @@ export function chromePoll(slot) {
 // A Google Chrome profile its owner already signed in to, on macOS. The driver has Chrome open
 // one window of its own in that profile and runs the same fixed page functions in its tab through
 // Apple Events, which the owner allows per profile (View > Developer > Allow JavaScript from
-// Apple Events). It reads no other tab, cookie or saved password.
+// Apple Events). It takes nothing from any other tab and no cookie or saved password.
 export class ChromeLink {
   // How long a helper may take over one step before its answer counts as lost. It is far more
   // than a step takes, and never the time a caller has left: a healthy helper is not replaced.
@@ -486,7 +551,7 @@ export class ChromeLink {
   // stands outside the group a stop is sent to, and does not take the signals of a stop itself.
   start() {
     return new LineLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', this.config.chrome.command, '-l', 'JavaScript', '-e',
-      'ObjC.import("Foundation");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
+      'ObjC.import("Foundation");\nObjC.import("AppKit");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
     { stdio: ['pipe', 'pipe', 'ignore'], detached: true }));
   }
   async call(op, args) {
@@ -525,6 +590,7 @@ export class ChromePage {
     // LaunchServices hands the request to the Chrome that runs already, or starts it, so Chrome is
     // never a child of this process. The marked page tells the new window from the owner's own.
     const marker = '2api-' + randomUUID();
+    const before = await link.call('windows', {});
     const opened = await new Promise(resolve => {
       const opener = spawn(config.chrome.opener, ['-n', '-g', '-b', 'com.google.Chrome', '--args',
         '--profile-directory=' + config.chrome.profile, '--new-window', 'data:text/plain,' + marker], { stdio: 'ignore' });
@@ -534,17 +600,36 @@ export class ChromePage {
     if (!opened) throw fail('chrome_window_unavailable');
     let found = {};
     for (const until = Date.now() + wait; ;) {
-      try { found = await link.call('find', { marker }); }
+      try { found = await link.call('find', { marker, before: before.ids }); }
       catch (error) { if (!['chrome_request_failed', 'browser_page_changed'].includes(error.code)) throw error; }  // Chrome may still be starting
       if (found.window != null) break;
       if (Date.now() >= until) throw fail('chrome_window_unavailable');
       await sleep(150);
     }
     const page = new ChromePage(link, { window: found.window, tab: found.tab });
+    await page.giveBack(before, config.chrome.opener);
     // With scripts off the window stays, and status says so until the owner turns them on.
     try { await page.navigate(config.url); }
     catch (error) { if (error.code !== 'chrome_scripting_off') throw error; }
     return page;
+  }
+  // Chrome brings a new window, and itself, to the front, and what its owner types would then go
+  // there. Once that has happened the front goes back: to the Chrome window that had it, and to
+  // the application its owner was working in.
+  async giveBack(before, opener) {
+    const chrome = 'com.google.Chrome', mine = String(this.where.window);
+    const front = () => this.link.call('front', {});
+    for (const until = Date.now() + 2000; String((await front()).window) !== mine && Date.now() < until;) await sleep(40);
+    if (before.ids.length) await this.link.call('raise', { window: before.ids[0] });
+    if (typeof before.app !== 'string' || !/^[A-Za-z0-9.-]{1,155}$/.test(before.app) || before.app === chrome) return;
+    if ((await front()).app !== chrome) return;
+    await this.link.call('activate', { app: before.app });
+    for (const until = Date.now() + 500; Date.now() < until; await sleep(40)) if ((await front()).app === before.app) return;
+    // The system may bring an application forward where another program may not.
+    await new Promise(resolve => {
+      const again = spawn(opener, ['-b', before.app], { stdio: 'ignore' });
+      again.once('error', resolve); again.once('exit', resolve);
+    });
   }
   async evaluate(fn, arg = null, ms = 15000) {
     const until = Date.now() + ms, slot = randomUUID();
@@ -563,10 +648,16 @@ export class ChromePage {
   }
   async navigate(url, timeout = 20000) {
     const until = Date.now() + timeout, leaving = randomUUID();
-    // The document that is about to go carries a mark. A page without it is the new one.
-    try { await this.evaluate(mark => { globalThis.__private2apiLeaving = mark; return true; }, leaving, 3000); }
-    catch (error) { if (error.code === 'browser_disconnected') throw error; }
-    await this.link.call('goto', { ...this.where, url });
+    // A script in the page makes the move: an address given to Chrome itself brings the window
+    // to the front, over whatever its owner is doing. The document that is about to go carries a
+    // mark, and a page without it is the new one.
+    let moved = false;
+    try {
+      moved = await this.evaluate(({ mark, target }) => { globalThis.__private2apiLeaving = mark; location.replace(target); return true; },
+        { mark: leaving, target: url }, 3000);
+    } catch (error) { if (error.code === 'browser_disconnected') throw error; }
+    // Where no script runs yet, Chrome is given the address, and the window comes forward.
+    if (!moved) await this.link.call('goto', { ...this.where, url });
     while (Date.now() < until) {
       try {
         // No script while the tab loads: the answer of one that meets the new document is lost.
@@ -1053,7 +1144,12 @@ export class BrowserDriver {
     }
   }
   // Brings the tab of an attached profile forward when its owner has to act in it.
-  async show() { await this.page.show?.(); return { shown: true }; }
+  // Shows the tab of an attached profile to its owner, who has to act in it, with `reason` as the note.
+  async show(reason) {
+    const note = bounded(reason, 400) && reason.trim() ? reason : (this.config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api') + ' needs you in this tab.';
+    await this.page.show?.(note);
+    return { shown: true };
+  }
   async close() { this.closed = true; await this.pipe?.close(); }
 }
 
@@ -1077,7 +1173,7 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
       } else {
         if (!driver || initializing) throw fail('browser_not_started');
         if (request.op === 'status') emit(request.id, await driver.status());
-        else if (request.op === 'show') emit(request.id, await driver.show());
+        else if (request.op === 'show') emit(request.id, await driver.show(request.reason));
         else if (request.op === 'ask') emit(request.id, await driver.ask(request.job_id, request.prompt, request.timeout));
         else throw fail('unknown_browser_operation');
       }
@@ -1098,7 +1194,9 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
 
 let isEntrypoint = false;
 try { isEntrypoint = !!process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; } catch {}
-if (isEntrypoint) {
+if (isEntrypoint && process.argv[2] === '--aside-relay') {
+  asideRelay(...process.argv.slice(3, 6));
+} else if (isEntrypoint) {
   process.umask(0o077);
   const server = serveProtocol(process.stdin, process.stdout);
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, async () => {

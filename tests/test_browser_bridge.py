@@ -116,14 +116,15 @@ class BrowserBridgeTests(unittest.TestCase):
         bridge = self.attached(tool)
         state = bridge.status()
         self.assertEqual((state["code"], state["ready"]), ("ready", True))
-        self.assertTrue(bridge.show())
+        self.assertTrue(bridge.show("Sign in here."))
         bridge.close()
         self.assertFalse(bridge.show())
         # Aside keeps a tab nobody closed, so the tab goes before the process does.
         asked = [json.loads(line) for line in tool.with_name("aside.log").read_text().splitlines()]
         self.assertEqual([row for row in asked if row["op"] not in ("evaluate", "exit")],
                          [{"op": "session", "profile": self.ASIDE},
-                          {"op": "openTab", "url": "https://muse.ai/thread/new"}, {"op": "show"}, {"op": "closeTab"}])
+                          {"op": "openTab", "url": "https://muse.ai/thread/new"},
+                          {"op": "handOff", "reason": "Sign in here."}, {"op": "closeTab"}])
         self.assertFalse(bridge.profile_path.exists())
 
     @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
@@ -184,10 +185,10 @@ class BrowserBridgeTests(unittest.TestCase):
         bridge.close()
         # Chrome keeps a window nobody closed, so the tab goes before the process does.
         asked = [json.loads(line) for line in (root / "chrome.log").read_text().splitlines()]
-        steps = [row["op"] for row in asked if row["op"] != "evaluate"]
+        steps = [row["op"] for row in asked if row["op"] not in ("evaluate", "look")]
         # The helper and the window are started side by side. What follows them has one order.
         self.assertEqual((sorted(steps[:2]), steps[2:]),
-                         (["open", "session"], ["goto", "commit", "front", "activate", "close", "exit"]))
+                         (["open", "session"], ["replace", "commit", "front", "activate", "close", "exit"]))
         self.assertIn("--profile-directory=Profile 7", next(row for row in asked if row["op"] == "open")["args"])
         self.assertEqual(json.loads((root / "chrome.windows").read_text()), [])
         self.assertFalse(bridge.profile_path.exists())

@@ -297,7 +297,11 @@ def choose_session(account, attached):
         # Chrome profiles that do not take scripts yet stay out of the first list. Signing in turns the setting on.
         options.append((unset, "다른 Chrome 프로필 사용  ·  스크립트 허용을 켜는 단계가 있습니다"))
     chosen = choose(f"[{account}] {PRODUCT} 로그인 위치", options)
-    return choose("사용할 Chrome 프로필", unset) if chosen is unset else chosen
+    if chosen is not unset:
+        return chosen
+    print("Chrome의 'Apple Events의 JavaScript 허용'을 켜면 Chrome 제어를 허용받은 다른 앱도 그 프로필의 탭에서 "
+          "스크립트를 실행할 수 있습니다. 이 용도로만 쓰는 프로필을 권합니다.", flush=True)
+    return choose("사용할 Chrome 프로필", unset)
 
 
 def read_config(home):
@@ -464,7 +468,8 @@ def sign_in(home, config, account, url, guided):
                 }.get(code, "전용 브라우저의 상태를 확인하세요.")
                 print(f"[{account}] {code}  {hint}", flush=True)
                 if session and code in OWNER_ACTION:
-                    bridge.show()  # the tab is one of many in the owner's own browser
+                    # Aside keeps the tab out of its owner's sight until it is handed over. Chrome raises its window.
+                    bridge.show(f"{PRODUCT}: {hint}")
                 last = code
             time.sleep(2)
     finally:
