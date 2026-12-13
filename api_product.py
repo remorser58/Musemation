@@ -288,7 +288,9 @@ def choose_session(account, attached):
         elif code == "chrome_scripting_off":
             unset.append((session, shown))
         else:
-            note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘"}.get(code, code)
+            note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘",
+                    "browser_human_check_required": "본인 확인 필요", "browser_page_not_ready": "화면 준비 안 됨",
+                    "chrome_automation_denied": "Chrome 제어 허용 필요", "quota_exhausted": "사용량 한도"}.get(code, code)
             others.append((session, f"{browser} 프로필 사용  ·  {shown}  ·  {note}"))
     options = [*signed, (None, "전용 창에서 새로 로그인"), *others]
     if unset:
