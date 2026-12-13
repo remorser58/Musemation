@@ -439,8 +439,6 @@ def sign_in(home, config, account, url, guided):
     try:
         while True:
             state = bridge.status()
-            if state["code"] == "browser_window_hidden":
-                state = bridge.sight()
             code = state["code"]
             if state.get("restart_required") or code in ("node_missing", "node_version_unsupported",
                     "browser_directory_refused", "browser_profile_refused", "browser_profile_busy",

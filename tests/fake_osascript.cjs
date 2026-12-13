@@ -150,6 +150,7 @@ function Application(id) {
   if (id !== 'com.google.Chrome') throw new Error('unknown application');
   const all = () => { if (live().denied) throw refuse(-1743); return [...new Set(windows().map(item => item.id))].map(windowObject); };
   all.byId = windowObject;
+  all.id = () => { if (live().denied) throw refuse(-1743); return [...new Set(windows().map(item => item.id))]; };
   return { running: () => live().running !== false, windows: all, activate: () => note({ op: 'activate' }) };
 }
 

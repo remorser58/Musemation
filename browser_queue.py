@@ -100,7 +100,8 @@ class BrowserRunner:
                 cancelled.set()
                 outcome, output = "uncertain", None
             else:
-                wait = max(1, min(600, item["deadline"] - int(self.db.clock())))
+                # Never more than the job has left: a turn that ends unsent must say so before the deadline does.
+                wait = max(1, min(600, item["deadline"] - self.db.clock()))
                 try:
                     outcome, output = self.bridge.ask(uid, item["instructions"] + "\n\n" + item["input"],
                                                       wait, cancel_event=cancelled)

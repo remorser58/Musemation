@@ -120,6 +120,7 @@ export class Receipts {
     }
     return record;
   }
+  drop(id) { fs.rmSync(this.filename(id), { force: true }); }
   save(id, prompt, phase, output = null) {
     savePrivate(this.filename(id), { version: 1, provider: this.provider, job_id: id,
       prompt_sha256: hash(prompt), phase, output, at: new Date().toISOString() });
@@ -467,11 +468,13 @@ function chromeHelper() {
     } catch { return null; }
   };
   let owned = null;
+  // Chrome's windows, the front one first, in one question: no window that closes meanwhile can fail it.
+  const order = () => chrome.windows.id().map(String);
   // Puts a window on top of Chrome's own, unless it is in the Dock.
   const top = id => { try { const window = chrome.windows.byId(id); if (!window.minimized()) window.index = 1; } catch {} };
   const act = request => {
     // The windows that are open before the session asks for its own, the front one first.
-    if (request.op === 'windows') return { ids: chrome.running() ? chrome.windows().map(window => String(window.id())) : [], app: working() };
+    if (request.op === 'windows') return { ids: chrome.running() ? order() : [], app: working() };
     if (request.op === 'find') {
       if (!chrome.running()) return {};
       for (const window of chrome.windows()) {
@@ -490,14 +493,14 @@ function chromeHelper() {
     if (!chrome.running()) throw gone();
     if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
     if (request.op === 'state') return { loading: tab(request).loading() === true };
-    if (request.op === 'front') { const all = chrome.windows(); return { window: all.length ? String(all[0].id()) : null, app: working() }; }
+    if (request.op === 'front') return { window: order()[0] ?? null, app: working() };
     if (request.op === 'raise') { top(request.window); return {}; }
     if (request.op === 'sight') {
       // Chrome stops a page it shows nowhere. With another application in front, the session's
       // window goes on top of Chrome's own, which takes nothing from that application. With
       // Chrome in front it would take the keyboard: it stays, and one that was put on top goes
       // back under the window it was put over.
-      const mine = String(request.window), all = chrome.windows(), first = all.length ? String(all[0].id()) : null;
+      const mine = String(request.window), first = order()[0] ?? null;
       const front = working(), away = typeof front === 'string' && front !== 'com.google.Chrome';
       if (first === mine) {
         if (away || request.under == null) return {};
@@ -509,11 +512,7 @@ function chromeHelper() {
       return { moved: true, under: first };
     }
     // The window the session's was put over is on top again, unless its owner changed the order since.
-    if (request.op === 'settle') {
-      const all = chrome.windows();
-      if (all.length && String(all[0].id()) === String(request.window)) top(request.under);
-      return {};
-    }
+    if (request.op === 'settle') { if (order()[0] === String(request.window)) top(request.under); return {}; }
     if (request.op === 'own') owned = { window: request.window, tab: request.tab };
     else if (request.op === 'goto') tab(request).url = request.url;
     else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
@@ -696,7 +695,8 @@ export class ChromePage {
     }
     throw fail('browser_navigation_timeout');
   }
-  async show() { await this.link.call('show', this.where); }
+  // Handed to its owner, the window is theirs to place: nothing is put back over it.
+  async show() { this.under = null; await this.link.call('show', this.where); }
   // Chrome stops a page it shows nowhere: one whose window is covered whole, is in the Dock or is
   // on another desktop. Such a page takes no message and ends no answer until it shows again.
   async unseen() { return await this.evaluate(() => document.visibilityState === 'hidden', null, 3000) === true; }
@@ -1101,14 +1101,18 @@ export class BrowserDriver {
     let attempted = false, watchToken = null;
     const until = Date.now() + seconds * 1000;
     const remaining = () => { if (this.closed || Date.now() >= until) throw fail('browser_turn_timeout'); };
+    // Whoever asked stops waiting when the time is up, and must then take the turn for one that
+    // may have been sent. Before anything is sent it ends a little ahead of that, as one that was not.
+    const ahead = until - Math.min(5000, seconds * 250);
+    const unsent = () => { if (this.closed || Date.now() >= ahead) throw fail('browser_turn_timeout'); };
     try {
       const saved = this.receipts.get(id, prompt);
       if (saved) return { outcome: saved.phase === 'completed' ? 'completed' : 'uncertain', output: saved.phase === 'completed' ? saved.output : null, replay: true };
-      remaining(); await this.inSight();
+      unsent(); await this.inSight();
       if (this.config.provider === 'musemation') await this.page.navigate('https://muse.ai/thread/new');
       let facts;
       while (true) {
-        remaining(); await this.inSight(); facts = await this.facts();
+        unsent(); await this.inSight(); facts = await this.facts();
         if (facts.ready) break;
         await sleep(150);
       }
@@ -1131,7 +1135,7 @@ export class BrowserDriver {
       const filled = await this.page.evaluate(compose, { provider: this.config.provider, prompt });
       if (!filled?.ok) throw fail(filled?.code || 'browser_composer_changed');
       while (true) {
-        remaining(); await this.inSight(); await this.facts();
+        unsent(); await this.inSight(); await this.facts();
         if (await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: false })) break;
         await sleep(100);
       }
@@ -1140,10 +1144,18 @@ export class BrowserDriver {
         base = await this.duet();
         if (base.working !== false) throw fail(activityCode(base.working));
       }
-      remaining(); await this.inSight();
+      unsent(); await this.inSight();
       this.receipts.save(id, prompt, 'click_started');
       attempted = true;
-      if (!(await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken }))) throw fail('browser_send_unconfirmed');
+      const sent = await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken });
+      if (sent === false) {
+        // The page function says no before it clicks: the text, the button or the watch was no
+        // longer what the turn had left there. Nothing was sent, and the record of the attempt goes.
+        this.receipts.drop(id);
+        attempted = false;
+        throw fail('browser_composer_changed');
+      }
+      if (sent !== true) throw fail('browser_send_unconfirmed');
       const output = this.config.provider === 'duetomation' ? await this.waitDuet(id, prompt, base, remaining, watchToken) : await this.waitMuse(id, prompt, base, remaining, watchToken);
       if (!bounded(output, 65536) || !output.trim() || output.includes('\0')) throw fail('browser_output_invalid');
       this.receipts.save(id, prompt, 'completed', output);

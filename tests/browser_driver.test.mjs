@@ -59,7 +59,7 @@ class FakePage {
   async evaluate(fn, args) {
     this.calls.push(fn.name);
     switch (fn.name) {
-      case 'pageFacts': return { href: this.href, ready: true, draft: this.mode === 'draft' || (!this.clicks && !!this.prompt),
+      case 'pageFacts': return { href: this.href, ready: this.mode !== 'unready', draft: this.mode === 'draft' || (!this.clicks && !!this.prompt),
         login: this.mode === 'login', challenge: false, quota: false };
       case 'museSnapshot': return { href: this.href, userCount: this.clicks ? (this.mode === 'concurrent' ? 2 : 1) : 0,
         lastUser: this.mode === 'mismatched' ? 'another prompt' : this.prompt,
@@ -82,6 +82,7 @@ class FakePage {
       case 'compose': this.prompt = args.prompt; return { ok: true };
       case 'sendReady':
         if (!args.click) return true;
+        if (this.mode === 'refused') return false;
         assert.ok(this.fence, 'fixture must assert the durable pre-click fence');
         this.fence(); this.clicks += 1;
         if (this.config.provider === 'musemation') this.href = 'https://muse.ai/thread/fixture-thread';
@@ -98,6 +99,27 @@ function fakeDriver(t, provider = 'musemation', mode = 'complete', id = 'job', p
   page.fence = () => assert.equal(driver.receipts.get(id, prompt)?.phase, 'click_started');
   return { config, page, driver };
 }
+
+test('a click the page function refuses was not made: the turn fails and leaves no record of an attempt', async t => {
+  const { page, driver } = fakeDriver(t, 'musemation', 'refused');
+  const refused = await driver.ask('job', 'fixture prompt', 5);
+  assert.deepEqual([refused.outcome, refused.code, page.clicks], ['failed', 'browser_composer_changed', 0]);
+  assert.equal(driver.receipts.get('job', 'fixture prompt'), null);
+  // Nothing holds the same job back once the page takes it.
+  page.mode = 'complete'; page.prompt = '';
+  const again = await driver.ask('job', 'fixture prompt', 5);
+  assert.deepEqual([again.outcome, again.output, again.replay], ['completed', 'fixture answer', undefined]);
+});
+
+test('a turn that cannot begin ends ahead of its time, as one that was not sent', async t => {
+  const { page, driver } = fakeDriver(t, 'musemation', 'unready');
+  const started = Date.now();
+  const turn = await driver.ask('job', 'fixture prompt', 4);
+  assert.deepEqual([turn.outcome, turn.code, page.clicks], ['failed', 'browser_turn_timeout', 0]);
+  // It ends a second before the four are up, while whoever asked still waits for the answer.
+  assert.ok(Date.now() - started < 3900);
+  assert.equal(driver.receipts.get('job', 'fixture prompt'), null);
+});
 
 test('configuration pins HTTPS provider, dedicated marker, private paths and flags', t => {
   const raw = fixture(t);
@@ -971,6 +993,23 @@ test('when its owner comes to Chrome, a window that was put on top goes back und
   assert.deepEqual(moves(chrome, from), [['front', '77']]);
   assert.equal((await driver.sight()).code, 'browser_window_hidden');
   assert.deepEqual(chrome.windows().map(row => row.id), ['77', mine]);
+  await driver.close();
+});
+
+test('a window handed to its owner is not put back under another', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, front: 'com.apple.Terminal', hidden: 'covered' }, OVER);
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const mine = chrome.windows().find(row => row.id !== '77').id;
+  assert.equal((await driver.sight()).code, 'ready');
+  await driver.show('sign in here');
+  const from = chrome.asked().length;
+  // The looks that follow leave it where its owner now works in it.
+  assert.equal((await driver.status()).code, 'ready');
+  assert.equal((await driver.status()).code, 'ready');
+  assert.deepEqual(moves(chrome, from), []);
+  assert.equal(chrome.windows()[0].id, mine);
   await driver.close();
 });
 

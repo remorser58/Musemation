@@ -205,6 +205,34 @@ class ProductSetupTests(unittest.TestCase):
         self.assertNotIn("--browser-chromium", launch)
         self.assertFalse((self.home / "browser" / MODEL).exists())
 
+    def test_sign_in_hands_over_a_chrome_window_that_shows_nowhere(self):
+        steps = []
+
+        class Bridge:
+            url = "https://example.invalid/session"
+
+            def __init__(self, *args, **kwargs):
+                self.codes = iter(("browser_window_hidden", "ready"))
+
+            def status(self):
+                code = next(self.codes)
+                return {"ready": code == "ready", "code": code}
+
+            def show(self, reason=""):
+                steps.append(("show", reason))
+                return True
+
+            def close(self):
+                steps.append(("close", None))
+
+        config = {"backend": "browser", "chrome_profiles": {"default": "Profile 7"}}
+        with mock.patch("browser_bridge.BrowserBridge", Bridge), mock.patch.object(api.time, "sleep"), \
+                redirect_stdout(io.StringIO()):
+            url = api.sign_in(self.home, config, "default", Bridge.url, True)
+        # The owner is at the setup: the window comes to them. No other window of theirs is moved for it.
+        self.assertEqual((url, [step for step, _ in steps]), (Bridge.url, ["show", "close"]))
+        self.assertTrue(steps[0][1].endswith(api.SESSION_HELP["browser_window_hidden"]))
+
     def test_start_offers_a_signed_in_chrome_profile_before_a_new_login(self):
         launch, saved = self.start_with_sessions(
             {("aside", self.OTHER): "login_required", ("chrome", "Profile 7"): "ready"}, [""])

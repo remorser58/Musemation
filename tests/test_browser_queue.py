@@ -5,6 +5,7 @@ import hashlib
 import json
 import tempfile
 import threading
+import time
 import unittest
 
 from ledger import MODELS, DEFAULT_ACCOUNT, Ledger, Problem
@@ -171,6 +172,13 @@ class BrowserQueueTests(unittest.TestCase):
         self.assertFalse(self.runner.once())
         self.assertEqual(self.db.get(job["id"])["state"], "queued")
         self.assertEqual(self.bridge.calls, [])
+
+    def test_a_turn_is_given_no_more_time_than_its_job_has_left(self):
+        job = self.submit()
+        before = time.time()
+        self.assertTrue(self.runner.once())
+        # A turn that ends unsent has to say so before the deadline ends it as uncertain.
+        self.assertLessEqual(self.bridge.calls[0][2], self.db.get(job["id"])["deadline"] - before)
 
     def test_a_window_that_shows_nowhere_is_put_in_sight_only_for_a_job(self):
         self.bridge.code = "browser_window_hidden"
