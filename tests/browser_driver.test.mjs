@@ -10,8 +10,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import vm from 'node:vm';
-import { BrowserDriver, CdpPipe, Page, Receipts, canonicalConfig, compose, duetSnapshot,
-  museSnapshot, pageFacts, readDuetWatch, sendReady, serveProtocol, startDuetWatch,
+import { BrowserDriver, CdpPipe, ChromeLink, ChromePage, Page, Receipts, canonicalConfig, chromeCall, chromePoll,
+  compose, duetSnapshot, museSnapshot, pageFacts, readDuetWatch, sendReady, serveProtocol, startDuetWatch,
   startMuseWatch, stopWatch } from '../browser_driver.mjs';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -661,6 +661,171 @@ test('a prompt reaches the attached tab as data, whatever characters it carries'
   await driver.close();
 });
 
+const CHROME = 'Profile 7';
+// osascript and open as scripted executables in a private directory, with the Chrome they reach.
+// asked() is what that Chrome was asked. set() changes how it behaves from then on.
+function fakeChrome(t, script) {
+  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-chrome-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  for (const name of ['osascript', 'open']) {
+    fs.copyFileSync(new URL('./fake_osascript.cjs', import.meta.url), path.join(folder, name));
+    fs.chmodSync(path.join(folder, name), 0o700);
+  }
+  const set = value => fs.writeFileSync(path.join(folder, 'chrome.json'), JSON.stringify(value));
+  const text = name => { try { return fs.readFileSync(path.join(folder, name), 'utf8'); } catch { return ''; } };
+  set(script);
+  return { command: path.join(folder, 'osascript'), opener: path.join(folder, 'open'), set,
+    asked: () => text('chrome.log').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      .filter(row => !['session', 'exit'].includes(row.op)),
+    windows: () => JSON.parse(text('chrome.windows') || '[]') };
+}
+function chromeSession(t, script) {
+  const { receipts, url } = fixture(t), chrome = fakeChrome(t, script);
+  return { chrome, config: canonicalConfig({ provider: 'musemation', receipts, url,
+    chrome: { profile: CHROME, command: chrome.command, opener: chrome.opener } }) };
+}
+
+test('an attached Chrome profile needs a directory name and absolute tools, and no Aside profile beside it', t => {
+  const { receipts, url } = fixture(t), tools = { command: '/usr/bin/osascript', opener: '/usr/bin/open' };
+  const config = canonicalConfig({ provider: 'musemation', receipts, url, chrome: { profile: CHROME, ...tools } });
+  assert.deepEqual([config.chromium, config.profile, config.aside, config.chrome], [null, null, null, { profile: CHROME, ...tools }]);
+  for (const chrome of [{ profile: 'Profile 0', ...tools }, { profile: '../Default', ...tools }, { profile: 'Guest Profile', ...tools },
+    { profile: CHROME, ...tools, command: 'osascript' }, { profile: CHROME, command: tools.command }]) {
+    assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, chrome }), { code: 'browser_session_refused' });
+  }
+  assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, chrome: { profile: CHROME, ...tools },
+    aside: { profile: ASIDE, command: '/opt/aside' } }), { code: 'browser_session_refused' });
+});
+
+test('the driver works a window of its own in an attached Chrome profile and closes it on the way out', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  assert.equal(chrome.windows().length, 1);
+  const status = await driver.status();
+  assert.deepEqual([status.code, status.ready, status.restart_required], ['ready', true, false]);
+  await driver.show();
+  await driver.close();
+  const [opened, ...asked] = chrome.asked();
+  assert.deepEqual([opened.op, opened.args.slice(0, 7)], ['open',
+    ['-n', '-g', '-b', 'com.google.Chrome', '--args', '--profile-directory=' + CHROME, '--new-window']]);
+  assert.match(opened.args[7], /^data:text\/plain,2api-[0-9a-f-]{36}$/);
+  const url = 'https://muse.ai/thread/new';
+  assert.deepEqual(asked.filter(row => row.op !== 'evaluate'),
+    [{ op: 'goto', url }, { op: 'commit', url }, { op: 'front' }, { op: 'activate' }, { op: 'close' }]);
+  assert.deepEqual(asked.filter(row => row.op === 'evaluate').map(row => [row.fn, row.arg]),
+    [['pageFacts', 'musemation'], ['museSnapshot', null]]);
+  assert.deepEqual(chrome.windows(), []);
+});
+
+test('a move in the Chrome tab is over only when the new document is there', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  // The address is the same as before, so only a new document tells the move from the old page.
+  chrome.set({ page: musePage, commitAfter: 3 });
+  await driver.page.navigate('https://muse.ai/thread/new');
+  assert.deepEqual(chrome.asked().filter(row => ['goto', 'commit'].includes(row.op)).map(row => row.op),
+    ['goto', 'commit', 'goto', 'commit']);
+  await driver.close();
+});
+
+test('a page function that answers later in the Chrome tab is asked again until it does', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, slow: { museSnapshot: 3 } });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  assert.deepEqual(await driver.page.evaluate(museSnapshot), { ...musePage.museSnapshot, href: 'https://muse.ai/thread/new' });
+  chrome.set({ page: musePage, slow: { museSnapshot: 1000000 } });
+  await assert.rejects(driver.page.evaluate(museSnapshot, null, 300), { code: 'browser_protocol_timeout' });
+  await driver.close();
+});
+
+test('a page function that throws or rejects in the Chrome tab is a changed page, not a value', async () => {
+  const context = vm.createContext({});
+  const call = (fn, slot) => JSON.parse(vm.runInContext('(' + chromeCall + ')(' + fn + ', 2, ' + JSON.stringify(slot) + ')', context));
+  const again = slot => JSON.parse(vm.runInContext('(' + chromePoll + ')(' + JSON.stringify(slot) + ')', context));
+  assert.deepEqual(call('() => { throw new Error("x"); }', 'a'), { ok: false });
+  assert.deepEqual(call('() => undefined', 'b'), { ok: true, value: null });
+  assert.deepEqual(call('n => ({ twice: n * 2 })', 'c'), { ok: true, value: { twice: 4 } });
+  assert.deepEqual([call('() => Promise.reject(new Error("x"))', 'd'), call('async n => n + 5', 'e')], [{ pending: true }, { pending: true }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([again('d'), again('e')], [{ ok: false }, { ok: true, value: 7 }]);
+  // An answer is given once. A name nobody holds is a page that changed under the call.
+  assert.deepEqual([again('e'), again('never')], [{ ok: false }, { ok: false }]);
+});
+
+test('a Chrome profile that takes no scripts keeps its window and says so until its owner allows them', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage, scripting: false });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const off = await driver.status();
+  assert.deepEqual([off.code, off.ready, off.restart_required, chrome.windows().length], ['chrome_scripting_off', false, false, 1]);
+  chrome.set({ page: musePage });
+  assert.equal((await driver.status()).code, 'ready');
+  await driver.close();
+});
+
+test('a Chrome that may not be controlled, or that opens no window, fails the start with a cause', async t => {
+  const denied = chromeSession(t, { page: musePage, denied: true });
+  await assert.rejects(new BrowserDriver(denied.config).start(), { code: 'chrome_automation_denied' });
+  const failing = chromeSession(t, { openFails: true });
+  await assert.rejects(new BrowserDriver(failing.config).start(), { code: 'chrome_window_unavailable' });
+  assert.deepEqual(failing.chrome.asked().map(row => row.op), ['open']);
+  const none = chromeSession(t, { window: false });
+  const link = ChromeLink.open(none.config);
+  t.after(() => link.close());
+  await assert.rejects(ChromePage.create(link, none.config, 300), { code: 'chrome_window_unavailable' });
+});
+
+test('a Chrome tab its owner closed, or a Chrome that has quit, ends the session and is not opened again', async t => {
+  const { config } = chromeSession(t, { page: musePage, dropTabAfter: 2 });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  assert.equal((await driver.status()).code, 'ready');
+  const lost = await driver.status();
+  assert.deepEqual([lost.code, lost.ready, lost.restart_required], ['browser_disconnected', false, true]);
+  await driver.close();
+  const quit = chromeSession(t, { page: musePage });
+  const second = new BrowserDriver(quit.config);
+  t.after(() => second.close());
+  await second.start();
+  quit.chrome.set({ page: musePage, running: false });
+  const before = quit.chrome.asked().length;
+  assert.equal((await second.status()).code, 'browser_disconnected');
+  await second.close();
+  assert.equal(quit.chrome.asked().length, before);
+});
+
+test('a prompt reaches the Chrome tab as data, in plain ASCII lines, whatever characters it carries', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const prompt = 'a "double" \'single\' `tick` ${injected} */ // \u2028\u2029 \\ \n</script> 한글 😀 é ' +
+    '"); tab(request).close(); ("';
+  await driver.page.evaluate(compose, { provider: 'musemation', prompt });
+  const seen = chrome.asked().filter(row => row.op === 'evaluate').at(-1);
+  assert.deepEqual([seen.fn, seen.arg], ['compose', { provider: 'musemation', prompt }]);
+  assert.equal(chrome.asked().some(row => ['close', 'input'].includes(row.op)), false);
+  await driver.close();
+});
+
+test("Muse's label for screen readers is not read as part of a message", () => {
+  const bubble = (kind, label, text) => ({ className: 'hatch-chat-groupable-bubble ' + kind,
+    innerText: (label ? label + '\n\n' : '') + text,
+    querySelectorAll: selector => selector === '.sr-only' && label ? [{ innerText: label }] : [] });
+  const bubbles = [bubble('bg-chat-user-bubble', '나:', '첫 줄\n둘째 줄'), bubble('bg-[var(--hatch-agent-bubble-bg)]', null, '나: 로 시작하는 답')];
+  const state = inPage(vm.createContext({ location: { href: 'https://muse.ai/thread/t1' },
+    document: { querySelectorAll: selector => selector.startsWith('div[class*="hatch-chat-groupable-bubble"]') ? bubbles : [] } }),
+  museSnapshot, null);
+  assert.deepEqual([state.userCount, state.lastUser, state.agentCount, state.text], [1, '첫 줄\n둘째 줄', 1, '나: 로 시작하는 답']);
+});
+
 test('a Duet check asks the organization that showed the channel last time and searches again when it stops', async () => {
   const asked = []; let home = 'fixture-org', signedOut = false;
   const owner = { role: 'owner', account_id: 'owner' };
@@ -753,7 +918,9 @@ test('native Chromium CDP pipe verifies real DOM input, one click and preinstall
     const html = '<!doctype html><title>Offline fixture</title><textarea></textarea><button aria-label="Send">Send</button>' +
       '<script>document.querySelector("button").onclick=()=>{const input=document.querySelector("textarea");' +
       'const user=document.createElement("div");user.className="hatch-chat-groupable-bubble chat-user-bubble";' +
-      'user.textContent=input.value;document.body.append(user);input.value="";' +
+      'const label=document.createElement("span");label.className="sr-only";label.textContent="You:";' +
+      'const said=document.createElement("p");said.textContent=input.value;user.append(label,said);' +
+      'document.body.append(user);input.value="";' +
       'const stop=document.createElement("button");stop.setAttribute("data-testid","hatch-composer-stop-button");' +
       'stop.textContent="Stop";document.body.append(stop);setTimeout(()=>{const answer=document.createElement("div");' +
       'answer.className="hatch-chat-groupable-bubble hatch-agent-bubble-bg";answer.textContent="한글 fixture answer";' +

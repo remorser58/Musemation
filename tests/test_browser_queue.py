@@ -1,6 +1,8 @@
 """Durable browser-lane fences. Every provider answer is an explicit local fixture."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import tempfile
 import threading
 import unittest
@@ -188,17 +190,23 @@ class BrowserQueueTests(unittest.TestCase):
         old.mkdir(mode=0o700)
         self.assertNotEqual(a, binding(self.bridge, MODEL, "https://example.test/channel/a"))
 
-    def test_attached_session_identity_is_its_aside_profile_and_not_a_directory(self):
+    def test_attached_session_identity_is_its_browser_profile_and_not_a_directory(self):
         url = "https://example.test/channel/a"
         dedicated = binding(self.bridge, MODEL, url)
-        self.bridge.aside = "11111111-2222-4333-8444-555555555555"
+        self.bridge.attached = ("aside", "11111111-2222-4333-8444-555555555555")
         attached = binding(self.bridge, MODEL, url)
         self.assertNotEqual(attached, dedicated)
+        # The identity of an Aside session is what it was before Chrome sessions existed.
+        self.assertEqual(attached, hashlib.sha256(json.dumps(
+            [MODEL, "aside", "11111111-2222-4333-8444-555555555555", url], separators=(",", ":")).encode()).hexdigest())
         self.bridge.profile_path.rmdir()
         self.assertEqual(attached, binding(self.bridge, MODEL, url))
         self.assertNotEqual(attached, binding(self.bridge, MODEL, "https://example.test/channel/b"))
-        self.bridge.aside = "66666666-7777-4888-8999-000000000000"
-        self.assertNotEqual(attached, binding(self.bridge, MODEL, url))
+        seen = {attached}
+        for other in (("aside", "66666666-7777-4888-8999-000000000000"), ("chrome", "Profile 7"), ("chrome", "Profile 8")):
+            self.bridge.attached = other
+            seen.add(binding(self.bridge, MODEL, url))
+        self.assertEqual(len(seen), 4)
 
     def test_idle_worker_takes_a_stored_job_without_waiting_for_its_next_look(self):
         asked, idle = threading.Event(), threading.Event()
@@ -254,7 +262,7 @@ class PoolTests(unittest.TestCase):
         view = api_product.readiness(self.db)["browser_accounts"]
         self.assertEqual({state["session"] for state in view.values()}, {"dedicated_profile"})
         self.assertEqual(api_product.capabilities(self.db)["browser_session"], "dedicated_profile")
-        self.blue.bridge.aside = "11111111-2222-4333-8444-555555555555"
+        self.blue.bridge.attached = ("chrome", "Profile 7")
         view = api_product.readiness(self.db)["browser_accounts"]
         self.assertEqual((view["default"]["session"], view["blue"]["session"]),
                          ("dedicated_profile", "existing_profile"))

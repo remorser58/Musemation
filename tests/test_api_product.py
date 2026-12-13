@@ -37,8 +37,9 @@ class ProductSetupTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve() / "state"
         self.env = {**os.environ, MODEL.upper() + "_HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"}
-        # What `aside host profiles` lists on the computer under test. The real one is never asked.
+        # What `aside host profiles` and Chrome list on the computer under test. The real ones are never asked.
         self.aside = []
+        self.chrome = []
 
     def command(self, *args):
         return subprocess.run([sys.executable, "-B", str(ENTRY), *args], cwd=ROOT, env=self.env,
@@ -52,6 +53,7 @@ class ProductSetupTests(unittest.TestCase):
                 mock.patch.object(output, "isatty", return_value=True), \
                 mock.patch("builtins.input", side_effect=answers), \
                 mock.patch.object(api, "aside_listing", side_effect=lambda: list(self.aside)), \
+                mock.patch.object(api, "chrome_listing", side_effect=lambda: list(self.chrome)), \
                 mock.patch.object(server, "main", side_effect=lambda: launches.append(sys.argv[:])):
             api.main(args)
         return launches, output.getvalue()
@@ -162,16 +164,29 @@ class ProductSetupTests(unittest.TestCase):
         self.assertIn("--browser-chromium", mixed)
         self.assertNotIn("--browser-attached", mixed)
 
-    def start_with_aside(self, states, answers):
-        """Run the first start on a computer whose Aside profiles show `states` for this provider."""
+    def chrome_root(self, *profiles):
+        """A folder that holds these Chrome profiles, as Chrome keeps them."""
+        root = self.home.parent / "chrome"
+        for profile in profiles:
+            (root / profile).mkdir(parents=True, exist_ok=True)
+            (root / profile / "Preferences").write_text("{}")
+        return root
+
+    def start_with_sessions(self, states, answers):
+        """Run the first start on a computer whose signed-in profiles show `states` for this provider."""
         import browser_bridge
         port, worker = ports()
         duet = MODEL == "duetomation"
-        self.aside = [(profile, "profile", True) for profile in states]
+        self.aside = [(profile, "profile", True) for kind, profile in states if kind == "aside"]
+        self.chrome = [(profile, "profile", True) for kind, profile in states if kind == "chrome"]
         signed = ({"code": "browser_channel_selected", "ready": False, "account_identity_verified": True,
                    "channel": "chan_11111111"} if duet else {"code": "ready", "ready": True})
-        with mock.patch.object(api, "aside_states", return_value=states) as looked, \
+        with mock.patch.object(api, "session_states", return_value=states) as looked, \
                 mock.patch.object(browser_bridge, "aside_command", return_value=sys.executable), \
+                mock.patch.object(browser_bridge, "chrome_tools",
+                                  return_value={"command": sys.executable, "opener": sys.executable}), \
+                mock.patch.object(browser_bridge, "chrome_root",
+                                  return_value=self.chrome_root(*(row[0] for row in self.chrome))), \
                 mock.patch.object(api, "node_requirement"), \
                 mock.patch.object(api, "browser_requirements", return_value=sys.executable), \
                 mock.patch.object(browser_bridge.BrowserBridge, "status", return_value=signed), \
@@ -183,17 +198,137 @@ class ProductSetupTests(unittest.TestCase):
         return launches[0], api.read_config(self.home)
 
     def test_start_offers_a_signed_in_aside_profile_before_a_new_login(self):
-        launch, saved = self.start_with_aside({self.OTHER: "login_required", self.PROFILE: "ready"}, [""])
+        launch, saved = self.start_with_sessions(
+            {("aside", self.OTHER): "login_required", ("aside", self.PROFILE): "ready"}, [""])
         self.assertEqual(saved["aside_profiles"], {"default": self.PROFILE})
         self.assertIn("--browser-attached", launch)
         self.assertNotIn("--browser-chromium", launch)
         self.assertFalse((self.home / "browser" / MODEL).exists())
 
-    def test_start_keeps_a_new_login_first_when_no_aside_profile_is_signed_in(self):
-        launch, saved = self.start_with_aside({self.OTHER: "login_required"}, [""])
+    def test_start_offers_a_signed_in_chrome_profile_before_a_new_login(self):
+        launch, saved = self.start_with_sessions(
+            {("aside", self.OTHER): "login_required", ("chrome", "Profile 7"): "ready"}, [""])
+        self.assertEqual(saved["chrome_profiles"], {"default": "Profile 7"})
         self.assertNotIn("aside_profiles", saved)
+        self.assertIn("--browser-attached", launch)
+        self.assertNotIn("--browser-chromium", launch)
+        self.assertFalse((self.home / "browser" / MODEL).exists())
+
+    def test_start_keeps_a_new_login_first_when_no_profile_is_signed_in(self):
+        launch, saved = self.start_with_sessions(
+            {("aside", self.OTHER): "login_required", ("chrome", "Profile 7"): "login_required"}, [""])
+        self.assertNotIn("aside_profiles", saved)
+        self.assertNotIn("chrome_profiles", saved)
         self.assertIn("--browser-chromium", launch)
         self.assertNotIn("--browser-attached", launch)
+
+    def test_setup_attaches_releases_and_guards_existing_chrome_profiles(self):
+        attach = self.command("setup", "--chrome-profile", "Profile 7", *self.channel(1))
+        self.assertEqual(attach.returncode, 0, attach.stderr)
+        self.assertEqual(api.read_config(self.home)["chrome_profiles"], {"default": "Profile 7"})
+        self.assertIn("Chrome Profile 7", attach.stdout)
+        saved = (self.home / api.CONFIG_NAME).read_bytes()
+        for refused in (["setup", "--account", "team", "--chrome-profile", "Profile 7", *self.channel(2)],
+                        ["setup", "--chrome-profile", "Profile 0"],
+                        ["setup", "--chrome-profile", "../Default"],
+                        ["setup", "--chrome-profile", "Profile 8", "--aside-profile", self.PROFILE],
+                        ["doctor", "--chrome-profile", "Profile 7"],
+                        ["setup", "--backend", "connector", "--chrome-profile", "Profile 7"]):
+            with self.subTest(refused=refused):
+                result = self.command(*refused)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual((self.home / api.CONFIG_NAME).read_bytes(), saved)
+        team = self.command("setup", "--account", "team", "--aside-profile", self.OTHER, *self.channel(2))
+        self.assertEqual(team.returncode, 0, team.stderr)
+        both = api.read_config(self.home)
+        self.assertEqual((both["chrome_profiles"], both["aside_profiles"]), ({"default": "Profile 7"}, {"team": self.OTHER}))
+        # An account has one place to sign in: taking another gives the first one up.
+        moved = self.command("setup", "--aside-profile", self.PROFILE)
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        self.assertNotIn("chrome_profiles", api.read_config(self.home))
+        self.assertEqual(api.read_config(self.home)["aside_profiles"], {"team": self.OTHER, "default": self.PROFILE})
+        back = self.command("setup", "--chrome-profile", "Default")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assertEqual(api.read_config(self.home)["chrome_profiles"], {"default": "Default"})
+        released = self.command("setup", "--chrome-profile", "off", "--chromium", sys.executable)
+        self.assertEqual(released.returncode, 0, released.stderr)
+        self.assertNotIn("chrome_profiles", api.read_config(self.home))
+
+    def test_saved_sessions_give_an_account_one_place_and_a_place_one_account(self):
+        self.assertEqual(self.command("setup", "--chrome-profile", "Profile 7", *self.channel(1)).returncode, 0)
+        path = self.home / api.CONFIG_NAME
+        good = json.loads(path.read_text())
+        for extra in ({"chrome_profiles": {"stranger": "Profile 7"}}, {"chrome_profiles": {"default": "Profile 0"}},
+                      {"chrome_profiles": {"default": 7}}, {"chrome_profiles": ["Profile 7"]},
+                      {"aside_profiles": {"default": self.PROFILE}}):
+            with self.subTest(extra=extra):
+                path.write_text(json.dumps({**good, **extra}))
+                with self.assertRaises(SystemExit):
+                    api.read_config(self.home)
+        path.write_text(json.dumps(good))
+        self.assertEqual(api.session_profiles(api.read_config(self.home)), {"default": ("chrome", "Profile 7")})
+
+    def test_chrome_listing_reads_the_profiles_and_whether_each_takes_scripts(self):
+        import browser_bridge
+        root = self.chrome_root("Default", "Profile 2", "Profile 10", "System Profile")
+        (root / "Profile 2" / "Preferences").write_text(json.dumps({"browser": {"allow_javascript_apple_events": True}}))
+        (root / "Profile 10" / "Preferences").write_text("not json")
+        state = {"profile": {"info_cache": {"Profile 10": {"name": "Ten"}, "Default": {"name": "Person 1"},
+                                             "Profile 2": {}, "System Profile": {"name": "System"}, "Profile 3": "junk"}}}
+        (root / "Local State").write_text(json.dumps(state))
+        tools = {"command": sys.executable, "opener": sys.executable}
+        with mock.patch.object(browser_bridge, "chrome_root", return_value=root):
+            with mock.patch.object(browser_bridge, "chrome_tools", return_value=tools):
+                self.assertEqual(api.chrome_listing(), [("Default", "Person 1", False), ("Profile 2", "Profile 2", True),
+                                                        ("Profile 10", "Ten", False)])
+                (root / "Local State").write_text("not json")
+                self.assertEqual(api.chrome_listing(), [])
+            (root / "Local State").write_text(json.dumps(state))
+            # Elsewhere than on a Mac there is no way to reach Chrome, so nothing is offered.
+            with mock.patch.object(browser_bridge, "chrome_tools", return_value=None):
+                self.assertEqual(api.chrome_listing(), [])
+
+    def test_a_chrome_profile_that_takes_no_scripts_yet_is_offered_on_a_second_list(self):
+        asked = []
+
+        def pick(title, options):
+            asked.append([value for value, _ in options])
+            return options[-1][0] if len(asked) == 1 else options[0][0]
+
+        chrome = [("Default", "Person 1", False), ("Profile 7", "Me", True), ("Profile 9", "Taken", True)]
+        with mock.patch.object(api, "aside_listing", return_value=[]), \
+                mock.patch.object(api, "chrome_listing", return_value=chrome), \
+                mock.patch.object(api, "session_states", return_value={("chrome", "Profile 7"): "ready"}) as looked, \
+                mock.patch.object(api, "choose", side_effect=pick), redirect_stdout(io.StringIO()):
+            chosen = api.choose_session("default", {"team": ("chrome", "Profile 9")})
+        # Only a profile that takes scripts is opened to look, and never one another account uses.
+        looked.assert_called_once_with([("chrome", "Profile 7")])
+        self.assertEqual(chosen, ("chrome", "Default"))
+        self.assertEqual(asked[0][:2], [("chrome", "Profile 7"), None])
+        self.assertEqual([value for value, _ in asked[0][2]], [("chrome", "Default")])
+        self.assertEqual(asked[1], [("chrome", "Default")])
+
+    def test_doctor_names_an_attached_chrome_profile_that_is_gone_or_takes_no_scripts(self):
+        self.assertEqual(self.command("setup", "--chrome-profile", "Profile 7", *self.channel(1)).returncode, 0)
+
+        def doctor(listing):
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, self.env), redirect_stdout(output), \
+                    mock.patch.object(api, "node_requirement"), \
+                    mock.patch.object(api, "chrome_listing", return_value=listing):
+                try:
+                    api.main(["doctor"])
+                except SystemExit as stopped:
+                    return stopped.code, output.getvalue()
+            return 0, output.getvalue()
+
+        self.assertEqual(doctor([("Profile 7", "Me", True)])[0], 0)
+        for listing in ([("Profile 7", "Me", False)], [("Profile 8", "Other", True)], []):
+            with self.subTest(listing=listing):
+                code, report = doctor(listing)
+                self.assertEqual(code, 1)
+                self.assertIn("[default]", report)
 
     def test_session_choice_never_offers_a_profile_another_account_uses(self):
         third = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -208,16 +343,18 @@ class ProductSetupTests(unittest.TestCase):
         # Aside lets two profiles carry one name. The owner must still be able to tell them apart.
         listing = [(self.PROFILE, "same name", True), (third, "same name", False), (self.OTHER, "same name", True)]
         with mock.patch.object(api, "aside_listing", return_value=listing), \
-                mock.patch.object(api, "aside_states", return_value={self.OTHER: "ready"}) as looked, \
+                mock.patch.object(api, "chrome_listing", return_value=[]), \
+                mock.patch.object(api, "session_states", return_value={("aside", self.OTHER): "ready"}) as looked, \
                 mock.patch.object(api, "choose", side_effect=pick), redirect_stdout(io.StringIO()):
-            self.assertEqual(api.choose_session("team", {"default": self.PROFILE}), self.OTHER)
+            self.assertEqual(api.choose_session("team", {"default": ("aside", self.PROFILE)}), ("aside", self.OTHER))
         # A profile whose window is closed is listed but never opened to look.
-        looked.assert_called_once_with([self.OTHER])
-        self.assertEqual(offered, [[self.OTHER, None, third]])
+        looked.assert_called_once_with([("aside", self.OTHER)])
+        self.assertEqual(offered, [[("aside", self.OTHER), None, ("aside", third)]])
         self.assertEqual(len(set(labels)), len(labels))
-        with mock.patch.object(api, "aside_listing", return_value=[]), mock.patch.object(api, "choose") as asked:
-            self.assertEqual(api.choose_session("default", {"default": self.PROFILE}), self.PROFILE)
-            self.assertIsNone(api.choose_session("team", {"default": self.PROFILE}))
+        with mock.patch.object(api, "aside_listing", return_value=[]), \
+                mock.patch.object(api, "chrome_listing", return_value=[]), mock.patch.object(api, "choose") as asked:
+            self.assertEqual(api.choose_session("default", {"default": ("aside", self.PROFILE)}), ("aside", self.PROFILE))
+            self.assertIsNone(api.choose_session("team", {"default": ("aside", self.PROFILE)}))
             asked.assert_not_called()
 
     @unittest.skipUnless(shutil.which("node"), "the Aside stand-in runs on Node")

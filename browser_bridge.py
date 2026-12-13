@@ -1,8 +1,9 @@
 """Private, persistent Chromium transport. Prompts travel over stdin, never argv.
 
 The bridge never logs into an account, extracts cookies or retries a submission.
-An account may instead send through an Aside Browser profile its owner already signed
-in to: the driver then opens one tab there through the Aside CLI and owns no profile.
+An account may instead send through a browser profile its owner already signed in to,
+of Aside Browser or, on macOS, of Google Chrome: the driver then opens one tab there
+(through the Aside CLI, or through Apple Events) and owns no profile.
 Browser UI contracts are in browser_driver.mjs; the durable job ledger remains
 the caller's authority. Both projects ship exactly the same bridge and driver.
 """
@@ -29,6 +30,7 @@ MAX_ENVELOPE = 48 * 1024
 PROVIDERS = {"duet": "duetomation", "duetomation": "duetomation",
              "muse": "musemation", "musemation": "musemation"}
 ASIDE_PROFILE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CHROME_PROFILE = re.compile(r"Default|Profile [1-9][0-9]{0,3}")
 
 
 class BrowserError(Exception):
@@ -55,6 +57,19 @@ def aside_command():
     return None
 
 
+def chrome_root():
+    """Where Google Chrome keeps its profiles on macOS."""
+    return Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+
+
+def chrome_tools():
+    """The system tools that reach Google Chrome on a Mac, or None elsewhere."""
+    if sys.platform != "darwin":
+        return None
+    tools = {name: shutil.which(tool) for name, tool in (("command", "osascript"), ("opener", "open"))}
+    return {name: str(Path(found).absolute()) for name, found in tools.items()} if all(tools.values()) else None
+
+
 def provider_url(provider, url):
     expected = "claude.ai" if provider == "duetomation" else "muse.ai"
     url = url or ("https://claude.ai/duet" if provider == "duetomation"
@@ -77,8 +92,9 @@ def provider_url(provider, url):
 class BrowserBridge:
     """One provider, one dedicated browser, one active turn.
 
-    With `aside`, an Aside Browser profile ID, the bridge sends through that already
-    signed-in profile instead. It then has no Chromium and no profile directory of its own.
+    With `aside`, an Aside Browser profile ID, or `chrome`, the directory name of a Google
+    Chrome profile on this Mac, the bridge sends through that already signed-in profile
+    instead. It then has no Chromium and no profile directory of its own.
 
     status() starts the owned browser if needed but never sends a model request.
     Leave a non-headless status session open for the owner to sign in. Duet needs
@@ -88,7 +104,7 @@ class BrowserBridge:
     """
 
     def __init__(self, provider, home, chromium, url=None, headless=False, account=DEFAULT_ACCOUNT,
-                 aside=None):
+                 aside=None, chrome=None):
         if provider not in PROVIDERS:
             raise BrowserError("unknown_browser_provider")
         if not valid_account(account):
@@ -96,18 +112,32 @@ class BrowserBridge:
         self.provider = PROVIDERS[provider]
         self.home = Path(home).expanduser().absolute()
         self.url = provider_url(self.provider, url)
-        self.aside = aside
-        if aside is None:
+        self.aside, self.chrome = aside, chrome
+        # The signed-in place this bridge sends through, as (kind, profile), or None for its own window.
+        self.attached = ("aside", aside) if aside is not None else ("chrome", chrome) if chrome is not None else None
+        if self.attached is None:
             self.chromium = str(Path(chromium or "").expanduser().absolute())
             if not chromium or not Path(self.chromium).is_file() or not os.access(self.chromium, os.X_OK):
                 raise BrowserError("chromium_missing")
-        else:
+        elif aside is not None and chrome is not None:
+            raise BrowserError("browser_session_refused")
+        elif aside is not None:
             if not isinstance(aside, str) or not ASIDE_PROFILE.fullmatch(aside):
                 raise BrowserError("aside_profile_refused")
             self.chromium = None
             self.command = aside_command()
             if not self.command:
                 raise BrowserError("aside_missing")
+        else:
+            if not isinstance(chrome, str) or not CHROME_PROFILE.fullmatch(chrome):
+                raise BrowserError("chrome_profile_refused")
+            self.chromium = None
+            self.tools = chrome_tools()
+            if not self.tools:
+                raise BrowserError("chrome_session_unsupported")
+            # Chrome would make a profile of a name it does not know. Only one that exists is used.
+            if not (chrome_root() / chrome / "Preferences").is_file():
+                raise BrowserError("chrome_profile_missing")
         self.headless = bool(headless)
         area = self.home / "browser"
         if account != DEFAULT_ACCOUNT:
@@ -130,7 +160,7 @@ class BrowserBridge:
         area = self.profile_path.parent
         if area != self.home / "browser":
             private_directory(area)
-        if self.aside is None:
+        if self.attached is None:
             self.profile = self.profile_path
             private_directory(self.profile)
         self.receipts = area / (self.provider + "-receipts")
@@ -148,7 +178,7 @@ class BrowserBridge:
         except BlockingIOError:
             lock.close()
             raise BrowserError("browser_profile_busy") from None
-        if self.aside is not None:
+        if self.attached is not None:
             self._lockfile = lock
             return
         marker = self.profile / "bridge-profile.json"
@@ -242,10 +272,12 @@ class BrowserBridge:
                 raise BrowserError("browser_driver_unavailable") from None
             threading.Thread(target=self._read, args=(self._process,), daemon=True).start()
         request = {"provider": self.provider, "receipts": str(self.receipts), "url": self.url}
-        if self.aside is None:
+        if self.attached is None:
             request.update(chromium=self.chromium, profile=str(self.profile), headless=self.headless)
-        else:
+        elif self.aside is not None:
             request["aside"] = {"profile": self.aside, "command": self.command}
+        else:
+            request["chrome"] = {"profile": self.chrome, **self.tools}
         try:
             self._rpc("start", request, 40)
         except BrowserError:
@@ -381,9 +413,9 @@ class BrowserBridge:
             process, lock = self._process, self._lockfile
             self._lockfile = None
         if process is not None:
-            if process.poll() is None and self.aside is not None and process.stdin:
-                # Aside keeps a tab nobody closed. At the end of its input the driver closes
-                # its tab and leaves, before the group is stopped.
+            if process.poll() is None and self.attached is not None and process.stdin:
+                # The owner's browser keeps a tab nobody closed. At the end of its input the
+                # driver closes its tab and leaves, before the group is stopped.
                 held = self._write.acquire(timeout=1)
                 try:
                     process.stdin.close()

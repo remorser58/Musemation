@@ -648,12 +648,12 @@ def run(args, home):
             urls = api_product.browser_urls(getattr(args, "browser_url", None) or saved.get("url"),
                                             saved.get("browser_accounts", {}))
             browser_binding = {}
-            attached = api_product.aside_profiles(saved)
+            attached = api_product.session_profiles(saved)
             try:
                 for name, url in urls.items():
                     bridge = BrowserBridge(MODELS[0], home, browser_chromium, url=url, account=name,
                                            headless=getattr(args, "browser_headless", False),
-                                           aside=attached.get(name))
+                                           **dict([attached[name]] if name in attached else []))
                     stack.callback(bridge.close)
                     bridge._prepare()
                     browser_binding[name] = binding(bridge, MODELS[0], bridge.url)
@@ -777,7 +777,7 @@ def main():
     serve.add_argument("--browser-url", help="Dedicated provider channel URL.")
     serve.add_argument("--browser-headless", action="store_true", help="Use an already signed-in profile.")
     serve.add_argument("--browser-attached", action="store_true",
-                       help="Every browser account uses an already signed-in Aside profile; use the 2api CLI.")
+                       help="Every browser account uses an already signed-in Aside or Chrome profile; use the 2api CLI.")
     serve.add_argument("--require-idle", action="store_true",
                        help="Refuse startup if the ledger has unfinished jobs.")
     serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))

@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from browser_bridge import BrowserBridge, BrowserError, MAX_ENVELOPE, provider_url
+from browser_bridge import BrowserBridge, BrowserError, MAX_ENVELOPE, chrome_tools, provider_url
 
 
 class BrowserBridgeTests(unittest.TestCase):
@@ -131,6 +131,74 @@ class BrowserBridgeTests(unittest.TestCase):
         tool = self.aside(profiles=[{"profileId": self.ASIDE, "label": "personal", "connected": False}])
         state = self.attached(tool).status()
         self.assertEqual((state["code"], state["ready"]), ("aside_profile_disconnected", False))
+
+    def chrome(self, **script):
+        """Scripted stand-ins for osascript, open and the Chrome they reach, and a Chrome profile folder."""
+        folder = TemporaryDirectory(prefix="twoapi-chrome-")
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        for name in ("osascript", "open"):
+            shutil.copyfile(Path(__file__).with_name("fake_osascript.cjs"), root / name)
+            (root / name).chmod(0o700)
+        (root / "chrome.json").write_text(json.dumps(script))
+        (root / "profiles" / "Profile 7").mkdir(parents=True)
+        (root / "profiles" / "Profile 7" / "Preferences").write_text("{}")
+        return root
+
+    def chrome_attached(self, root, profile="Profile 7", **kwargs):
+        tools = {"command": str(root / "osascript"), "opener": str(root / "open")}
+        with patch("browser_bridge.chrome_tools", return_value=tools), \
+                patch("browser_bridge.chrome_root", return_value=root / "profiles"):
+            bridge = BrowserBridge("musemation", self.home, None, chrome=profile, **kwargs)
+        self.addCleanup(bridge.close)
+        return bridge
+
+    def test_attached_chrome_profile_is_validated_before_anything_is_created(self):
+        root = self.chrome()
+        for refused in ("Profile 0", "../Default", "Guest Profile", "", 7):
+            with self.subTest(profile=refused), self.assertRaisesRegex(BrowserError, "chrome_profile_refused"):
+                self.chrome_attached(root, refused)
+        # Chrome makes a profile of a name it does not know, so a name without one is refused here.
+        with self.assertRaisesRegex(BrowserError, "chrome_profile_missing"):
+            self.chrome_attached(root, "Profile 8")
+        with self.assertRaisesRegex(BrowserError, "browser_session_refused"):
+            self.chrome_attached(root, aside=self.ASIDE)
+        with patch("browser_bridge.chrome_tools", return_value=None), \
+                self.assertRaisesRegex(BrowserError, "chrome_session_unsupported"):
+            BrowserBridge("musemation", self.home, None, chrome="Profile 7")
+        with patch.object(sys, "platform", "linux"):
+            self.assertIsNone(chrome_tools())
+        self.assertFalse((self.home / "browser").exists())
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_attached_chrome_profile_is_worked_through_the_real_driver(self):
+        page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
+                              "challenge": False, "quota": False},
+                "museSnapshot": {"href": None, "generating": False, "approval": False}}
+        root = self.chrome(page=page)
+        bridge = self.chrome_attached(root)
+        self.assertEqual(bridge.attached, ("chrome", "Profile 7"))
+        state = bridge.status()
+        self.assertEqual((state["code"], state["ready"]), ("ready", True))
+        self.assertTrue(bridge.show())
+        bridge.close()
+        # Chrome keeps a window nobody closed, so the tab goes before the process does.
+        asked = [json.loads(line) for line in (root / "chrome.log").read_text().splitlines()]
+        steps = [row["op"] for row in asked if row["op"] != "evaluate"]
+        # The helper and the window are started side by side. What follows them has one order.
+        self.assertEqual((sorted(steps[:2]), steps[2:]),
+                         (["open", "session"], ["goto", "commit", "front", "activate", "close", "exit"]))
+        self.assertIn("--profile-directory=Profile 7", next(row for row in asked if row["op"] == "open")["args"])
+        self.assertEqual(json.loads((root / "chrome.windows").read_text()), [])
+        self.assertFalse(bridge.profile_path.exists())
+        self.assertEqual(bridge.receipts.stat().st_mode & 0o777, 0o700)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_attached_chrome_profile_that_takes_no_scripts_names_the_cause_and_stays_open(self):
+        root = self.chrome(scripting=False)
+        state = self.chrome_attached(root).status()
+        self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("chrome_scripting_off", False, False))
+        self.assertEqual(len(json.loads((root / "chrome.windows").read_text())), 1)
 
     def test_existing_unmarked_profile_is_not_adopted(self):
         bridge = self.bridge()

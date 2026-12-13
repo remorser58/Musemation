@@ -24,9 +24,12 @@ const bounded = (value, size) => typeof value === 'string' && value.isWellFormed
 const codeOf = error => /^[a-z_]{1,80}$/.test(error?.code ?? '') ? error.code : 'browser_operation_failed';
 
 const ASIDE_PROFILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CHROME_PROFILE = /^(?:Default|Profile [1-9][0-9]{0,3})$/;
 // JSON for a line of its own, or for JavaScript source. JSON leaves U+2028 and U+2029 as they are,
 // and a reader that works line by line breaks the text there.
 const wire = value => JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+// The same in ASCII alone, for a reader that takes bytes as they come and could split a character.
+const ascii = value => JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
 export function canonicalConfig(raw) {
   if (!raw || !['duetomation', 'musemation'].includes(raw.provider)) throw fail('unknown_browser_provider');
@@ -38,13 +41,17 @@ export function canonicalConfig(raw) {
       !(duet ? /^\/duet(?:\/chan_[A-Za-z0-9]{8,64})?\/?$/.test(url.pathname) : /^\/(?:thread\/new\/?)?$/.test(url.pathname))) {
     throw fail('browser_url_refused');
   }
-  // An attached session sends through an Aside Browser profile its owner already signed in to.
-  // It has no Chromium and no profile directory of its own, only the receipts.
-  const aside = raw.aside ?? null;
+  // An attached session sends through a browser profile its owner already signed in to: an Aside
+  // Browser profile, or a Google Chrome profile on macOS. It has no Chromium and no profile
+  // directory of its own, only the receipts.
+  const aside = raw.aside ?? null, chrome = raw.chrome ?? null;
   if (aside && (typeof aside.profile !== 'string' || !ASIDE_PROFILE.test(aside.profile) ||
       typeof aside.command !== 'string' || !path.isAbsolute(aside.command))) throw fail('browser_session_refused');
-  const owned = aside ? ['receipts'] : ['profile', 'receipts'];
-  for (const name of aside ? owned : ['chromium', ...owned]) {
+  if (chrome && (aside || typeof chrome.profile !== 'string' || !CHROME_PROFILE.test(chrome.profile) ||
+      [chrome.command, chrome.opener].some(file => typeof file !== 'string' || !path.isAbsolute(file)))) throw fail('browser_session_refused');
+  const attached = aside || chrome;
+  const owned = attached ? ['receipts'] : ['profile', 'receipts'];
+  for (const name of attached ? owned : ['chromium', ...owned]) {
     if (typeof raw[name] !== 'string' || !path.isAbsolute(raw[name])) throw fail('browser_path_refused');
   }
   for (const name of owned) {
@@ -53,9 +60,10 @@ export function canonicalConfig(raw) {
         fs.realpathSync(raw[name]) !== raw[name]) throw fail('browser_directory_refused');
   }
   const channel = duet ? url.pathname.split('/')[2] || null : null;
-  if (aside) {
+  if (attached) {
     return { provider: raw.provider, chromium: null, profile: null, receipts: raw.receipts, url: url.href,
-      headless: false, channel, aside: { profile: aside.profile, command: aside.command } };
+      headless: false, channel, aside: aside && { profile: aside.profile, command: aside.command },
+      chrome: chrome && { profile: chrome.profile, command: chrome.command, opener: chrome.opener } };
   }
   const marker = readPrivate(path.join(raw.profile, 'bridge-profile.json'), 256);
   if (marker?.provider !== raw.provider || marker?.format !== 1 || marker?.purpose !== 'dedicated-2api-browser') {
@@ -251,13 +259,10 @@ export class Page {
   }
 }
 
-// An Aside Browser profile its owner already signed in to, reached through Aside's own MCP
-// server. The driver opens one background tab there and runs the same fixed page functions in
-// it. It reads no other tab, cookie or saved password, and Aside closes the tab when this
-// process ends.
-export class AsideLink {
-  constructor(child, title) {
-    this.child = child; this.title = title; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false;
+// A helper process that answers each JSON line it is given with one JSON line of the same id.
+class LineLink {
+  constructor(child) {
+    this.child = child; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       this.buffer += chunk;
@@ -269,8 +274,7 @@ export class AsideLink {
         const waiting = this.pending.get(data?.id);
         if (!waiting) continue;
         this.pending.delete(data.id); clearTimeout(waiting.timer);
-        if (data.error) waiting.reject(fail('aside_protocol_error'));
-        else waiting.resolve(data.result || {});
+        waiting.resolve(data);
       }
     });
     child.once('error', () => this.disconnect());
@@ -278,6 +282,50 @@ export class AsideLink {
     child.stdin.on('error', () => this.disconnect());
     child.stdout.once('end', () => this.disconnect());
   }
+  // Sends the line `message` makes of a fresh id and gives the line that answers it.
+  send(message, ms) {
+    if (this.dead) return Promise.reject(fail('browser_disconnected'));
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdin.write(message(id) + '\n', error => {
+        if (error) this.disconnect();
+      });
+    });
+  }
+  disconnect() {
+    if (this.dead && this.pending.size === 0) return;
+    this.dead = true;
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
+    this.pending.clear();
+  }
+  // Ends the helper's input and waits for it to go. A helper that stays is stopped.
+  async leave() {
+    this.disconnect();
+    const child = this.child;
+    const exited = () => child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
+    const waitExit = ms => new Promise(resolve => {
+      if (exited()) return resolve(true);
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(exited()); };
+      const timer = setTimeout(done, ms);
+      child.once('exit', done);
+    });
+    child.stdin.destroy();
+    if (!(await waitExit(1000))) {
+      child.kill('SIGTERM');
+      if (!(await waitExit(500))) { child.kill('SIGKILL'); await waitExit(500); }
+    }
+    child.stdout.destroy();
+  }
+}
+
+// An Aside Browser profile its owner already signed in to, reached through Aside's own MCP
+// server. The driver opens one background tab there and runs the same fixed page functions in
+// it. It reads no other tab, cookie or saved password, and Aside closes the tab when this
+// process ends.
+export class AsideLink extends LineLink {
+  constructor(child, title) { super(child); this.title = title; }
   static async open(config) {
     const link = new AsideLink(spawn(config.aside.command, ['mcp', '--profile', config.aside.profile],
       { stdio: ['pipe', 'pipe', 'ignore'] }), config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api');
@@ -288,16 +336,10 @@ export class AsideLink {
     } catch { await link.close(); throw fail('aside_unavailable'); }
     return link;
   }
-  call(method, params, ms) {
-    if (this.dead) return Promise.reject(fail('browser_disconnected'));
-    const id = ++this.sequence;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(wire({ jsonrpc: '2.0', id, method, params }) + '\n', error => {
-        if (error) this.disconnect();
-      });
-    });
+  async call(method, params, ms) {
+    const data = await this.send(id => wire({ jsonrpc: '2.0', id, method, params }), ms);
+    if (data.error) throw fail('aside_protocol_error');
+    return data.result || {};
   }
   // One call of Aside's REPL. The answer is the line that starts with a mark only this call
   // knows, so no page text can pose as it. Without that line the printed text is the error.
@@ -317,30 +359,10 @@ export class AsideLink {
       'catch (error) { console.log(' + mark + ' + JSON.stringify({ ok: false })); }', ms);
     try { return JSON.parse(answer); } catch { return { ok: false }; }
   }
-  disconnect() {
-    if (this.dead && this.pending.size === 0) return;
-    this.dead = true;
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
-    this.pending.clear();
-  }
+  // Aside also closes the tabs of an MCP session when its process ends.
   async close() {
     if (!this.dead) { try { await this.run('if (typeof twoapiTab !== "undefined") await closeTab(twoapiTab); return true;', 2000); } catch {} }
-    this.disconnect();
-    const child = this.child;
-    const exited = () => child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
-    const waitExit = ms => new Promise(resolve => {
-      if (exited()) return resolve(true);
-      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(exited()); };
-      const timer = setTimeout(done, ms);
-      child.once('exit', done);
-    });
-    child.stdin.destroy();
-    // Aside closes the tabs of an MCP session when its process ends.
-    if (!(await waitExit(1000))) {
-      child.kill('SIGTERM');
-      if (!(await waitExit(500))) { child.kill('SIGKILL'); await waitExit(500); }
-    }
-    child.stdout.destroy();
+    await this.leave();
   }
 }
 
@@ -380,6 +402,154 @@ export class AsidePage {
   async show() { await this.link.run('await twoapiTab.bringToFront(); return true;', 5000); }
 }
 
+// What the driver has osascript run to reach Google Chrome on macOS: one JSON line in, one out,
+// ASCII only. It touches the one tab it is told about and nothing else of the browser.
+function chromeHelper() {
+  const chrome = Application('com.google.Chrome');
+  const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
+  const tab = request => chrome.windows.byId(request.window).tabs.byId(request.tab);
+  const gone = () => Object.assign(new Error('gone'), { errorNumber: -1728 });
+  const act = request => {
+    if (request.op === 'find') {
+      if (!chrome.running()) return {};
+      for (const window of chrome.windows()) for (const item of window.tabs()) {
+        if (String(item.url()).endsWith(request.marker)) return { window: window.id(), tab: item.id() };
+      }
+      return {};
+    }
+    // An event to a Chrome that has quit would start it again.
+    if (!chrome.running()) throw gone();
+    if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
+    if (request.op === 'goto') tab(request).url = request.url;
+    else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
+    else if (request.op === 'close') tab(request).close();
+    return {};
+  };
+  // -1728, -1719: the tab or its window is gone. -1743: macOS does not let this program control
+  // Chrome. 12, 13: Chrome's own refusals to run a script, by the profile's setting or by policy.
+  const codes = { '-1728': 'gone', '-1719': 'gone', '-1743': 'chrome_automation_denied',
+    12: 'chrome_scripting_off', 13: 'chrome_scripting_blocked' };
+  let buffer = '';
+  for (;;) {
+    const data = input.availableData;
+    // The length arrives as text, and "0" is truthy.
+    if (Number(data.length) === 0) return;
+    buffer += $.NSString.alloc.initWithDataEncoding(data, $.NSASCIIStringEncoding).js;
+    for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+      let request, answer;
+      try { request = JSON.parse(line); } catch { continue; }
+      try { answer = { id: request.id, result: act(request) }; }
+      catch (error) { answer = { id: request.id, error: codes[error.errorNumber] || 'chrome_request_failed' }; }
+      const text = JSON.stringify(answer).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+      output.writeData($(text + '\n').dataUsingEncoding($.NSASCIIStringEncoding));
+    }
+  }
+}
+
+// Chrome gives a script's value at once and runs it in a world of its own, which the page's own
+// scripts cannot read. A promise is kept there under a name only this call knows and asked for again.
+export function chromeCall(fn, arg, slot) {
+  let out;
+  try { out = fn(arg); } catch { return JSON.stringify({ ok: false }); }
+  if (!out || typeof out.then !== 'function') return JSON.stringify({ ok: true, value: out ?? null });
+  const calls = globalThis.__private2apiCalls ||= {};
+  calls[slot] = null;
+  out.then(value => { calls[slot] = { ok: true, value: value ?? null }; }, () => { calls[slot] = { ok: false }; });
+  return JSON.stringify({ pending: true });
+}
+export function chromePoll(slot) {
+  const calls = globalThis.__private2apiCalls;
+  if (!calls || !(slot in calls)) return JSON.stringify({ ok: false });
+  if (!calls[slot]) return JSON.stringify({ pending: true });
+  const done = calls[slot];
+  delete calls[slot];
+  return JSON.stringify(done);
+}
+
+// A Google Chrome profile its owner already signed in to, on macOS. The driver has Chrome open
+// one window of its own in that profile and runs the same fixed page functions in its tab through
+// Apple Events, which the owner allows per profile (View > Developer > Allow JavaScript from
+// Apple Events). It reads no other tab, cookie or saved password.
+export class ChromeLink extends LineLink {
+  static open(config) {
+    return new ChromeLink(spawn(config.chrome.command, ['-l', 'JavaScript', '-e',
+      'ObjC.import("Foundation");\nfunction run() { (' + chromeHelper.toString() + ')(); }'], { stdio: ['pipe', 'pipe', 'ignore'] }));
+  }
+  async call(op, args, ms) {
+    const answer = await this.send(id => ascii({ id, op, ...args }), ms);
+    if (!answer.error) return answer.result || {};
+    // A tab its owner closed cannot come back: the bridge must start a new session.
+    if (answer.error === 'gone') { this.disconnect(); throw fail('browser_disconnected'); }
+    throw fail(answer.error);
+  }
+  async close() {
+    if (!this.dead && this.owned) { try { await this.call('close', this.owned, 3000); } catch {} }
+    await this.leave();
+  }
+}
+
+// The same two operations as Page, carried out in the attached profile's tab.
+export class ChromePage {
+  constructor(link, where) { this.link = link; this.where = where; }
+  static async create(link, config, wait = 20000) {
+    // LaunchServices hands the request to the Chrome that runs already, or starts it, so Chrome is
+    // never a child of this process. The marked page tells the new window from the owner's own.
+    const marker = '2api-' + randomUUID();
+    const opened = await new Promise(resolve => {
+      const opener = spawn(config.chrome.opener, ['-n', '-g', '-b', 'com.google.Chrome', '--args',
+        '--profile-directory=' + config.chrome.profile, '--new-window', 'data:text/plain,' + marker], { stdio: 'ignore' });
+      opener.once('error', () => resolve(false));
+      opener.once('exit', code => resolve(code === 0));
+    });
+    if (!opened) throw fail('chrome_window_unavailable');
+    for (const until = Date.now() + wait; ;) {
+      let found = {};
+      try { found = await link.call('find', { marker }, 10000); }
+      catch (error) { if (error.code !== 'chrome_request_failed') throw error; }  // Chrome may still be starting
+      if (found.window != null) { link.owned = { window: found.window, tab: found.tab }; break; }
+      if (Date.now() >= until) throw fail('chrome_window_unavailable');
+      await sleep(150);
+    }
+    const page = new ChromePage(link, link.owned);
+    // With scripts off the window stays, and status says so until the owner turns them on.
+    try { await page.navigate(config.url); }
+    catch (error) { if (error.code !== 'chrome_scripting_off') throw error; }
+    return page;
+  }
+  async evaluate(fn, arg = null, ms = 15000) {
+    const until = Date.now() + ms, slot = randomUUID();
+    const read = async source => {
+      const { value } = await this.link.call('run', { ...this.where, source }, Math.max(1, until - Date.now()));
+      try { return JSON.parse(value); } catch { throw fail('browser_page_changed'); }
+    };
+    let answer = await read('(' + chromeCall.toString() + ')(' + fn.toString() + ', ' + ascii(arg) + ', ' + ascii(slot) + ')');
+    while (answer?.pending) {
+      if (Date.now() >= until) throw fail('browser_protocol_timeout');
+      await sleep(20);
+      answer = await read('(' + chromePoll.toString() + ')(' + ascii(slot) + ')');
+    }
+    if (answer?.ok) return answer.value;
+    throw fail('browser_page_changed');
+  }
+  async navigate(url, timeout = 20000) {
+    const until = Date.now() + timeout, leaving = randomUUID();
+    // The document that is about to go carries a mark. A page without it is the new one.
+    try { await this.evaluate(mark => { globalThis.__private2apiLeaving = mark; return true; }, leaving, 3000); }
+    catch (error) { if (error.code === 'browser_disconnected') throw error; }
+    await this.link.call('goto', { ...this.where, url }, 10000);
+    while (Date.now() < until) {
+      try {
+        if (await this.evaluate(mark => globalThis.__private2apiLeaving !== mark && location.protocol === 'https:' &&
+            document.readyState === 'complete', leaving, Math.max(1000, until - Date.now()))) return;
+      } catch (error) { if (!['browser_page_changed', 'browser_protocol_timeout'].includes(error.code)) throw error; }
+      await sleep(100);
+    }
+    throw fail('browser_navigation_timeout');
+  }
+  async show() { await this.link.call('show', this.where, 5000); }
+}
+
 // These fixed functions execute inside the owned page. Arguments are JSON data;
 // no response, prompt, DOM text or model text is evaluated as host code.
 export function pageFacts(provider) {
@@ -409,8 +579,17 @@ export function museSnapshot(token = null) {
   const agents = all.filter(el => /hatch-agent-bubble-bg/.test(el.className));
   const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')].some(shown);
   const input = [...document.querySelectorAll('textarea')].find(shown);
-  return { href: location.href, userCount: users.length, lastUser: (users.at(-1)?.innerText || '').trim(),
-    agentCount: agents.length, text: agents.map(el => (el.innerText || '').trim()).filter(Boolean).join('\n\n'), generating: stop,
+  // A bubble opens with a label that only screen readers get ("You:"). It is not part of the message.
+  const said = el => {
+    let text = el.innerText || '';
+    for (const label of el.querySelectorAll('.sr-only')) {
+      const lead = label.innerText || '';
+      if (lead && text.startsWith(lead)) text = text.slice(lead.length);
+    }
+    return text.trim();
+  };
+  return { href: location.href, userCount: users.length, lastUser: users.length ? said(users.at(-1)) : '',
+    agentCount: agents.length, text: agents.map(said).filter(Boolean).join('\n\n'), generating: stop,
     approval: [...document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')].some(shown),
     inputEmpty: !!input && !input.value,
     watch: token && globalThis.__private2apiWatch?.token === token ? {
@@ -658,10 +837,12 @@ export class BrowserDriver {
     this.activityAt = 0; this.activityWait = 0;
   }
   async start() {
-    if (!this.page && this.config.aside) {
-      this.pipe = await AsideLink.open(this.config);
-      try { this.page = await AsidePage.create(this.pipe, this.config.url); }
-      catch (error) { await this.pipe.close(); throw error; }
+    if (!this.page && (this.config.aside || this.config.chrome)) {
+      this.pipe = this.config.aside ? await AsideLink.open(this.config) : ChromeLink.open(this.config);
+      try {
+        this.page = this.config.aside ? await AsidePage.create(this.pipe, this.config.url) :
+          await ChromePage.create(this.pipe, this.config);
+      } catch (error) { await this.pipe.close(); throw error; }
     } else if (!this.page) {
       this.pipe = CdpPipe.launch(this.config);
       this.page = await Page.create(this.pipe);
