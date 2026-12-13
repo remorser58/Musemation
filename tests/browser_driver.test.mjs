@@ -2,13 +2,15 @@
 // TWOAPI_TEST_CHROMIUM=/absolute/path/to/chrome enables the native DOM smoke.
 // The fixture uses a fresh temporary profile, denies DNS, and retains sandboxing.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { BrowserDriver, CdpPipe, ChromeLink, ChromePage, Page, Receipts, canonicalConfig, chromeCall, chromePoll,
   compose, duetSnapshot, museSnapshot, pageFacts, readDuetWatch, sendReady, serveProtocol, startDuetWatch,
@@ -813,6 +815,25 @@ test('a prompt reaches the Chrome tab as data, in plain ASCII lines, whatever ch
   assert.deepEqual([seen.fn, seen.arg], ['compose', { provider: 'musemation', prompt }]);
   assert.equal(chrome.asked().some(row => ['close', 'input'].includes(row.op)), false);
   await driver.close();
+});
+
+test('the Chrome window goes with the session, even when the driver is killed outright', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage });
+  const driver = spawn(process.execPath, [fileURLToPath(new URL('../browser_driver.mjs', import.meta.url))],
+    { stdio: ['pipe', 'pipe', 'ignore'] });
+  t.after(() => driver.kill('SIGKILL'));
+  const lines = readline.createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+  const ask = async request => { driver.stdin.write(JSON.stringify(request) + '\n'); return JSON.parse((await lines.next()).value); };
+  assert.deepEqual((await ask({ id: 1, op: 'start', provider: config.provider, receipts: config.receipts, url: config.url,
+    chrome: config.chrome })).result, { started: true, provider: 'musemation' });
+  assert.equal(chrome.windows().length, 1);
+  assert.equal((await ask({ id: 2, op: 'status' })).result.code, 'ready');
+  const gone = new Promise(resolve => driver.once('exit', resolve));
+  driver.kill('SIGKILL');
+  await gone;
+  for (const until = Date.now() + 5000; chrome.windows().length && Date.now() < until;) await pause(20);
+  assert.deepEqual(chrome.windows(), []);
+  assert.equal(chrome.asked().at(-1).op, 'close');
 });
 
 test("Muse's label for screen readers is not read as part of a message", () => {

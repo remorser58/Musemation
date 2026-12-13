@@ -409,11 +409,12 @@ function chromeHelper() {
   const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
   const tab = request => chrome.windows.byId(request.window).tabs.byId(request.tab);
   const gone = () => Object.assign(new Error('gone'), { errorNumber: -1728 });
+  let owned = null;
   const act = request => {
     if (request.op === 'find') {
       if (!chrome.running()) return {};
       for (const window of chrome.windows()) for (const item of window.tabs()) {
-        if (String(item.url()).endsWith(request.marker)) return { window: window.id(), tab: item.id() };
+        if (String(item.url()).endsWith(request.marker)) return owned = { window: window.id(), tab: item.id() };
       }
       return {};
     }
@@ -422,7 +423,6 @@ function chromeHelper() {
     if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
     if (request.op === 'goto') tab(request).url = request.url;
     else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
-    else if (request.op === 'close') tab(request).close();
     return {};
   };
   // -1728, -1719: the tab or its window is gone. -1743: macOS does not let this program control
@@ -432,8 +432,12 @@ function chromeHelper() {
   let buffer = '';
   for (;;) {
     const data = input.availableData;
-    // The length arrives as text, and "0" is truthy.
-    if (Number(data.length) === 0) return;
+    // The length arrives as text, and "0" is truthy. The end of the input is the end of the
+    // session, however the driver went, and the tab goes with it.
+    if (Number(data.length) === 0) {
+      try { if (owned && chrome.running()) tab(owned).close(); } catch {}
+      return;
+    }
     buffer += $.NSString.alloc.initWithDataEncoding(data, $.NSASCIIStringEncoding).js;
     for (let end; (end = buffer.indexOf('\n')) !== -1;) {
       const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
@@ -472,9 +476,12 @@ export function chromePoll(slot) {
 // Apple Events, which the owner allows per profile (View > Developer > Allow JavaScript from
 // Apple Events). It reads no other tab, cookie or saved password.
 export class ChromeLink extends LineLink {
+  // The helper closes the session's tab when its input ends, so it has to outlast the driver: it
+  // stands outside the group a stop is sent to, and does not take the signals of a stop itself.
   static open(config) {
-    return new ChromeLink(spawn(config.chrome.command, ['-l', 'JavaScript', '-e',
-      'ObjC.import("Foundation");\nfunction run() { (' + chromeHelper.toString() + ')(); }'], { stdio: ['pipe', 'pipe', 'ignore'] }));
+    return new ChromeLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', config.chrome.command, '-l', 'JavaScript', '-e',
+      'ObjC.import("Foundation");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
+    { stdio: ['pipe', 'pipe', 'ignore'], detached: true }));
   }
   async call(op, args, ms) {
     const answer = await this.send(id => ascii({ id, op, ...args }), ms);
@@ -483,10 +490,7 @@ export class ChromeLink extends LineLink {
     if (answer.error === 'gone') { this.disconnect(); throw fail('browser_disconnected'); }
     throw fail(answer.error);
   }
-  async close() {
-    if (!this.dead && this.owned) { try { await this.call('close', this.owned, 3000); } catch {} }
-    await this.leave();
-  }
+  async close() { await this.leave(); }
 }
 
 // The same two operations as Page, carried out in the attached profile's tab.
@@ -503,15 +507,15 @@ export class ChromePage {
       opener.once('exit', code => resolve(code === 0));
     });
     if (!opened) throw fail('chrome_window_unavailable');
+    let found = {};
     for (const until = Date.now() + wait; ;) {
-      let found = {};
       try { found = await link.call('find', { marker }, 10000); }
       catch (error) { if (error.code !== 'chrome_request_failed') throw error; }  // Chrome may still be starting
-      if (found.window != null) { link.owned = { window: found.window, tab: found.tab }; break; }
+      if (found.window != null) break;
       if (Date.now() >= until) throw fail('chrome_window_unavailable');
       await sleep(150);
     }
-    const page = new ChromePage(link, link.owned);
+    const page = new ChromePage(link, { window: found.window, tab: found.tab });
     // With scripts off the window stays, and status says so until the owner turns them on.
     try { await page.navigate(config.url); }
     catch (error) { if (error.code !== 'chrome_scripting_off') throw error; }
