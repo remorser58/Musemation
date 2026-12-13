@@ -294,8 +294,9 @@ class BrowserBridgeTests(unittest.TestCase):
         def assert_group_stopped(group):
             rows = subprocess.run([shutil.which("ps"), "-axo", "pid=,pgid=,stat="],
                                   capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
-            live = [row.strip() for row in rows if len(row.split()) == 3
-                    and row.split()[1] == str(group) and not row.split()[2].startswith("Z")]
+            # A killed process may still be on its way out when the leader has gone: macOS marks it E.
+            live = [row.strip() for row in rows if len(row.split()) == 3 and row.split()[1] == str(group)
+                    and not row.split()[2].startswith("Z") and "E" not in row.split()[2]]
             self.assertEqual(live, [], "owned Chromium process group survived cleanup")
 
         first, pids = launch(bridge)

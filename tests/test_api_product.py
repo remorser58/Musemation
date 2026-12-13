@@ -235,6 +235,24 @@ class ProductSetupTests(unittest.TestCase):
             with self.subTest(command=command), mock.patch.object(browser_bridge, "aside_command", return_value=command):
                 self.assertEqual(api.aside_listing(), expected)
 
+    def test_changing_how_an_account_signs_in_waits_for_its_queued_work(self):
+        self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
+        db = Ledger(self.home / "jobs.sqlite3", browser_binding="a" * 64)
+        if hasattr(db, "set_plan_consent"):
+            db.set_plan_consent(True)
+        job = db.submit("queued", {"model": MODEL, "prompt": "fixture"})[0]
+        saved = (self.home / api.CONFIG_NAME).read_bytes()
+        for change in (["--aside-profile", self.OTHER], ["--aside-profile", "off", "--chromium", sys.executable]):
+            with self.subTest(change=change):
+                refused = self.command("setup", *change)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertNotIn("Traceback", refused.stderr)
+                self.assertEqual((self.home / api.CONFIG_NAME).read_bytes(), saved)
+        db.cancel(job["id"])
+        moved = self.command("setup", "--aside-profile", self.OTHER)
+        self.assertEqual(moved.returncode, 0, moved.stderr)
+        self.assertEqual(api.read_config(self.home)["aside_profiles"], {"default": self.OTHER})
+
     def test_doctor_names_an_attached_profile_whose_window_is_closed_or_gone(self):
         self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
 
