@@ -726,12 +726,30 @@ test('a move in the Chrome tab is over only when the new document is there', asy
   const driver = new BrowserDriver(config);
   t.after(() => driver.close());
   await driver.start();
-  // The address is the same as before, so only a new document tells the move from the old page.
-  chrome.set({ page: musePage, commitAfter: 3 });
+  // The address is the same as before, and for a moment the tab does not say that it loads: only
+  // a new document tells the move from the old page.
+  chrome.set({ page: musePage, startAfter: 2, commitAfter: 3 });
   await driver.page.navigate('https://muse.ai/thread/new');
   assert.deepEqual(chrome.asked().filter(row => ['goto', 'commit'].includes(row.op)).map(row => row.op),
     ['goto', 'commit', 'goto', 'commit']);
   await driver.close();
+});
+
+test('a script whose answer never comes costs one helper, not the session or its tab', async t => {
+  const { chrome, config } = chromeSession(t, { page: musePage });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  chrome.set({ page: musePage, hang: true });
+  driver.pipe.patience = 200;
+  // The script may have run, so it is not sent again. Its page counts as changed.
+  await assert.rejects(driver.page.evaluate(museSnapshot), { code: 'browser_page_changed' });
+  driver.pipe.patience = 5000;
+  const after = await driver.status();
+  assert.deepEqual([after.code, after.restart_required, chrome.windows().length], ['ready', false, 1]);
+  await driver.close();
+  // The helper that took over was told which tab is the session's, and closes it.
+  assert.deepEqual([chrome.windows(), chrome.asked().at(-1).op], [[], 'close']);
 });
 
 test('a page function that answers later in the Chrome tab is asked again until it does', async t => {

@@ -421,7 +421,9 @@ function chromeHelper() {
     // An event to a Chrome that has quit would start it again.
     if (!chrome.running()) throw gone();
     if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
-    if (request.op === 'goto') tab(request).url = request.url;
+    if (request.op === 'state') return { loading: tab(request).loading() === true };
+    if (request.op === 'own') owned = { window: request.window, tab: request.tab };
+    else if (request.op === 'goto') tab(request).url = request.url;
     else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
     return {};
   };
@@ -475,22 +477,45 @@ export function chromePoll(slot) {
 // one window of its own in that profile and runs the same fixed page functions in its tab through
 // Apple Events, which the owner allows per profile (View > Developer > Allow JavaScript from
 // Apple Events). It reads no other tab, cookie or saved password.
-export class ChromeLink extends LineLink {
+export class ChromeLink {
+  // How long a helper may take over one step before its answer counts as lost. It is far more
+  // than a step takes, and never the time a caller has left: a healthy helper is not replaced.
+  constructor(config) { this.config = config; this.dead = false; this.owned = null; this.patience = 5000; this.helper = this.start(); }
+  static open(config) { return new ChromeLink(config); }
   // The helper closes the session's tab when its input ends, so it has to outlast the driver: it
   // stands outside the group a stop is sent to, and does not take the signals of a stop itself.
-  static open(config) {
-    return new ChromeLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', config.chrome.command, '-l', 'JavaScript', '-e',
+  start() {
+    return new LineLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', this.config.chrome.command, '-l', 'JavaScript', '-e',
       'ObjC.import("Foundation");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
     { stdio: ['pipe', 'pipe', 'ignore'], detached: true }));
   }
-  async call(op, args, ms) {
-    const answer = await this.send(id => ascii({ id, op, ...args }), ms);
-    if (!answer.error) return answer.result || {};
-    // A tab its owner closed cannot come back: the bridge must start a new session.
-    if (answer.error === 'gone') { this.disconnect(); throw fail('browser_disconnected'); }
-    throw fail(answer.error);
+  async call(op, args) {
+    if (this.dead) throw fail('browser_disconnected');
+    let answer;
+    try { answer = await this.helper.send(id => ascii({ id, op, ...args }), this.patience); }
+    catch (error) {
+      if (error.code !== 'browser_protocol_timeout') { this.dead = true; throw error; }
+      // Chrome drops the answer of a script whose document is replaced under it, and the helper
+      // then waits for that answer for minutes. Another helper takes over the same tab. The
+      // script may have run, so it is not sent again: its page changed.
+      this.helper.disconnect(); this.helper.child.kill('SIGKILL');
+      this.helper = this.start();
+      if (this.owned) {
+        try { await this.helper.send(id => ascii({ id, op: 'own', ...this.owned }), this.patience); }
+        catch { this.dead = true; throw fail('browser_disconnected'); }
+      }
+      throw fail('browser_page_changed');
+    }
+    if (answer.error === 'gone') {
+      // A tab its owner closed cannot come back: the bridge must start a new session.
+      this.dead = true;
+      throw fail('browser_disconnected');
+    }
+    if (answer.error) throw fail(answer.error);
+    if (op === 'find' && answer.result?.window != null) this.owned = answer.result;
+    return answer.result || {};
   }
-  async close() { await this.leave(); }
+  async close() { this.dead = true; await this.helper.leave(); }
 }
 
 // The same two operations as Page, carried out in the attached profile's tab.
@@ -509,8 +534,8 @@ export class ChromePage {
     if (!opened) throw fail('chrome_window_unavailable');
     let found = {};
     for (const until = Date.now() + wait; ;) {
-      try { found = await link.call('find', { marker }, 10000); }
-      catch (error) { if (error.code !== 'chrome_request_failed') throw error; }  // Chrome may still be starting
+      try { found = await link.call('find', { marker }); }
+      catch (error) { if (!['chrome_request_failed', 'browser_page_changed'].includes(error.code)) throw error; }  // Chrome may still be starting
       if (found.window != null) break;
       if (Date.now() >= until) throw fail('chrome_window_unavailable');
       await sleep(150);
@@ -524,7 +549,7 @@ export class ChromePage {
   async evaluate(fn, arg = null, ms = 15000) {
     const until = Date.now() + ms, slot = randomUUID();
     const read = async source => {
-      const { value } = await this.link.call('run', { ...this.where, source }, Math.max(1, until - Date.now()));
+      const { value } = await this.link.call('run', { ...this.where, source });
       try { return JSON.parse(value); } catch { throw fail('browser_page_changed'); }
     };
     let answer = await read('(' + chromeCall.toString() + ')(' + fn.toString() + ', ' + ascii(arg) + ', ' + ascii(slot) + ')');
@@ -541,17 +566,19 @@ export class ChromePage {
     // The document that is about to go carries a mark. A page without it is the new one.
     try { await this.evaluate(mark => { globalThis.__private2apiLeaving = mark; return true; }, leaving, 3000); }
     catch (error) { if (error.code === 'browser_disconnected') throw error; }
-    await this.link.call('goto', { ...this.where, url }, 10000);
+    await this.link.call('goto', { ...this.where, url });
     while (Date.now() < until) {
       try {
-        if (await this.evaluate(mark => globalThis.__private2apiLeaving !== mark && location.protocol === 'https:' &&
-            document.readyState === 'complete', leaving, Math.max(1000, until - Date.now()))) return;
+        // No script while the tab loads: the answer of one that meets the new document is lost.
+        if (!(await this.link.call('state', this.where)).loading &&
+            await this.evaluate(mark => globalThis.__private2apiLeaving !== mark && location.protocol === 'https:' &&
+              document.readyState === 'complete', leaving, 2000)) return;
       } catch (error) { if (!['browser_page_changed', 'browser_protocol_timeout'].includes(error.code)) throw error; }
       await sleep(100);
     }
     throw fail('browser_navigation_timeout');
   }
-  async show() { await this.link.call('show', this.where, 5000); }
+  async show() { await this.link.call('show', this.where); }
 }
 
 // These fixed functions execute inside the owned page. Arguments are JSON data;

@@ -9,7 +9,9 @@
 //   running       false: Chrome has quit
 //   window        false: `open` succeeds and no window appears
 //   openFails     true: `open` leaves with status 1
-//   commitAfter   a move to another address takes this many later scripts to arrive
+//   startAfter    a move begins only after the tab was asked this many times whether it loads
+//   commitAfter   once begun, it takes this many later steps (scripts or such questions) to arrive
+//   hang          true: the next script never answers (the setting is taken back as it is used)
 //   dropTabAfter  the owner closes the tab after this many page functions
 // As osascript it runs the helper source it is given, unchanged, against that Chrome. Everything
 // Chrome is asked goes to `<dir>/chrome.log`, one JSON object a line.
@@ -63,18 +65,32 @@ function tabObject(windowId, tabId) {
     get url() { return () => row().url; },
     set url(value) {
       note({ op: 'goto', url: value });
-      page().next = { url: value, left: live().commitAfter || 0 };
+      page().next = { url: value, wait: live().startAfter || 0, left: live().commitAfter || 0 };
+    },
+    // A move that has begun comes one step nearer, and arrives when none is left.
+    advance() {
+      const shown = page();
+      if (!shown.next || shown.next.wait > 0 || shown.next.left-- > 0) return shown;
+      const { url } = shown.next;
+      keep(windows().map(item => item.tab === String(tabId) ? { ...item, url } : item));
+      pages.set(String(tabId), world(url));
+      note({ op: 'commit', url });
+      return pages.get(String(tabId));
+    },
+    loading() {
+      const shown = page();
+      if (shown.next && shown.next.wait > 0) { shown.next.wait -= 1; return false; }
+      return !!this.advance().next;
     },
     execute({ javascript }) {
       const config = live();
-      let shown = page();
+      page();
       if (config.scripting === false) throw refuse(12);
-      if (shown.next && shown.next.left-- <= 0) {
-        const { url } = shown.next;
-        keep(windows().map(item => item.tab === String(tabId) ? { ...item, url } : item));
-        shown = world(url); pages.set(String(tabId), shown);
-        note({ op: 'commit', url });
+      if (config.hang) {
+        fs.writeFileSync(file('chrome.json'), JSON.stringify({ ...config, hang: undefined }));
+        for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
       }
+      const shown = this.advance();
       for (const late of shown.waiting.splice(0)) {
         if (late.left-- <= 0) late.resolve(late.value); else shown.waiting.push(late);
       }
@@ -91,7 +107,8 @@ function tabObject(windowId, tabId) {
       return wrapper(polls === undefined ? () => value :
         () => ({ then: resolve => { shown.waiting.push({ resolve, value, left: polls }); } }), arg, slot);
     },
-    close() { row(); shut(); note({ op: 'close' }); },
+    // The note comes first: whoever sees the window gone finds it written.
+    close() { row(); note({ op: 'close' }); shut(); },
   };
 }
 function windowObject(id) {
