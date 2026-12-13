@@ -200,6 +200,27 @@ class BrowserQueueTests(unittest.TestCase):
         self.bridge.aside = "66666666-7777-4888-8999-000000000000"
         self.assertNotEqual(attached, binding(self.bridge, MODEL, url))
 
+    def test_idle_worker_takes_a_stored_job_without_waiting_for_its_next_look(self):
+        asked, idle = threading.Event(), threading.Event()
+        self.bridge.on_ask = lambda *_: asked.set() or ("completed", "local fixture")
+        wait = self.db.await_arrival
+
+        def waiting(seen, timeout, stopped):
+            idle.set()
+            wait(seen, timeout, stopped)
+
+        self.db.await_arrival = waiting
+        # A look this far apart fails the test by timeout unless the stored job itself wakes the worker.
+        self.runner.IDLE = 3600
+        self.runner.start()
+        self.addCleanup(self.runner.close)
+        self.assertTrue(idle.wait(5))
+        job = self.submit()
+        self.assertTrue(asked.wait(5))
+        self.assertEqual(self.db.get(job["id"], wait=5)["state"], "completed")
+        self.runner.close()
+        self.assertFalse(self.runner._thread.is_alive())
+
     def test_health_readiness_never_infers_response_from_ready_dom(self):
         self.runner._set(self.bridge.status())
         ready = api_product.readiness(self.db)

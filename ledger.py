@@ -165,6 +165,9 @@ class Ledger:
         self._exec = threading.Lock()  # one command at a time
         self._changed = threading.Condition()
         self._version = 0
+        # Counts the jobs this process stored. An idle browser worker waits here for the next one.
+        self._arrived = threading.Condition()
+        self._arrivals = 0
         self.stop = threading.Event()
         self.path, self.clock = Path(path).absolute(), clock
         if create:
@@ -494,7 +497,26 @@ class Ledger:
                           deadline,prompt,workspace,root_id,exec,account) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                        (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now+ttl, prompt,
                         "write" if access == "exec" else access, root_id, int(access == "exec"), account))
-            return public(self._row(db, job_id)), True
+            item = public(self._row(db, job_id))
+        with self._arrived:
+            self._arrivals += 1
+            self._arrived.notify_all()
+        return item, True
+
+    def arrivals(self):
+        with self._arrived:
+            return self._arrivals
+
+    def await_arrival(self, seen, timeout, stopped):
+        """Wait up to `timeout` seconds for a job stored after `seen` was read, or for rouse()."""
+        with self._arrived:
+            if self._arrivals == seen and not stopped() and not self.stop.is_set():
+                self._arrived.wait(timeout)
+
+    def rouse(self):
+        """End every worker's wait now, as when it has to stop."""
+        with self._arrived:
+            self._arrived.notify_all()
 
     def auto_key(self, data):
         """An idempotency key for a chat client that sent none.
@@ -545,6 +567,7 @@ class Ledger:
         self.stop.set()
         with self._changed:
             self._changed.notify_all()
+        self.rouse()
         # A command in flight is ended by the flag. Wait until it is gone, so none outlives the server.
         if self._exec.acquire(timeout=30):
             self._exec.release()

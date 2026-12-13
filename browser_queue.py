@@ -127,21 +127,27 @@ class BrowserRunner:
             monitor.join(1)
             self._active_cancel = None
 
+    # Seconds between two looks at the queue: after a turn, and with nothing to do.
+    BUSY, IDLE = .25, 2
+
     def _loop(self):
         while not self.stop.is_set() and not self.db.stop.is_set():
+            seen = self.db.arrivals()
             try:
                 worked = self.once()
-                delay = .25 if worked else 2
+                delay = self.BUSY if worked else self.IDLE
             except Problem as exc:
                 self._set({"ready": False, "code": exc.code, "provider": self.provider})
-                delay = 2
+                delay = self.IDLE
             except Exception:
                 self._set({"ready": False, "code": "browser_unavailable", "provider": self.provider})
                 delay = 5
-            self.stop.wait(delay)
+            # A job stored since `seen` was read ends the wait. It does not sit out a whole look.
+            self.db.await_arrival(seen, delay, self.stop.is_set)
 
     def close(self):
         self.stop.set()
+        self.db.rouse()
         if self._active_cancel is not None:
             self._active_cancel.set()
         if self._thread is not None:

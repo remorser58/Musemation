@@ -552,16 +552,28 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
     } catch { return { error: 'browser_read_failed' }; }
     finally { clearTimeout(timer); }
   };
-  const organizations = await read('/api/organizations');
-  if (!Array.isArray(organizations)) return { code: organizations.error || 'browser_page_changed' };
-  if (!organizations.length) return { code: 'login_required' };
   let record, headers, organization;
-  for (const org of organizations.slice(0, 16)) {
-    if (typeof org?.uuid !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(org.uuid)) continue;
-    const h = { 'x-organization-uuid': org.uuid, 'anthropic-version': '2023-06-01' };
+  const ask = async uuid => {
+    const h = { 'x-organization-uuid': uuid, 'anthropic-version': '2023-06-01' };
     const value = await read('/v1/code/channels/' + channel, h);
-    if (value.channel?.id === channel) { record = value.channel; headers = h; organization = org.uuid; break; }
-    if (value.error === 'login_required' || value.error === 'quota_exhausted') return { code: value.error };
+    if (value.channel?.id === channel) { record = value.channel; headers = h; organization = uuid; }
+    return value.error === 'login_required' || value.error === 'quota_exhausted' ? value.error : null;
+  };
+  // The organization that showed this channel last time is asked first. Its channel record is
+  // checked in full every time, so only the search for the organization is skipped.
+  const known = globalThis.__private2apiOrganization;
+  if (known?.channel === channel) { const stopped = await ask(known.uuid); if (stopped) return { code: stopped }; }
+  if (!record) {
+    delete globalThis.__private2apiOrganization;
+    const organizations = await read('/api/organizations');
+    if (!Array.isArray(organizations)) return { code: organizations.error || 'browser_page_changed' };
+    if (!organizations.length) return { code: 'login_required' };
+    for (const org of organizations.slice(0, 16)) {
+      if (typeof org?.uuid !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(org.uuid)) continue;
+      const stopped = await ask(org.uuid);
+      if (record) { globalThis.__private2apiOrganization = { channel, uuid: org.uuid }; break; }
+      if (stopped) return { code: stopped };
+    }
   }
   if (!record) return { code: 'browser_channel_unavailable' };
   if (record.membership?.role !== 'owner' || typeof record.membership.account_id !== 'string' || !record.membership.account_id ||

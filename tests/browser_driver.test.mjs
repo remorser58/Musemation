@@ -661,6 +661,31 @@ test('a prompt reaches the attached tab as data, whatever characters it carries'
   await driver.close();
 });
 
+test('a Duet check asks the organization that showed the channel last time and searches again when it stops', async () => {
+  const asked = []; let home = 'fixture-org', signedOut = false;
+  const owner = { role: 'owner', account_id: 'owner' };
+  const context = pageContext(async (url, options) => {
+    asked.push(url === '/api/organizations' ? 'organizations' : url.includes('/timeline?') ? 'timeline' : 'channel');
+    if (signedOut) return new Response('', { status: 401 });
+    if (url === '/api/organizations') return Response.json([{ uuid: 'first-org' }, { uuid: 'fixture-org' }]);
+    if (url.includes('/timeline?')) return Response.json({ data: [] });
+    if (options.headers['x-organization-uuid'] !== home) return Response.json({ error: 'not found' }, { status: 404 });
+    return Response.json({ channel: { id: 'chan_12345678', membership: owner, visibility: 'private',
+      members: [owner], guests: [], agent_id: 'assistant' } });
+  });
+  const read = () => inPage(context, duetSnapshot, { channel: 'chan_12345678', readActivity: false });
+  assert.equal((await read()).identity.organization, 'fixture-org');
+  assert.deepEqual(asked.splice(0), ['organizations', 'channel', 'channel', 'timeline']);
+  assert.equal((await read()).identity.organization, 'fixture-org');
+  assert.deepEqual(asked.splice(0), ['channel', 'timeline']);
+  home = 'first-org';
+  assert.equal((await read()).identity.organization, 'first-org');
+  assert.deepEqual(asked.splice(0), ['channel', 'organizations', 'channel', 'timeline']);
+  signedOut = true;
+  assert.equal((await read()).code, 'login_required');
+  assert.deepEqual(asked.splice(0), ['channel']);
+});
+
 test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',
   { skip: !native, timeout: 15000 }, async t => {
     const config = fixture(t, 'musemation', false);
