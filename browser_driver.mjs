@@ -537,7 +537,8 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
     try {
       const r = await fetch(url, { headers, credentials: 'include', cache: 'no-store', signal: controller.signal });
       if (r.status === 401) return { error: 'login_required' };
-      if (r.status === 429) return { error: 'quota_exhausted' };
+      // A refused request slows this page down for now. It says nothing about the account's usage limit.
+      if (r.status === 429) return { error: 'browser_rate_limited' };
       if (!r.ok || !r.headers.get('content-type')?.includes('json')) return { error: 'browser_channel_unavailable' };
       if (!r.body) return { error: 'browser_page_changed' };
       const reader = r.body.getReader(), decoder = new TextDecoder(); let text = '', size = 0;
@@ -557,7 +558,7 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
     const h = { 'x-organization-uuid': uuid, 'anthropic-version': '2023-06-01' };
     const value = await read('/v1/code/channels/' + channel, h);
     if (value.channel?.id === channel) { record = value.channel; headers = h; organization = uuid; }
-    return value.error === 'login_required' || value.error === 'quota_exhausted' ? value.error : null;
+    return value.error === 'login_required' || value.error === 'browser_rate_limited' ? value.error : null;
   };
   // The organization that showed this channel last time is asked first. Its channel record is
   // checked in full every time, so only the search for the organization is skipped.

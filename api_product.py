@@ -387,6 +387,8 @@ def sign_in(home, config, account, url, guided):
                     "browser_human_check_required": "브라우저에 표시된 본인 확인을 마쳐 주세요.",
                     "browser_draft_present": "입력 중인 초안을 직접 정리해 주세요.",
                     "browser_page_not_ready": "입력창을 기다리고 있습니다. 로그인이 필요하면 열린 창에서 진행하세요.",
+                    "browser_rate_limited": "제공자가 요청을 잠시 제한했습니다. 곧 다시 확인합니다.",
+                    "browser_activity_unavailable": "작업 상태를 읽지 못했습니다. 곧 다시 확인합니다.",
                     "ready": "로그인 확인이 끝났습니다. Ctrl+C로 로그인 창을 닫으세요.",
                 }.get(code, "전용 브라우저의 상태를 확인하세요.")
                 print(f"[{account}] {code}  {hint}", flush=True)

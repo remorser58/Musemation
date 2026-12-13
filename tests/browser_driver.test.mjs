@@ -686,6 +686,41 @@ test('a Duet check asks the organization that showed the channel last time and s
   assert.deepEqual(asked.splice(0), ['channel']);
 });
 
+test('a refused Duet read is the provider slowing the page down, not a spent usage limit', async t => {
+  for (const refused of ['organizations', 'channel', 'timeline']) {
+    const asked = [];
+    const owner = { role: 'owner', account_id: 'owner' };
+    const context = pageContext(async url => {
+      const kind = url === '/api/organizations' ? 'organizations' : url.includes('/timeline?') ? 'timeline' : 'channel';
+      asked.push(kind);
+      if (kind === refused) return new Response('slow down', { status: 429 });
+      if (kind === 'organizations') return Response.json([{ uuid: 'fixture-org' }, { uuid: 'other-org' }]);
+      if (kind === 'timeline') return Response.json({ data: [] });
+      return Response.json({ channel: { id: 'chan_12345678', membership: owner, visibility: 'private',
+        members: [owner], guests: [], agent_id: 'assistant' } });
+    });
+    const result = await inPage(context, duetSnapshot, { channel: 'chan_12345678', readActivity: false });
+    assert.equal(result.code, 'browser_rate_limited', refused);
+    // The first refusal ends the check. No other organization is tried against a provider that said to wait.
+    assert.equal(asked.at(-1), refused);
+    assert.equal(asked.filter(kind => kind === refused).length, 1);
+  }
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  page.activity = () => ({ code: 'browser_rate_limited' });
+  const status = await driver.status();
+  assert.deepEqual([status.code, status.ready], ['browser_rate_limited', false]);
+  const turn = await driver.ask('job', 'fixture prompt', 2);
+  assert.deepEqual([turn.outcome, turn.code, page.clicks], ['failed', 'browser_rate_limited', 0]);
+  // The page's own limit notice is still the account's limit.
+  page.activity = null;
+  const evaluate = page.evaluate.bind(page);
+  page.evaluate = async (fn, args) => {
+    const value = await evaluate(fn, args);
+    return fn.name === 'pageFacts' ? { ...value, quota: true } : value;
+  };
+  assert.equal((await driver.ask('other', 'fixture prompt', 2)).outcome, 'quota_exhausted');
+});
+
 test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',
   { skip: !native, timeout: 15000 }, async t => {
     const config = fixture(t, 'musemation', false);
