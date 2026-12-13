@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
 import subprocess
@@ -36,6 +37,8 @@ class ProductSetupTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve() / "state"
         self.env = {**os.environ, MODEL.upper() + "_HOME": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"}
+        # What `aside host profiles` lists on the computer under test. The real one is never asked.
+        self.aside = []
 
     def command(self, *args):
         return subprocess.run([sys.executable, "-B", str(ENTRY), *args], cwd=ROOT, env=self.env,
@@ -48,6 +51,7 @@ class ProductSetupTests(unittest.TestCase):
                 mock.patch.object(sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(output, "isatty", return_value=True), \
                 mock.patch("builtins.input", side_effect=answers), \
+                mock.patch.object(api, "aside_listing", side_effect=lambda: list(self.aside)), \
                 mock.patch.object(server, "main", side_effect=lambda: launches.append(sys.argv[:])):
             api.main(args)
         return launches, output.getvalue()
@@ -93,6 +97,139 @@ class ProductSetupTests(unittest.TestCase):
             self.assertEqual(server.keys(self.home), before)
             if duet:
                 self.assertEqual(Ledger(self.home / "jobs.sqlite3").billing(), "blocked")
+
+    PROFILE = "11111111-2222-4333-8444-555555555555"
+    OTHER = "66666666-7777-4888-8999-000000000000"
+
+    def channel(self, number):
+        return ["--url", "https://claude.ai/duet/chan_" + str(number) * 8] if MODEL == "duetomation" else []
+
+    def test_setup_attaches_releases_and_guards_existing_aside_profiles(self):
+        attach = self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1))
+        self.assertEqual(attach.returncode, 0, attach.stderr)
+        self.assertEqual(api.read_config(self.home)["aside_profiles"], {"default": self.PROFILE})
+        self.assertIn(self.PROFILE[:8], attach.stdout)
+        saved = (self.home / api.CONFIG_NAME).read_bytes()
+        for refused in (["setup", "--account", "team", "--aside-profile", self.PROFILE, *self.channel(2)],
+                        ["setup", "--aside-profile", "Default"],
+                        ["doctor", "--aside-profile", self.PROFILE],
+                        ["setup", "--backend", "connector", "--aside-profile", self.PROFILE]):
+            with self.subTest(refused=refused):
+                result = self.command(*refused)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual((self.home / api.CONFIG_NAME).read_bytes(), saved)
+        team = self.command("setup", "--account", "team", "--aside-profile", self.OTHER, *self.channel(2))
+        self.assertEqual(team.returncode, 0, team.stderr)
+        self.assertEqual(api.read_config(self.home)["aside_profiles"], {"default": self.PROFILE, "team": self.OTHER})
+        removed = self.command("account-remove", "--account", "team")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(api.read_config(self.home)["aside_profiles"], {"default": self.PROFILE})
+        released = self.command("setup", "--aside-profile", "off", "--chromium", sys.executable)
+        self.assertEqual(released.returncode, 0, released.stderr)
+        self.assertNotIn("aside_profiles", api.read_config(self.home))
+
+    def test_saved_aside_profiles_must_name_registered_accounts_one_profile_each(self):
+        self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
+        path = self.home / api.CONFIG_NAME
+        good = json.loads(path.read_text())
+        for chosen in ({"stranger": self.PROFILE}, {"default": "Default"}, {"default": 7}, [self.PROFILE]):
+            with self.subTest(chosen=chosen):
+                path.write_text(json.dumps({**good, "aside_profiles": chosen}))
+                with self.assertRaises(SystemExit):
+                    api.read_config(self.home)
+        path.write_text(json.dumps(good))
+        self.assertEqual(api.read_config(self.home), good)
+
+    def test_serve_names_the_session_kind_of_the_saved_pool(self):
+        self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
+        captured = []
+
+        def serve():
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(api, "node_requirement"), \
+                    mock.patch.object(api, "browser_requirements", return_value=sys.executable), \
+                    mock.patch.object(server, "main", side_effect=lambda: captured.append(list(sys.argv))):
+                api.main(["serve"])
+            return captured[-1]
+
+        attached = serve()
+        self.assertIn("--browser-attached", attached)
+        self.assertNotIn("--browser-chromium", attached)
+        # One account with a window of its own makes the pool need a browser again.
+        team = self.command("setup", "--account", "team", "--chromium", sys.executable, *self.channel(2))
+        self.assertEqual(team.returncode, 0, team.stderr)
+        mixed = serve()
+        self.assertIn("--browser-chromium", mixed)
+        self.assertNotIn("--browser-attached", mixed)
+
+    def start_with_aside(self, states, answers):
+        """Run the first start on a computer whose Aside profiles show `states` for this provider."""
+        import browser_bridge
+        port, worker = ports()
+        duet = MODEL == "duetomation"
+        self.aside = [(profile, "profile", True) for profile in states]
+        signed = ({"code": "browser_channel_selected", "ready": False, "account_identity_verified": True,
+                   "channel": "chan_11111111"} if duet else {"code": "ready", "ready": True})
+        with mock.patch.object(api, "aside_states", return_value=states) as looked, \
+                mock.patch.object(browser_bridge, "aside_command", return_value=sys.executable), \
+                mock.patch.object(api, "node_requirement"), \
+                mock.patch.object(api, "browser_requirements", return_value=sys.executable), \
+                mock.patch.object(browser_bridge.BrowserBridge, "status", return_value=signed), \
+                mock.patch.object(api.time, "sleep"):
+            launches, _ = self.guided(["start", "--port", str(port), "--worker-port", str(worker)],
+                                      ["", *answers, *(["3"] if duet else [])])
+        looked.assert_called_once_with(list(states))
+        self.assertEqual(len(launches), 1)
+        return launches[0], api.read_config(self.home)
+
+    def test_start_offers_a_signed_in_aside_profile_before_a_new_login(self):
+        launch, saved = self.start_with_aside({self.OTHER: "login_required", self.PROFILE: "ready"}, [""])
+        self.assertEqual(saved["aside_profiles"], {"default": self.PROFILE})
+        self.assertIn("--browser-attached", launch)
+        self.assertNotIn("--browser-chromium", launch)
+        self.assertFalse((self.home / "browser" / MODEL).exists())
+
+    def test_start_keeps_a_new_login_first_when_no_aside_profile_is_signed_in(self):
+        launch, saved = self.start_with_aside({self.OTHER: "login_required"}, [""])
+        self.assertNotIn("aside_profiles", saved)
+        self.assertIn("--browser-chromium", launch)
+        self.assertNotIn("--browser-attached", launch)
+
+    def test_session_choice_never_offers_a_profile_another_account_uses(self):
+        third = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        offered = []
+
+        def pick(_title, options):
+            offered.append([value for value, _ in options])
+            return options[0][0]
+
+        listing = [(self.PROFILE, "a", True), (third, "closed", False), (self.OTHER, "b", True)]
+        with mock.patch.object(api, "aside_listing", return_value=listing), \
+                mock.patch.object(api, "aside_states", return_value={self.OTHER: "ready"}) as looked, \
+                mock.patch.object(api, "choose", side_effect=pick), redirect_stdout(io.StringIO()):
+            self.assertEqual(api.choose_session("team", {"default": self.PROFILE}), self.OTHER)
+        # A profile whose window is closed is listed but never opened to look.
+        looked.assert_called_once_with([self.OTHER])
+        self.assertEqual(offered, [[self.OTHER, None, third]])
+        with mock.patch.object(api, "aside_listing", return_value=[]), mock.patch.object(api, "choose") as asked:
+            self.assertEqual(api.choose_session("default", {"default": self.PROFILE}), self.PROFILE)
+            self.assertIsNone(api.choose_session("team", {"default": self.PROFILE}))
+            asked.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "the Aside stand-in runs on Node")
+    def test_aside_listing_reads_the_cli_and_survives_its_absence_or_nonsense(self):
+        import browser_bridge
+        tool = self.home.parent / "aside"
+        shutil.copyfile(ROOT / "tests" / "fake_aside.cjs", tool)
+        tool.chmod(0o700)
+        tool.with_name("aside.json").write_text(json.dumps({"profiles": [
+            {"profileId": self.PROFILE, "label": "personal", "connected": True},
+            {"profileId": self.OTHER, "connected": False},
+            {"profileId": "Default", "label": "not an Aside ID", "connected": True}, "junk"]}))
+        for command, expected in ((str(tool), [(self.PROFILE, "personal", True), (self.OTHER, self.OTHER[:8], False)]),
+                                  (None, []), (sys.executable, [])):
+            with self.subTest(command=command), mock.patch.object(browser_bridge, "aside_command", return_value=command):
+                self.assertEqual(api.aside_listing(), expected)
 
     def test_interrupted_login_leaves_saved_configuration_unchanged(self):
         from browser_bridge import BrowserBridge
@@ -424,6 +561,8 @@ class ProductSetupTests(unittest.TestCase):
         commands = [
             ["serve", "--api-product", "--browser-chromium", sys.executable, "--omp-profile"],
             ["serve", "--browser-headless"],
+            ["serve", "--browser-attached"],
+            ["serve", "--api-product", "--browser-attached", "--omp-profile"],
         ]
         for values in commands:
             with self.subTest(values=values):

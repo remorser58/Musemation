@@ -69,6 +69,69 @@ class BrowserBridgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(BrowserError, "invalid_account"):
                     BrowserBridge(provider, self.home, sys.executable, account="../default")
 
+    ASIDE = "11111111-2222-4333-8444-555555555555"
+
+    def aside(self, **script):
+        """A scripted stand-in for the Aside CLI, as an executable in a private directory."""
+        folder = TemporaryDirectory(prefix="twoapi-aside-")
+        self.addCleanup(folder.cleanup)
+        tool = Path(folder.name).resolve() / "aside"
+        shutil.copyfile(Path(__file__).with_name("fake_aside.cjs"), tool)
+        tool.chmod(0o700)
+        tool.with_name("aside.json").write_text(json.dumps(script))
+        return tool
+
+    def attached(self, tool):
+        with patch("browser_bridge.aside_command", return_value=tool and str(tool)):
+            bridge = BrowserBridge("musemation", self.home, None, aside=self.ASIDE)
+        self.addCleanup(bridge.close)
+        return bridge
+
+    def test_attached_aside_profile_is_validated_before_anything_is_created(self):
+        with self.assertRaisesRegex(BrowserError, "aside_missing"):
+            self.attached(None)
+        with patch("browser_bridge.aside_command", return_value=sys.executable):
+            for refused in ("Default", "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", "", 7):
+                with self.subTest(profile=refused), self.assertRaisesRegex(BrowserError, "aside_profile_refused"):
+                    BrowserBridge("musemation", self.home, None, aside=refused)
+        self.assertFalse((self.home / "browser").exists())
+
+    def test_attached_aside_profile_keeps_receipts_and_the_account_lock_without_a_profile(self):
+        attached = self.attached(sys.executable)
+        attached._prepare()
+        self.assertFalse(attached.profile_path.exists())
+        self.assertEqual(attached.receipts.stat().st_mode & 0o777, 0o700)
+        # One account has one sender, whichever session it uses.
+        with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
+            self.bridge()._prepare()
+        attached.close()
+        self.bridge()._prepare()
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_attached_aside_profile_is_worked_through_the_real_driver(self):
+        page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
+                              "challenge": False, "quota": False},
+                "museSnapshot": {"href": None, "generating": False, "approval": False}}
+        tool = self.aside(profiles=[{"profileId": self.ASIDE, "label": "personal", "connected": True}], page=page)
+        bridge = self.attached(tool)
+        state = bridge.status()
+        self.assertEqual((state["code"], state["ready"]), ("ready", True))
+        self.assertTrue(bridge.show())
+        bridge.close()
+        self.assertFalse(bridge.show())
+        # Closing ends the CLI process, and Aside closes that session's tab with it.
+        asked = [json.loads(line) for line in tool.with_name("aside.log").read_text().splitlines()]
+        self.assertEqual([row for row in asked if row["op"] in ("session", "openTab", "show")],
+                         [{"op": "session", "profile": self.ASIDE},
+                          {"op": "openTab", "url": "https://muse.ai/thread/new"}, {"op": "show"}])
+        self.assertFalse(bridge.profile_path.exists())
+
+    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    def test_attached_aside_profile_with_a_closed_window_names_the_cause(self):
+        tool = self.aside(profiles=[{"profileId": self.ASIDE, "label": "personal", "connected": False}])
+        state = self.attached(tool).status()
+        self.assertEqual((state["code"], state["ready"]), ("aside_profile_disconnected", False))
+
     def test_existing_unmarked_profile_is_not_adopted(self):
         bridge = self.bridge()
         bridge.profile_path.mkdir(parents=True, mode=0o700)

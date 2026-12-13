@@ -1,5 +1,6 @@
 """Optional 2api product entry points and a local, authenticated discovery surface."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import http.client
@@ -40,7 +41,7 @@ def capabilities(db):
                       "/v1/readiness", "/v1/health"],
         "backend": "browser" if browser else db.routes[MODEL],
         "browser_binding": db.routes[MODEL].split(":", 1)[1] if browser else None,
-        "browser_session": "dedicated_profile" if browser else None,
+        "browser_session": browser_session(db) if browser else None,
         "browser_accounts": list(db.worker_accounts(MODEL)) if browser else None,
         "account_header": "X-Worker-Account",
         "conversation_isolation": "dedicated_channel_with_history" if MODEL == "duetomation" and browser
@@ -52,6 +53,13 @@ def capabilities(db):
                       "retrieve": True, "cancel": "background_only",
                       "previous_response_id": False, "store_false": False},
     }
+
+
+def browser_session(db):
+    """Whether the pool sends through its own profiles or through a browser its owner already signed in to."""
+    runners = getattr(db, "browser_runners", {})
+    attached = any(getattr(runner.bridge, "aside", None) for runner in runners.values())
+    return "existing_profile" if attached else "dedicated_profile"
 
 
 def readiness(db):
@@ -149,6 +157,80 @@ def browser_urls(primary, named):
     return urls
 
 
+def aside_profiles(config):
+    """The accounts that send through an already signed-in Aside profile, as {account: profile ID}."""
+    from browser_bridge import ASIDE_PROFILE
+    chosen = config.get("aside_profiles", {})
+    names = {DEFAULT_ACCOUNT, *config.get("browser_accounts", {})}
+    if (not isinstance(chosen, dict) or not set(chosen) <= names
+            or not all(isinstance(v, str) and ASIDE_PROFILE.fullmatch(v) for v in chosen.values())
+            or len(set(chosen.values())) != len(chosen)):
+        raise SystemExit("Invalid Aside profiles. Give each browser account its own signed-in Aside profile ID.")
+    return chosen
+
+
+def aside_listing():
+    """Aside Browser profiles of this computer as [(profile ID, label, connected)]. Empty without Aside."""
+    from browser_bridge import ASIDE_PROFILE, aside_command
+    command = aside_command()
+    if not command:
+        return []
+    try:
+        answer = subprocess.run([command, "host", "profiles", "--json"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=20)
+        rows = json.loads(answer.stdout)["profiles"] if answer.returncode == 0 else []
+        return [(row["profileId"], str(row.get("label") or row["profileId"][:8])[:60], row.get("connected") is True)
+                for row in rows if isinstance(row, dict) and isinstance(row.get("profileId"), str)
+                and ASIDE_PROFILE.fullmatch(row["profileId"])]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return []
+
+
+def aside_states(profiles):
+    """What each Aside profile shows for this provider, as {profile ID: status code}. Sends nothing."""
+    from browser_bridge import BrowserBridge, BrowserError
+
+    def look(profile):
+        with tempfile.TemporaryDirectory(prefix="2api-aside-") as scratch:
+            try:
+                with BrowserBridge(MODEL, Path(scratch).resolve(), None, aside=profile) as bridge:
+                    return bridge.status()["code"]
+            except BrowserError as exc:
+                return exc.code
+
+    if not profiles:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(4, len(profiles))) as pool:
+        return dict(zip(profiles, pool.map(look, profiles)))
+
+
+# A page in one of these states belongs to a signed-in account.
+SIGNED_IN = ("ready", "browser_channel_required", "browser_channel_selected", "browser_provider_busy",
+             "browser_activity_unavailable", "browser_draft_present")
+
+
+def choose_session(account, attached):
+    """Where `account` signs in: the ID of an Aside profile, or None for a dedicated window.
+
+    Asks only when this computer has an Aside profile no other account uses.
+    """
+    taken = {profile for name, profile in attached.items() if name != account}
+    listing = [row for row in aside_listing() if row[0] not in taken]
+    if not listing:
+        return attached.get(account)
+    print("Aside 프로필의 로그인 상태를 확인합니다.", flush=True)
+    states = aside_states([profile for profile, _, connected in listing if connected])
+    signed, others = [], []
+    for profile, label, _ in listing:
+        code = states.get(profile, "aside_profile_disconnected")
+        if code in SIGNED_IN:
+            signed.append((profile, f"이미 로그인된 Aside 프로필 사용  ·  {label}"))
+        else:
+            note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘"}.get(code, code)
+            others.append((profile, f"Aside 프로필 사용  ·  {label}  ·  {note}"))
+    return choose(f"[{account}] {PRODUCT} 로그인 위치", [*signed, (None, "전용 창에서 새로 로그인"), *others])
+
+
 def read_config(home):
     path = home / CONFIG_NAME
     if not path.exists():
@@ -163,8 +245,8 @@ def read_config(home):
     except (OSError, ValueError):
         raise SystemExit("Cannot read 2api settings. Restore the original settings file.") from None
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("provider") != MODEL
-            or set(value) - {"schema", "provider", "backend", "chromium", "url", "gadget",
-                             "port", "worker_port", "chat_wait", "dispatch_cap", "account_cap", "browser_accounts"}
+            or set(value) - {"schema", "provider", "backend", "chromium", "url", "gadget", "port", "worker_port",
+                             "chat_wait", "dispatch_cap", "account_cap", "browser_accounts", "aside_profiles"}
             or value.get("backend") not in ("browser", "connector", "gadget")
             or (MODEL == "duetomation" and value.get("backend") == "gadget")):
         raise SystemExit("The settings belong to another provider or use an unsupported backend.")
@@ -174,6 +256,7 @@ def read_config(home):
     validate_options(value)
     if "browser_accounts" in value:
         browser_urls(value.get("url"), value["browser_accounts"])
+    aside_profiles(value)
     return value
 
 
@@ -224,7 +307,7 @@ def initialize(home):
         server.keys(home, first)
 
 
-def browser_requirements(chromium):
+def node_requirement():
     node = shutil.which("node")
     if not node:
         raise SystemExit("Node.js 22 이상을 설치한 뒤 터미널을 다시 열어 주세요.")
@@ -235,6 +318,10 @@ def browser_requirements(chromium):
         raise SystemExit("node --version으로 Node.js 설치 상태를 확인하세요.") from None
     if major < 22:
         raise SystemExit(f"Node.js {version}이 설치돼 있습니다. 22 이상으로 업데이트하세요.")
+
+
+def browser_requirements(chromium):
+    node_requirement()
     return chromium_path(chromium)
 
 
@@ -244,21 +331,28 @@ def connection_info(home, config):
     print(f"모델      {ALIAS}")
     print(f"키 파일   {home / 'owner.key'} (내용은 표시하지 않습니다)")
     if config["backend"] == "browser":
-        names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
+        attached = config.get("aside_profiles", {})
+        names = [name + (f" (Aside {attached[name][:8]})" if name in attached else "")
+                 for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))]
         print("등록 프로필  " + ", ".join(names))
     print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
 
 
 def sign_in(home, config, account, url, guided):
     from browser_bridge import BrowserBridge, BrowserError
+    aside = config.get("aside_profiles", {}).get(account)
     try:
-        bridge = BrowserBridge(MODEL, home, chromium_path(config.get("chromium")),
-                               url=url, headless=False, account=account)
+        bridge = BrowserBridge(MODEL, home, None if aside else chromium_path(config.get("chromium")),
+                               url=url, headless=False, account=account, aside=aside)
     except BrowserError as exc:
-        raise SystemExit("브라우저 설정을 확인하세요. " + exc.code) from None
-    print(f"[{account}] 열리는 전용 창에서 로그인하세요. 기존 브라우저 로그인은 가져오지 않습니다.", flush=True)
+        raise SystemExit("브라우저 설정을 확인하세요. " + ASIDE_HELP.get(exc.code, exc.code)) from None
+    if aside:
+        print(f"[{account}] Aside 프로필 {aside[:8]}의 기존 로그인을 사용합니다. 새 창은 열지 않습니다.", flush=True)
+    else:
+        print(f"[{account}] 열리는 전용 창에서 로그인하세요. 기존 브라우저 로그인은 가져오지 않습니다.", flush=True)
     if guided and MODEL == "duetomation" and "/duet/chan_" not in bridge.url:
-        print("본인만 참여한 비공개 채널을 열거나 새로 만드세요. 확인된 채널 주소를 자동으로 저장합니다.", flush=True)
+        print(("Aside에 새로 열린 Claude Duet 탭에서 " if aside else "") +
+              "본인만 참여한 비공개 채널을 열거나 새로 만드세요. 확인된 채널 주소를 자동으로 저장합니다.", flush=True)
     if not guided:
         print("로그인이 끝나면 이 터미널에서 Ctrl+C를 누르세요.", flush=True)
     last = None
@@ -269,7 +363,8 @@ def sign_in(home, config, account, url, guided):
             if state.get("restart_required") or code in ("node_missing", "node_version_unsupported",
                     "browser_directory_refused", "browser_profile_refused", "browser_profile_busy",
                     "browser_account_changed", "browser_driver_unavailable", "browser_directory_unavailable"):
-                raise SystemExit(f"[{account}] {code}. 전용 프로필과 로그인 계정을 확인한 뒤 다시 시작하세요.")
+                raise SystemExit(f"[{account}] {code}. " + ASIDE_HELP.get(
+                    code, "전용 프로필과 로그인 계정을 확인한 뒤 다시 시작하세요."))
             if guided and state.get("ready"):
                 return bridge.url
             if guided and code == "browser_channel_selected" and state.get("account_identity_verified"):
@@ -293,10 +388,24 @@ def sign_in(home, config, account, url, guided):
                     "ready": "로그인 확인이 끝났습니다. Ctrl+C로 로그인 창을 닫으세요.",
                 }.get(code, "전용 브라우저의 상태를 확인하세요.")
                 print(f"[{account}] {code}  {hint}", flush=True)
+                if aside and code in OWNER_ACTION:
+                    bridge.show()  # the tab is one of many in the owner's own browser
                 last = code
             time.sleep(2)
     finally:
         bridge.close()
+
+
+# Page states that wait for the owner to act in the tab.
+OWNER_ACTION = ("login_required", "browser_channel_required", "browser_channel_refused", "browser_channel_changed",
+                "browser_human_check_required", "browser_draft_present")
+# What the owner does when an attached Aside profile cannot be reached.
+ASIDE_HELP = {
+    "aside_missing": "Aside CLI를 찾을 수 없습니다. Aside를 설치하거나 전용 창 로그인을 선택하세요.",
+    "aside_unavailable": "Aside에 연결할 수 없습니다. Aside 앱을 실행한 뒤 다시 시작하세요.",
+    "aside_profile_disconnected": "Aside에서 이 프로필의 창을 연 뒤 다시 시작하세요.",
+    "aside_tab_unavailable": "Aside 프로필 ID를 aside host profiles로 확인한 뒤 다시 시작하세요.",
+}
 
 
 def read_status(home):
@@ -367,7 +476,8 @@ def start_menu(current, config, args):
     if config["backend"] != "browser":
         return None
     names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
-    if args.account or not current or (args.backend and args.backend != current.get("backend")) or args.url:
+    if (args.account or not current or (args.backend and args.backend != current.get("backend")) or args.url
+            or args.aside_profile is not None):
         return args.account or DEFAULT_ACCOUNT
     options = [("run", "저장된 계정으로 시작"), ("add", "계정 추가 후 시작"),
                ("login", "다시 로그인할 계정 선택")]
@@ -395,10 +505,19 @@ def diagnose(home, config):
     if not (home / CONFIG_NAME).is_file():
         issues.append("아직 저장된 설정이 없습니다.")
     if config["backend"] == "browser":
+        attached = config.get("aside_profiles", {})
         try:
-            browser_requirements(config.get("chromium"))
+            if all(name in attached for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))):
+                node_requirement()
+            else:
+                browser_requirements(config.get("chromium"))
         except SystemExit as exc:
             issues.append(str(exc))
+        seen = {profile: connected for profile, _, connected in aside_listing()} if attached else {}
+        for name, profile in attached.items():
+            if not seen.get(profile):
+                issues.append(f"[{name}] " + ("Aside에서 프로필 " + profile[:8] + "의 창을 여세요." if profile in seen
+                                              else ASIDE_HELP["aside_tab_unavailable"]))
         if MODEL == "duetomation" and "/duet/chan_" not in config.get("url", ""):
             issues.append("Duet 비공개 채널을 선택해야 합니다.")
     if config["backend"] == "gadget" and not (sys.platform.startswith("linux")
@@ -501,7 +620,14 @@ def run(argv=None):
     parser.add_argument("--dispatch-cap", type=int, help="Local dispatch cap per rolling five-hour window.")
     parser.add_argument("--account-cap", type=int, help="Local dispatch cap per account in the same window.")
     parser.add_argument("--account", help="Browser profile ID for start, setup, login or account-remove.")
+    parser.add_argument("--aside-profile", metavar="ID",
+                        help="Send through an Aside Browser profile that is already signed in (IDs: aside host "
+                             "profiles). 'off' returns the account to a dedicated window.")
     args = parser.parse_args(argsv)
+    from browser_bridge import ASIDE_PROFILE
+    if args.aside_profile is not None and (args.command not in ("start", "setup") or not (
+            args.aside_profile == "off" or ASIDE_PROFILE.fullmatch(args.aside_profile))):
+        parser.error("Use --aside-profile with start or setup and an ID from `aside host profiles`, or off.")
     if args.account is not None and (args.command not in ("start", "setup", "login", "account-remove")
                                      or not valid_account(args.account)):
         parser.error("Use --account with start, setup, login or account-remove and a valid lowercase account ID.")
@@ -528,6 +654,13 @@ def run(argv=None):
         parser.error("start는 대화형 터미널에서 실행하세요. 자동 실행에는 setup과 serve를 사용하세요.")
     account = args.account or DEFAULT_ACCOUNT
     named = dict(current.get("browser_accounts", {}))
+    attached = dict(current.get("aside_profiles", {}))
+
+    def attach(name, profile):
+        attached.pop(name, None)
+        if profile:
+            attached[name] = profile
+
     if args.command == "account-remove":
         if account not in named:
             parser.error("Select a registered non-default browser account with --account.")
@@ -537,10 +670,11 @@ def run(argv=None):
             if server.Ledger(home / "jobs.sqlite3").browser_busy():
                 parser.error("Finish or cancel pending browser work before changing the pool.")
             del named[account]
-            if named:
-                current["browser_accounts"] = named
-            else:
-                del current["browser_accounts"]
+            attach(account, None)
+            for key, value in (("browser_accounts", named), ("aside_profiles", attached)):
+                current.pop(key, None)
+                if value:
+                    current[key] = value
             write_config(home, current)
         print("Removed from the browser pool. Profile files and receipts were kept.")
         return
@@ -572,11 +706,22 @@ def run(argv=None):
                     return manage_accounts(home, config)
         selected = start_menu(current, config, args)
         if config["backend"] == "browser":
-            if selected is None and not (home / "browser" / MODEL / "bridge-profile.json").is_file():
+            if (selected is None and DEFAULT_ACCOUNT not in attached
+                    and not (home / "browser" / MODEL / "bridge-profile.json").is_file()):
                 selected = DEFAULT_ACCOUNT
-            if args.headless and selected:
+            if selected and args.aside_profile is None:
+                attach(selected, choose_session(selected, attached))
+            elif selected:
+                attach(selected, None if args.aside_profile == "off" else args.aside_profile)
+            if args.headless and selected and selected not in attached:
                 parser.error("첫 로그인에는 브라우저 창이 필요합니다. --headless를 빼고 다시 실행하세요.")
-            while True:
+            dedicated = any(name not in attached for name in (DEFAULT_ACCOUNT, *named, selected or DEFAULT_ACCOUNT))
+            if not dedicated:
+                try:
+                    node_requirement()
+                except SystemExit as exc:
+                    parser.error(str(exc))
+            while dedicated:
                 try:
                     config["chromium"] = browser_requirements(config.get("chromium"))
                     break
@@ -600,6 +745,13 @@ def run(argv=None):
         parser.error("--url is a browser option.")
     if args.url is not None and account == DEFAULT_ACCOUNT:
         config["url"] = args.url
+    if args.aside_profile is not None:
+        if config["backend"] != "browser":
+            parser.error("--aside-profile is a browser option.")
+        attach(account, None if args.aside_profile == "off" else args.aside_profile)
+    config.pop("aside_profiles", None)
+    if attached:
+        config["aside_profiles"] = attached
     initialize(home)
     if args.command == "setup" or guided:
         with server.instance(home):
@@ -608,7 +760,7 @@ def run(argv=None):
             if guided:
                 select_ports(config)
             if config["backend"] == "browser":
-                if not guided:
+                if not guided and any(name not in attached for name in (DEFAULT_ACCOUNT, *named, account)):
                     config["chromium"] = chromium_path(config.get("chromium"))
                 if guided and selected:
                     url = args.url or (config.get("url") if selected == DEFAULT_ACCOUNT else named.get(selected))
@@ -631,9 +783,10 @@ def run(argv=None):
                 config["url"] = urls.pop(DEFAULT_ACCOUNT)
                 if urls:
                     config["browser_accounts"] = urls
+                aside_profiles(config)
             if config["backend"] == "gadget" and not config.get("gadget"):
                 parser.error("Pass --gadget with the absolute paired Linux CLI path.")
-            if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url"))
+            if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url", "aside_profiles"))
                     and server.Ledger(home / "jobs.sqlite3").browser_busy()):
                 parser.error("Finish or cancel pending browser work before changing the pool.")
             if current != config:
@@ -672,7 +825,12 @@ def run(argv=None):
     if args.account_cap is not None:
         values += ["--account-cap", str(args.account_cap)]
     if config["backend"] == "browser":
-        values += ["--browser-chromium", config["chromium"] if guided else browser_requirements(config.get("chromium"))]
+        if all(name in attached for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))):
+            node_requirement()
+            values.append("--browser-attached")
+        else:
+            values += ["--browser-chromium",
+                       config["chromium"] if guided else browser_requirements(config.get("chromium"))]
         if config.get("url"):
             values += ["--browser-url", config["url"]]
         if args.headless:

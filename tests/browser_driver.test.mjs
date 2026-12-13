@@ -73,7 +73,7 @@ class FakePage {
           { id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' },
           { id: 'mine', at: '2026-01-01T00:01:00Z', role: 'owner', text: this.prompt },
           { id: 'reply', at: '2026-01-01T00:01:01Z', role: 'assistant', text: 'fixture answer' },
-        ] : [{ id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' }] };
+        ] : [{ id: 'old', at: '2026-01-01T00:00:00Z', role: 'assistant', text: 'stale answer' }], ...this.activity?.(args) };
       case 'startMuseWatch': case 'startDuetWatch': this.token = args.token; return { ok: true };
       case 'readDuetWatch': return { active: false, connected: true, closed: this.mode === 'disconnect',
         armed: !!this.clicks, sawGeneration: this.mode !== 'no-generation', ended: this.mode !== 'no-generation' };
@@ -421,6 +421,197 @@ test('Duet persistent activity watcher retains a fast active-to-idle transition 
   const observed = inPage(context, readDuetWatch, 'watch');
   assert.equal(observed.sawGeneration, true); assert.equal(observed.ended, true); assert.equal(observed.active, false);
   inPage(context, stopWatch, 'watch');
+});
+
+// A response body that hands over one chunk for each read, so a test knows when the page has consumed it.
+function liveBody(signal, initial) {
+  let deliver = null; const asked = [];
+  const wanted = () => new Promise(resolve => { deliver ? resolve() : asked.push(resolve); });
+  const encode = text => new TextEncoder().encode(text);
+  let source;
+  const body = new ReadableStream({
+    start(controller) {
+      source = controller; controller.enqueue(encode(initial));
+      signal.addEventListener('abort', () => { try { controller.error(new Error('aborted')); } catch {} });
+    },
+    pull(controller) {
+      return new Promise(done => {
+        deliver = text => { deliver = null; controller.enqueue(encode(text)); done(); };
+        asked.splice(0).forEach(resolve => resolve());
+      });
+    },
+  }, { highWaterMark: 0 });
+  return { body, end: () => source.close(), async feed(text) { await wanted(); deliver(text); await wanted(); } };
+}
+const activity = (working, root = null) =>
+  'event: session_activity\ndata: ' + JSON.stringify({ working, thread_root_id: root }) + '\n\n';
+function duetRoutes(stream, timeline = []) {
+  const owner = { role: 'owner', account_id: 'owner' };
+  return async (url, options) => {
+    if (url === '/api/organizations') return Response.json([{ uuid: 'fixture-org' }]);
+    if (url.includes('/timeline?')) return Response.json({ data: timeline });
+    if (url.endsWith('/messages/stream?from=tail')) return stream(options);
+    return Response.json({ channel: { id: 'chan_12345678', membership: owner, visibility: 'private',
+      members: [owner], guests: [], agent_id: 'assistant' } });
+  };
+}
+
+test('Duet activity checks share one provider stream and follow its later events', async () => {
+  const streams = [];
+  const context = pageContext(duetRoutes(options => {
+    streams.push(liveBody(options.signal, ': keepalive\n\n' + activity(false) + 'event: session_model\ndata: {}\n\n'));
+    return new Response(streams.at(-1).body, { headers: { 'content-type': 'text/event-stream' } });
+  }, [{ id: 'recent-thread', created_at: '2026-01-01T00:00:00Z', author_account_id: 'owner', body: 'question' }]));
+  // The long window fails this test by timeout if a check waits for it, not for the stream's own events.
+  const read = () => inPage(context, duetSnapshot, { channel: 'chan_12345678', streamMs: 600000 });
+  const first = await read();
+  assert.deepEqual([first.working, first.activity, first.opened], [false, 'live', true]);
+  await streams[0].feed(activity(true));
+  const second = await read();
+  assert.deepEqual([second.working, second.opened], [true, false]);
+  await streams[0].feed(activity(false) + activity(true, 'thread-outside-the-timeline'));
+  assert.equal((await read()).working, false);
+  await streams[0].feed(activity(true, 'recent-thread'));
+  assert.equal((await read()).working, true);
+  assert.equal(streams.length, 1);
+  streams[0].end();
+  const reopened = await read();
+  assert.deepEqual([reopened.working, reopened.opened, streams.length], [false, true, 2]);
+  vm.runInContext('globalThis.__private2apiActivity.stop()', context);
+});
+
+test('a refused Duet activity stream leaves activity unknown and reopens only when allowed', async () => {
+  let opens = 0;
+  const context = pageContext(duetRoutes(() => { opens++; return new Response('slow down', { status: 429 }); }));
+  const read = openActivity => inPage(context, duetSnapshot, { channel: 'chan_12345678', streamMs: 600000, openActivity });
+  const refused = await read(true);
+  assert.deepEqual([refused.code, refused.working, refused.activity, refused.opened], ['ok', null, 'limited', true]);
+  const held = await read(false);
+  assert.deepEqual([held.working, held.activity, held.opened, opens], [null, 'limited', false, 1]);
+  assert.equal((await read(true)).opened, true);
+  assert.equal(opens, 2);
+});
+
+test('a Duet activity stream that went quiet is replaced', async () => {
+  const streams = [];
+  const context = pageContext(duetRoutes(options => {
+    streams.push(liveBody(options.signal, activity(false) + 'event: session_model\ndata: {}\n\n'));
+    return new Response(streams.at(-1).body, { headers: { 'content-type': 'text/event-stream' } });
+  }));
+  const read = quietMs => inPage(context, duetSnapshot, { channel: 'chan_12345678', streamMs: 600000, quietMs });
+  assert.equal((await read(600000)).opened, true);
+  assert.equal((await read(600000)).opened, false);
+  const replaced = await read(-1);
+  assert.deepEqual([replaced.working, replaced.opened, streams.length], [false, true, 2]);
+  vm.runInContext('globalThis.__private2apiActivity.stop()', context);
+});
+
+test('Duet readiness names unknown activity and spaces out attempts to reopen a refused stream', async t => {
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  const asked = [], realNow = Date.now; let now = realNow();
+  Date.now = () => now; t.after(() => { Date.now = realNow; });
+  let seen = { working: null, activity: 'limited' };
+  page.activity = args => { asked.push(args.openActivity); return { ...seen, opened: args.openActivity }; };
+  const status = await driver.status();
+  assert.deepEqual([status.code, status.ready, status.account_identity_verified], ['browser_activity_unavailable', false, true]);
+  now += 29999; await driver.status();
+  now += 1; await driver.status();
+  now += 59999; await driver.status();
+  now += 1; await driver.status();
+  assert.deepEqual(asked, [true, false, true, false, true]);
+  // A stream that opens ends the growing wait: the next refusal starts from the shortest one again.
+  seen = { working: false, activity: 'live' };
+  now += 120000; assert.equal((await driver.status()).code, 'ready');
+  seen = { working: null, activity: 'limited' };
+  now += 15000; await driver.status();
+  now += 29999; await driver.status();
+  now += 1; await driver.status();
+  assert.deepEqual(asked.slice(5), [true, true, false, true]);
+});
+
+test('unknown Duet activity refuses a request before any input', async t => {
+  const { driver, page } = fakeDriver(t, 'duetomation');
+  page.activity = () => ({ working: null, activity: 'unavailable', opened: false });
+  const result = await driver.ask('job', 'fixture prompt', 2);
+  assert.deepEqual([result.outcome, result.code], ['failed', 'browser_activity_unavailable']);
+  assert.equal(page.calls.includes('compose'), false);
+  assert.equal(page.clicks, 0);
+});
+
+const ASIDE = '11111111-2222-4333-8444-555555555555';
+const signedIn = [{ profileId: ASIDE, label: 'personal', connected: true }];
+const musePage = { pageFacts: { href: null, ready: true, draft: false, login: false, challenge: false, quota: false },
+  museSnapshot: { href: null, generating: false, approval: false } };
+// The Aside CLI as a scripted executable in a private directory. asked() is what it was asked.
+function fakeAside(t, script) {
+  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-aside-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const command = path.join(folder, 'aside');
+  fs.copyFileSync(new URL('./fake_aside.cjs', import.meta.url), command); fs.chmodSync(command, 0o700);
+  fs.writeFileSync(command + '.json', JSON.stringify(script));
+  return { command, asked: () => fs.readFileSync(command + '.log', 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).filter(row => row.op !== 'exit') };
+}
+function attached(t, script) {
+  const { receipts, url } = fixture(t), aside = fakeAside(t, script);
+  return { aside, config: canonicalConfig({ provider: 'musemation', receipts, url, aside: { profile: ASIDE, command: aside.command } }) };
+}
+
+test('an attached Aside profile needs a valid ID and CLI path, and no browser or profile of its own', t => {
+  const { receipts, url } = fixture(t);
+  const config = canonicalConfig({ provider: 'musemation', receipts, url, aside: { profile: ASIDE, command: '/opt/aside' } });
+  assert.deepEqual([config.chromium, config.profile, config.aside], [null, null, { profile: ASIDE, command: '/opt/aside' }]);
+  for (const aside of [{ profile: 'Default', command: '/opt/aside' }, { profile: ASIDE, command: 'aside' }, { profile: ASIDE }]) {
+    assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, aside }), { code: 'browser_session_refused' });
+  }
+});
+
+test('the driver works one tab of an attached Aside profile and closes it on the way out', async t => {
+  const { aside, config } = attached(t, { profiles: signedIn, page: musePage });
+  const driver = new BrowserDriver(config);
+  await driver.start();
+  const status = await driver.status();
+  assert.deepEqual([status.code, status.ready, status.restart_required], ['ready', true, false]);
+  await driver.show();
+  await driver.close();
+  const asked = aside.asked();
+  assert.deepEqual(asked.filter(row => row.op !== 'evaluate'), [{ op: 'session', profile: ASIDE },
+    { op: 'openTab', url: 'https://muse.ai/thread/new' }, { op: 'show' }, { op: 'closeTab' }]);
+  assert.deepEqual(asked.filter(row => row.op === 'evaluate').map(row => [row.fn, row.arg]),
+    [['pageFacts', 'musemation'], ['museSnapshot', null]]);
+});
+
+test('an attached profile that is closed, unknown or without its CLI fails the start with a cause', async t => {
+  for (const [profiles, code] of [[[{ ...signedIn[0], connected: false }], 'aside_profile_disconnected'], [[], 'aside_tab_unavailable']]) {
+    const { aside, config } = attached(t, { profiles, page: musePage });
+    await assert.rejects(new BrowserDriver(config).start(), { code });
+    assert.deepEqual(aside.asked(), [{ op: 'session', profile: ASIDE }]);
+  }
+  const { config } = attached(t, { profiles: signedIn });
+  config.aside.command += '-missing';
+  await assert.rejects(new BrowserDriver(config).start(), { code: 'aside_unavailable' });
+});
+
+test('a tab its owner closed ends the attached session, so the bridge starts a new one', async t => {
+  const { config } = attached(t, { profiles: signedIn, page: musePage, dropTabAfter: 2 });
+  const driver = new BrowserDriver(config);
+  await driver.start();
+  assert.equal((await driver.status()).code, 'ready');
+  const lost = await driver.status();
+  assert.deepEqual([lost.code, lost.ready, lost.restart_required], ['browser_disconnected', false, true]);
+  await driver.close();
+});
+
+test("Muse's age check asks for the owner, not for a composer that will not come", async t => {
+  const { driver, page } = fakeDriver(t);
+  page.href = 'https://muse.ai/access/verification';
+  const waiting = await driver.status();
+  assert.deepEqual([waiting.code, waiting.ready], ['browser_human_check_required', false]);
+  page.href = 'https://muse.ai/thread/new';
+  assert.equal((await driver.status()).code, 'ready');
+  const duet = fakeDriver(t, 'duetomation');
+  duet.page.href = 'https://claude.ai/access/verification';
+  assert.notEqual((await duet.driver.status()).code, 'browser_human_check_required');
 });
 
 test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',

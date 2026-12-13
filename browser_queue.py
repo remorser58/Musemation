@@ -7,9 +7,14 @@ from ledger import MODELS, FINAL, DEFAULT_ACCOUNT, Problem, digest
 
 
 def binding(bridge, provider, url):
-    profile = bridge.profile_path
-    info = profile.stat()
-    value = [provider, str(profile.resolve()), info.st_dev, info.st_ino, url or ""]
+    attached = getattr(bridge, "aside", None)
+    if attached:
+        # An already signed-in Aside profile has no directory of ours. Its ID names the place.
+        value = [provider, "aside", attached, url or ""]
+    else:
+        profile = bridge.profile_path
+        info = profile.stat()
+        value = [provider, str(profile.resolve()), info.st_dev, info.st_ino, url or ""]
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -33,6 +38,7 @@ class BrowserRunner:
             result = dict(self._state)
             result["reply_seen_at"] = self._reply_seen_at
         result["transport"] = "browser"
+        result["session"] = "existing_profile" if getattr(self.bridge, "aside", None) else "dedicated_profile"
         return result
 
     def _set(self, state):

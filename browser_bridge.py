@@ -1,6 +1,8 @@
 """Private, persistent Chromium transport. Prompts travel over stdin, never argv.
 
 The bridge never logs into an account, extracts cookies or retries a submission.
+An account may instead send through an Aside Browser profile its owner already signed
+in to: the driver then opens one tab there through the Aside CLI and owns no profile.
 Browser UI contracts are in browser_driver.mjs; the durable job ledger remains
 the caller's authority. Both projects ship exactly the same bridge and driver.
 """
@@ -26,6 +28,7 @@ MAX_FRAME = 1024 * 1024
 MAX_ENVELOPE = 48 * 1024
 PROVIDERS = {"duet": "duetomation", "duetomation": "duetomation",
              "muse": "musemation", "musemation": "musemation"}
+ASIDE_PROFILE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 class BrowserError(Exception):
@@ -42,6 +45,14 @@ def private_directory(path):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or info.st_mode & 0o077 or path.resolve() != path):
         raise BrowserError("browser_directory_refused")
+
+
+def aside_command():
+    """The Aside CLI of this computer, or None: `aside` on PATH, else ~/.local/bin/aside."""
+    for candidate in (shutil.which("aside"), str(Path.home() / ".local" / "bin" / "aside")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return str(Path(candidate).absolute())
+    return None
 
 
 def provider_url(provider, url):
@@ -66,6 +77,9 @@ def provider_url(provider, url):
 class BrowserBridge:
     """One provider, one dedicated browser, one active turn.
 
+    With `aside`, an Aside Browser profile ID, the bridge sends through that already
+    signed-in profile instead. It then has no Chromium and no profile directory of its own.
+
     status() starts the owned browser if needed but never sends a model request.
     Leave a non-headless status session open for the owner to sign in. Duet needs
     an explicitly configured private channel URL to send. ask() returns a ledger
@@ -73,7 +87,8 @@ class BrowserBridge:
     after the request reaches the driver is conservatively uncertain.
     """
 
-    def __init__(self, provider, home, chromium, url=None, headless=False, account=DEFAULT_ACCOUNT):
+    def __init__(self, provider, home, chromium, url=None, headless=False, account=DEFAULT_ACCOUNT,
+                 aside=None):
         if provider not in PROVIDERS:
             raise BrowserError("unknown_browser_provider")
         if not valid_account(account):
@@ -81,9 +96,18 @@ class BrowserBridge:
         self.provider = PROVIDERS[provider]
         self.home = Path(home).expanduser().absolute()
         self.url = provider_url(self.provider, url)
-        self.chromium = str(Path(chromium).expanduser().absolute())
-        if not Path(self.chromium).is_file() or not os.access(self.chromium, os.X_OK):
-            raise BrowserError("chromium_missing")
+        self.aside = aside
+        if aside is None:
+            self.chromium = str(Path(chromium or "").expanduser().absolute())
+            if not chromium or not Path(self.chromium).is_file() or not os.access(self.chromium, os.X_OK):
+                raise BrowserError("chromium_missing")
+        else:
+            if not isinstance(aside, str) or not ASIDE_PROFILE.fullmatch(aside):
+                raise BrowserError("aside_profile_refused")
+            self.chromium = None
+            self.command = aside_command()
+            if not self.command:
+                raise BrowserError("aside_missing")
         self.headless = bool(headless)
         area = self.home / "browser"
         if account != DEFAULT_ACCOUNT:
@@ -106,8 +130,9 @@ class BrowserBridge:
         area = self.profile_path.parent
         if area != self.home / "browser":
             private_directory(area)
-        self.profile = self.profile_path
-        private_directory(self.profile)
+        if self.aside is None:
+            self.profile = self.profile_path
+            private_directory(self.profile)
         self.receipts = area / (self.provider + "-receipts")
         private_directory(self.receipts)
         lock_path = area / (self.provider + ".lock")
@@ -123,6 +148,9 @@ class BrowserBridge:
         except BlockingIOError:
             lock.close()
             raise BrowserError("browser_profile_busy") from None
+        if self.aside is not None:
+            self._lockfile = lock
+            return
         marker = self.profile / "bridge-profile.json"
         expected = {"format": 1, "provider": self.provider, "purpose": "dedicated-2api-browser"}
         try:
@@ -197,7 +225,8 @@ class BrowserBridge:
             except OSError:
                 raise BrowserError("browser_directory_unavailable") from None
             allowed = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY",
-                       "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY")
+                       "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY",
+                       "ASIDE_CLI_INSTALL_DIR", "ASIDE_CLI_AUTH_PATH", "ASIDE_PRODUCT_VARIANT")
             env = {name: os.environ[name] for name in allowed if name in os.environ}
             try:
                 self._process = subprocess.Popen(
@@ -212,10 +241,13 @@ class BrowserBridge:
                 self._lockfile = None
                 raise BrowserError("browser_driver_unavailable") from None
             threading.Thread(target=self._read, args=(self._process,), daemon=True).start()
+        request = {"provider": self.provider, "receipts": str(self.receipts), "url": self.url}
+        if self.aside is None:
+            request.update(chromium=self.chromium, profile=str(self.profile), headless=self.headless)
+        else:
+            request["aside"] = {"profile": self.aside, "command": self.command}
         try:
-            self._rpc("start", {"provider": self.provider, "chromium": self.chromium,
-                              "profile": str(self.profile), "receipts": str(self.receipts),
-                              "url": self.url, "headless": self.headless}, 35)
+            self._rpc("start", request, 40)
         except BrowserError:
             self.close()
             raise
@@ -291,6 +323,17 @@ class BrowserBridge:
                     "restart_required": self._closed or self._process is not None}
 
     start = status
+
+    def show(self):
+        """Bring the tab of an attached profile forward for its owner. Never sends anything.
+
+        True when the tab came forward. A session that is gone reports that through status().
+        """
+        try:
+            self._rpc("show", {}, 10)
+        except BrowserError:
+            return False
+        return True
 
     def ask(self, job_id, prompt, timeout, cancel_event=None):
         if (not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", job_id)

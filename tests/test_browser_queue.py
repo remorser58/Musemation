@@ -188,6 +188,18 @@ class BrowserQueueTests(unittest.TestCase):
         old.mkdir(mode=0o700)
         self.assertNotEqual(a, binding(self.bridge, MODEL, "https://example.test/channel/a"))
 
+    def test_attached_session_identity_is_its_aside_profile_and_not_a_directory(self):
+        url = "https://example.test/channel/a"
+        dedicated = binding(self.bridge, MODEL, url)
+        self.bridge.aside = "11111111-2222-4333-8444-555555555555"
+        attached = binding(self.bridge, MODEL, url)
+        self.assertNotEqual(attached, dedicated)
+        self.bridge.profile_path.rmdir()
+        self.assertEqual(attached, binding(self.bridge, MODEL, url))
+        self.assertNotEqual(attached, binding(self.bridge, MODEL, "https://example.test/channel/b"))
+        self.bridge.aside = "66666666-7777-4888-8999-000000000000"
+        self.assertNotEqual(attached, binding(self.bridge, MODEL, url))
+
     def test_health_readiness_never_infers_response_from_ready_dom(self):
         self.runner._set(self.bridge.status())
         ready = api_product.readiness(self.db)
@@ -216,6 +228,16 @@ class PoolTests(unittest.TestCase):
         self.db.browser_runners = self.runners
         self.first, self.blue = self.runners.values()
         self.task = {"model":MODEL, "prompt":"pool fixture"}
+
+    def test_pool_names_how_each_account_is_signed_in(self):
+        view = api_product.readiness(self.db)["browser_accounts"]
+        self.assertEqual({state["session"] for state in view.values()}, {"dedicated_profile"})
+        self.assertEqual(api_product.capabilities(self.db)["browser_session"], "dedicated_profile")
+        self.blue.bridge.aside = "11111111-2222-4333-8444-555555555555"
+        view = api_product.readiness(self.db)["browser_accounts"]
+        self.assertEqual((view["default"]["session"], view["blue"]["session"]),
+                         ("dedicated_profile", "existing_profile"))
+        self.assertEqual(api_product.capabilities(self.db)["browser_session"], "existing_profile")
 
     def test_parallel_workers_accept_distinct_jobs_and_replay_is_not_redispatched(self):
         jobs = [self.db.submit(str(i), self.task)[0] for i in range(2)]

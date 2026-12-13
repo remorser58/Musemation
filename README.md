@@ -68,6 +68,19 @@ python3 -B muse2api.py serve --account-cap 3 --dispatch-cap 5
 
 `python3 -B muse2api.py status`에서 프로필별 접속 상태를, `python3 -B client.py accounts`에서 배정·정지 내역을 봅니다. `client.py account-pause team-a`로 멈추고 상태 확인 후 `client.py account-resume team-a`로 재개합니다. 풀 구성 변경 전에는 브라우저 작업을 완료하거나 취소하세요. 서버를 멈추고 `python3 -B muse2api.py account-remove --account team-a`를 실행하면 등록만 해제되고 프로필과 영수증은 유지됩니다.
 
+### 이미 로그인된 브라우저 사용
+
+Aside 브라우저에 이미 로그인해 둔 프로필이 있으면 새 창과 새 로그인 없이 그 프로필로 보낼 수 있습니다. `python3 muse2api.py`는 첫 연결과 계정 추가 때 이 컴퓨터의 Aside 프로필을 확인하고, 로그인된 프로필을 첫 번째 선택지로 보여 줍니다. 자동화에서는 프로필 ID를 직접 지정하세요.
+
+```sh
+aside host profiles
+python3 -B muse2api.py setup --aside-profile PROFILE_ID
+python3 -B muse2api.py setup --account team-a --aside-profile OTHER_PROFILE_ID
+python3 -B muse2api.py serve
+```
+
+Muse2api는 그 프로필에 탭 하나를 열어 사용하고 서버를 끝낼 때 닫습니다. 다른 탭, 쿠키, 저장된 비밀번호는 읽지 않습니다. 계정마다 서로 다른 Aside 프로필이 필요하고, 전용 창 계정과 한 풀에서 함께 쓸 수 있습니다. Aside 앱이 실행 중이고 그 프로필의 창이 열려 있어야 합니다. 모든 계정이 Aside 프로필을 쓰면 Chrome이나 Chromium은 필요하지 않습니다. `setup --aside-profile off`는 해당 계정을 전용 창으로 되돌립니다. Muse가 연령 확인(`muse.ai/access/verification`)을 요구하면 상태가 `browser_human_check_required`로 표시됩니다. 계정 소유자가 그 탭에서 직접 마쳐야 합니다.
+
 ## 기존 커넥터로 처음 연결할 때
 
 저장소 폴더에서 한 번 실행하고 터미널을 열어 두세요.

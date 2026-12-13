@@ -14,6 +14,8 @@ After signing in, press Ctrl+C in the terminal running `login`. This closes the 
 
 Only one server/login process may own a home. The dedicated Chromium profile has a second exclusive lock and is controlled over a private pipe, without a TCP debug port. It is never a copied personal browser profile. Leave unrelated browser windows alone.
 
+An account can instead send through an Aside Browser profile its owner is already signed in to. Use `setup --aside-profile ID` with an ID from `aside host profiles`, or take the first option `start` offers when it finds a signed-in profile. The product opens one tab in that profile through the Aside CLI and closes it on exit. It reads no other tab, cookie or saved password and keeps no profile directory for that account; the account's lock and receipts stay in the home. Aside must be running with that profile's window open. Each account needs a profile of its own, and `--aside-profile off` returns one to a dedicated window. `login` on such an account only checks the page and brings its tab forward when the owner has to act there.
+
 ## Browser accounts
 
 While stopped, set up the default account, then repeat `setup --account NAME` and `login --account NAME` for each additional account. Use distinct private channel URLs for Duet and sign into each dedicated profile through the provider. Names use 1 to 32 lowercase letters, digits, underscores or hyphens and begin with a letter or digit. Up to 32 accounts including `default` share one ledger. Use separate homes for named connector keys and browser pools.
@@ -24,7 +26,7 @@ While stopped, set up the default account, then repeat `setup --account NAME` an
 
 `python3 muse2api.py status` reads authenticated readiness without making a model request. Process health, browser readiness and a completed live reply are separate observations. A signed-in session may later expire, reach a quota or encounter a changed web UI.
 
-Common browser reasons include login required, missing channel, changed account/channel, existing draft, layout mismatch, driver disconnected, or restart required. Inspect the same dedicated browser window. The gadget backend requires a previously paired official Linux SDK and does not install or pair it automatically.
+Common browser reasons include login required, missing channel, changed account/channel, existing draft, layout mismatch, driver disconnected, or restart required. Inspect the same dedicated browser window. The gadget backend requires a previously paired official Linux SDK and does not install or pair it automatically. An attached Aside profile adds four more: the Aside CLI is missing, Aside is not running, the profile's window is closed, or the profile ID is unknown. Each profile's `session` shows `dedicated_profile` or `existing_profile`. `browser_human_check_required` also covers Muse's age check at `muse.ai/access/verification`, which only the account owner can complete.
 
 ## Interruption and recovery
 
