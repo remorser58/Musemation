@@ -119,11 +119,11 @@ class BrowserBridgeTests(unittest.TestCase):
         self.assertTrue(bridge.show())
         bridge.close()
         self.assertFalse(bridge.show())
-        # Closing ends the CLI process, and Aside closes that session's tab with it.
+        # Aside keeps a tab nobody closed, so the tab goes before the process does.
         asked = [json.loads(line) for line in tool.with_name("aside.log").read_text().splitlines()]
-        self.assertEqual([row for row in asked if row["op"] in ("session", "openTab", "show")],
+        self.assertEqual([row for row in asked if row["op"] not in ("evaluate", "exit")],
                          [{"op": "session", "profile": self.ASIDE},
-                          {"op": "openTab", "url": "https://muse.ai/thread/new"}, {"op": "show"}])
+                          {"op": "openTab", "url": "https://muse.ai/thread/new"}, {"op": "show"}, {"op": "closeTab"}])
         self.assertFalse(bridge.profile_path.exists())
 
     @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")

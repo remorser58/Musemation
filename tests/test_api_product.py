@@ -201,9 +201,12 @@ class ProductSetupTests(unittest.TestCase):
 
         def pick(_title, options):
             offered.append([value for value, _ in options])
+            labels.extend(label for _, label in options)
             return options[0][0]
 
-        listing = [(self.PROFILE, "a", True), (third, "closed", False), (self.OTHER, "b", True)]
+        labels = []
+        # Aside lets two profiles carry one name. The owner must still be able to tell them apart.
+        listing = [(self.PROFILE, "same name", True), (third, "same name", False), (self.OTHER, "same name", True)]
         with mock.patch.object(api, "aside_listing", return_value=listing), \
                 mock.patch.object(api, "aside_states", return_value={self.OTHER: "ready"}) as looked, \
                 mock.patch.object(api, "choose", side_effect=pick), redirect_stdout(io.StringIO()):
@@ -211,6 +214,7 @@ class ProductSetupTests(unittest.TestCase):
         # A profile whose window is closed is listed but never opened to look.
         looked.assert_called_once_with([self.OTHER])
         self.assertEqual(offered, [[self.OTHER, None, third]])
+        self.assertEqual(len(set(labels)), len(labels))
         with mock.patch.object(api, "aside_listing", return_value=[]), mock.patch.object(api, "choose") as asked:
             self.assertEqual(api.choose_session("default", {"default": self.PROFILE}), self.PROFILE)
             self.assertIsNone(api.choose_session("team", {"default": self.PROFILE}))
@@ -230,6 +234,27 @@ class ProductSetupTests(unittest.TestCase):
                                   (None, []), (sys.executable, [])):
             with self.subTest(command=command), mock.patch.object(browser_bridge, "aside_command", return_value=command):
                 self.assertEqual(api.aside_listing(), expected)
+
+    def test_doctor_names_an_attached_profile_whose_window_is_closed_or_gone(self):
+        self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
+
+        def doctor(listing):
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, self.env), redirect_stdout(output), \
+                    mock.patch.object(api, "node_requirement"), \
+                    mock.patch.object(api, "aside_listing", return_value=listing):
+                try:
+                    api.main(["doctor"])
+                except SystemExit as stopped:
+                    return stopped.code, output.getvalue()
+            return 0, output.getvalue()
+
+        self.assertEqual(doctor([(self.PROFILE, "personal", True)])[0], 0)
+        for listing in ([(self.PROFILE, "personal", False)], [(self.OTHER, "another", True)], []):
+            with self.subTest(listing=listing):
+                code, report = doctor(listing)
+                self.assertEqual(code, 1)
+                self.assertIn("[default]", report)
 
     def test_interrupted_login_leaves_saved_configuration_unchanged(self):
         from browser_bridge import BrowserBridge

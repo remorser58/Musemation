@@ -381,6 +381,21 @@ class BrowserBridge:
             process, lock = self._process, self._lockfile
             self._lockfile = None
         if process is not None:
+            if process.poll() is None and self.aside is not None and process.stdin:
+                # Aside keeps a tab nobody closed. At the end of its input the driver closes
+                # its tab and leaves, before the group is stopped.
+                held = self._write.acquire(timeout=1)
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                finally:
+                    if held:
+                        self._write.release()
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    pass
             if process.poll() is None:
                 try:
                     os.killpg(process.pid, signal.SIGTERM)

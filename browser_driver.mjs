@@ -24,6 +24,9 @@ const bounded = (value, size) => typeof value === 'string' && value.isWellFormed
 const codeOf = error => /^[a-z_]{1,80}$/.test(error?.code ?? '') ? error.code : 'browser_operation_failed';
 
 const ASIDE_PROFILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// JSON for a line of its own, or for JavaScript source. JSON leaves U+2028 and U+2029 as they are,
+// and a reader that works line by line breaks the text there.
+const wire = value => JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
 export function canonicalConfig(raw) {
   if (!raw || !['duetomation', 'musemation'].includes(raw.provider)) throw fail('unknown_browser_provider');
@@ -291,7 +294,7 @@ export class AsideLink {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n', error => {
+      this.child.stdin.write(wire({ jsonrpc: '2.0', id, method, params }) + '\n', error => {
         if (error) this.disconnect();
       });
     });
@@ -346,7 +349,7 @@ export class AsidePage {
   constructor(link) { this.link = link; }
   static async create(link, url) {
     // A top-level declaration: Aside keeps it for the later calls of this session.
-    const opened = await link.exec(mark => 'const twoapiTab = await openTab(' + JSON.stringify(url) + '); ' +
+    const opened = await link.exec(mark => 'const twoapiTab = await openTab(' + wire(url) + '); ' +
       'console.log(' + mark + ' + twoapiTab.targetId);', 30000);
     if (opened.answer === undefined) throw fail(/not connected/i.test(opened.error) ? 'aside_profile_disconnected' : 'aside_tab_unavailable');
     return new AsidePage(link);
@@ -358,13 +361,13 @@ export class AsidePage {
     return this.link.dead;
   }
   async evaluate(fn, arg = null, ms = 15000) {
-    const answer = await this.link.run('return await twoapiTab.evaluate(' + fn.toString() + ', ' + JSON.stringify(arg) + ');', ms);
+    const answer = await this.link.run('return await twoapiTab.evaluate(' + fn.toString() + ', ' + wire(arg) + ');', ms);
     if (answer.ok) return answer.value;
     throw fail(await this.lost() ? 'browser_disconnected' : 'browser_page_changed');
   }
   async navigate(url, timeout = 20000) {
     const until = Date.now() + timeout;
-    const moved = await this.link.run('await twoapiTab.goto(' + JSON.stringify(url) + ', { timeout: ' + timeout + ' }); return true;', timeout);
+    const moved = await this.link.run('await twoapiTab.goto(' + wire(url) + ', { timeout: ' + timeout + ' }); return true;', timeout);
     if (!moved.ok) throw fail(await this.lost() ? 'browser_disconnected' : 'browser_navigation_failed');
     while (Date.now() < until) {
       try {
@@ -386,7 +389,10 @@ export function pageFacts(provider) {
   const composer = first(duet ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
   const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']) ||
     (provider === 'musemation' && !!first(['input[autocomplete~="username"][inputmode="email"]']));
-  const challenge = /just a moment|attention required/i.test(document.title) || !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
+  // Cloudflare titles its check in the visitor's language. Its settings object has one name everywhere.
+  const challenge = /just a moment|attention required|잠시만 기다리/i.test(document.title) ||
+    (typeof globalThis._cf_chl_opt === 'object' && globalThis._cf_chl_opt !== null) ||
+    !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
   const notices = [...document.querySelectorAll('[role="alert"]')].filter(visible)
     .filter(el => !el.closest('[class*="bubble"], [data-message-id]')).map(el => el.innerText || '').join('\n').slice(0, 1000);
   const hydration = document.querySelector('[data-hatch-shell-hydration-state]');

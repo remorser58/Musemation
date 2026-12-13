@@ -223,11 +223,13 @@ def choose_session(account, attached):
     signed, others = [], []
     for profile, label, _ in listing:
         code = states.get(profile, "aside_profile_disconnected")
+        # Two profiles can carry the same name. The start of the ID tells them apart.
+        shown = label if label == profile[:8] else f"{label}  ·  {profile[:8]}"
         if code in SIGNED_IN:
-            signed.append((profile, f"이미 로그인된 Aside 프로필 사용  ·  {label}"))
+            signed.append((profile, f"이미 로그인된 Aside 프로필 사용  ·  {shown}"))
         else:
             note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘"}.get(code, code)
-            others.append((profile, f"Aside 프로필 사용  ·  {label}  ·  {note}"))
+            others.append((profile, f"Aside 프로필 사용  ·  {shown}  ·  {note}"))
     return choose(f"[{account}] {PRODUCT} 로그인 위치", [*signed, (None, "전용 창에서 새로 로그인"), *others])
 
 
@@ -670,13 +672,14 @@ def run(argv=None):
             if server.Ledger(home / "jobs.sqlite3").browser_busy():
                 parser.error("Finish or cancel pending browser work before changing the pool.")
             del named[account]
+            kept = "Its receipts were kept." if account in attached else "Profile files and receipts were kept."
             attach(account, None)
             for key, value in (("browser_accounts", named), ("aside_profiles", attached)):
                 current.pop(key, None)
                 if value:
                     current[key] = value
             write_config(home, current)
-        print("Removed from the browser pool. Profile files and receipts were kept.")
+        print("Removed from the browser pool. " + kept)
         return
     config = {**current, "schema": 1, "provider": MODEL,
               "backend": args.backend or current.get("backend", "browser"),

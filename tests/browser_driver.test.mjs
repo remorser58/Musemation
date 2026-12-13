@@ -569,6 +569,7 @@ test('an attached Aside profile needs a valid ID and CLI path, and no browser or
 test('the driver works one tab of an attached Aside profile and closes it on the way out', async t => {
   const { aside, config } = attached(t, { profiles: signedIn, page: musePage });
   const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
   await driver.start();
   const status = await driver.status();
   assert.deepEqual([status.code, status.ready, status.restart_required], ['ready', true, false]);
@@ -595,6 +596,7 @@ test('an attached profile that is closed, unknown or without its CLI fails the s
 test('a tab its owner closed ends the attached session, so the bridge starts a new one', async t => {
   const { config } = attached(t, { profiles: signedIn, page: musePage, dropTabAfter: 2 });
   const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
   await driver.start();
   assert.equal((await driver.status()).code, 'ready');
   const lost = await driver.status();
@@ -612,6 +614,51 @@ test("Muse's age check asks for the owner, not for a composer that will not come
   const duet = fakeDriver(t, 'duetomation');
   duet.page.href = 'https://claude.ai/access/verification';
   assert.notEqual((await duet.driver.status()).code, 'browser_human_check_required');
+});
+
+test('keepalive comments keep a quiet Duet activity stream, and only silence replaces it', async () => {
+  const streams = []; let now = 1000000;
+  const context = pageContext(duetRoutes(options => {
+    streams.push(liveBody(options.signal, activity(false) + 'event: session_model\ndata: {}\n\n'));
+    return new Response(streams.at(-1).body, { headers: { 'content-type': 'text/event-stream' } });
+  }));
+  context.Date = { now: () => now, parse: Date.parse };
+  const read = () => inPage(context, duetSnapshot, { channel: 'chan_12345678', streamMs: 600000, quietMs: 60000 });
+  assert.equal((await read()).opened, true);
+  now += 45000;
+  await streams[0].feed(': keepalive\n\n');
+  now += 45000;
+  // 90 seconds after it opened, 45 after its last comment.
+  assert.deepEqual([(await read()).opened, streams.length], [false, 1]);
+  now += 60001;
+  const replaced = await read();
+  assert.deepEqual([replaced.opened, replaced.working, streams.length], [true, false, 2]);
+  vm.runInContext('globalThis.__private2apiActivity.stop()', context);
+});
+
+test("Cloudflare's check is recognized whatever language its title is in", () => {
+  const facts = (title, extra = {}) => inPage(vm.createContext({ location: { href: 'https://claude.ai/duet' },
+    document: { title, readyState: 'complete', querySelector: () => null, querySelectorAll: () => [] }, ...extra }),
+  pageFacts, 'duetomation');
+  assert.equal(facts('Just a moment...').challenge, true);
+  assert.equal(facts('잠시만 기다리십시오…').challenge, true);
+  assert.equal(facts('Un instant…', { _cf_chl_opt: { cZone: 'claude.ai' } }).challenge, true);
+  assert.equal(facts('Claude Duet').challenge, false);
+  assert.equal(facts('Claude Duet', { _cf_chl_opt: null }).challenge, false);
+});
+
+test('a prompt reaches the attached tab as data, whatever characters it carries', async t => {
+  const { aside, config } = attached(t, { profiles: signedIn, page: musePage });
+  const driver = new BrowserDriver(config);
+  t.after(() => driver.close());
+  await driver.start();
+  const prompt = 'a "double" \'single\' `tick` ${injected} */ // \u2028\u2029 \\ \n</script> ' +
+    '"); await closeTab(twoapiTab); ("';
+  await driver.page.evaluate(compose, { provider: 'musemation', prompt });
+  const seen = aside.asked().filter(row => row.op === 'evaluate').at(-1);
+  assert.deepEqual([seen.fn, seen.arg], ['compose', { provider: 'musemation', prompt }]);
+  assert.equal(aside.asked().some(row => row.op === 'closeTab'), false);
+  await driver.close();
 });
 
 test('native Chromium CDP pipe verifies real DOM input, one click and preinstalled observer',
