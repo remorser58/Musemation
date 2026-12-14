@@ -1,12 +1,16 @@
 # Musemation · Muse2api (뮺동화)
 
+[English](docs/i18n/README.en.md) | [日本語](docs/i18n/README.ja.md) | [한국어](docs/i18n/README.ko.md) | [简体中文](docs/i18n/README.zh-CN.md)
+
+Musemation (Muse2api, 뮺동화, also called 뮺쫀쿠 or 뮺2api) is a zero-dependency Python gateway for Meta Muse that exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions` and `/v1/responses`), CLI, and stdio MCP server, with isolated browser account pools and bounded local workspace tools on macOS and Linux.
+
 **Musemation(뮺동화·뮺쫀쿠)**는 Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받는 프로젝트입니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Python 3.10 이상, macOS 또는 Linux용입니다.
 
 이 프로젝트는 [MIT 라이선스](LICENSE)로 배포합니다. 외부 프로젝트에서 가져온 부분은 [제3자 고지](THIRD_PARTY_NOTICES.md)를 확인하세요.
 
 ## 프로젝트 이름과 관련 저장소
 
-**Muse2api**, **뮺동화**, **뮺쫀쿠**, **뮺2api**는 이 Musemation 프로젝트를 가리킵니다. 저장소 이름은 `Musemation`, API 모델 ID는 `musemation`입니다.
+**Muse2api**, **뮺동화**, **뮺쫀쿠**, **뮺2api**는 이 Musemation 프로젝트를 가리킵니다. 저장소 이름은 `Musemation`, API 모델 ID는 `muse2api`(기존 `musemation` 호환)입니다.
 
 - [Duetomation · Duet2api(듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 연결 프로젝트입니다.
 - [Dotomation(닷동화)](https://github.com/remorser58/dotomation): Dots 에이전트의 작업 배정·진행 기록·작업 루프를 관리합니다.
