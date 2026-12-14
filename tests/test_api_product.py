@@ -432,6 +432,18 @@ class ProductSetupTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_first_setup_nudges_star_once(self):
+        first = self.command("setup", "--backend", "connector")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(api.REPO_URL, first.stdout)
+        second = self.command("setup", "--backend", "connector")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotIn(api.REPO_URL, second.stdout)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertFalse(api.nudge_star_once(False))
+        self.assertEqual(out.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

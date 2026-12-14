@@ -22,6 +22,8 @@ PRODUCT = "Duet2api" if MODEL == "duetomation" else "Muse2api"
 ALIAS = PRODUCT.lower()
 DEFAULT_PORT = 8087 if MODEL == "duetomation" else 8089
 CONFIG_NAME = "api-product.json"
+REPO_URL = ("https://github.com/remorser58/Duetomation" if MODEL == "duetomation"
+            else "https://github.com/remorser58/Musemation")
 
 
 def normalize(data):
@@ -247,6 +249,13 @@ def connection_info(home, config):
         names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
         print("등록 프로필  " + ", ".join(names))
     print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
+
+
+def nudge_star_once(first_setup):
+    if not first_setup:
+        return False
+    print(f"★ 도움이 되셨다면 GitHub Star로 응원해 주세요  {REPO_URL}", flush=True)
+    return True
 
 
 def sign_in(home, config, account, url, guided):
@@ -639,6 +648,7 @@ def run(argv=None):
             if current != config:
                 write_config(home, config)
         connection_info(home, config)
+        nudge_star_once(not current)
         if not guided:
             return
         if MODEL == "duetomation" and server.Ledger(home / "jobs.sqlite3").billing() == "blocked":

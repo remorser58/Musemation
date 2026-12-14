@@ -189,6 +189,7 @@ def prepare(home, host, profiled=False):
             print("커넥터 명세", spec[0])
         else:
             print("예시용 명세", spec[0])
+        return not files
 
 
 def seen(value):
@@ -235,10 +236,13 @@ def main():
         return
     os.umask(0o077)
     home = Path(os.getenv(ENV+"_HOME") or server.DEFAULT_HOME).expanduser().absolute()
-    prepare(home, args.host, args.omp_profile)
+    first_setup = prepare(home, args.host, args.omp_profile)
     print("OMP 설정 조각", home / "omp.json")
     print("계정 확인", ACCOUNT)
     print("Muse 앱의 실제 사용량과 추가 토큰 차감은 계정에서 확인하세요.")
+    if first_setup:
+        import api_product
+        api_product.nudge_star_once(True)
     opts = ["serve", "--require-idle", "--port", str(args.port), "--worker-port", str(args.worker_port)]
     if args.omp_profile:
         opts.append("--omp-profile")
