@@ -336,3 +336,15 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 - `--muse-cap 5`는 최근 5시간의 로컬 배정을 5건으로 제한하는 예입니다. 실제 계정 잔여량은 확인할 수 없어 `remote_remaining`이 null입니다. 호스트 추론은 별도 쿼터를 쓸 수 있습니다.
 - `MUSEMATION_HOME`, `MUSEMATION_PORT`를 지정하면 서버와 클라이언트가 같은 설정을 사용해야 합니다. 클라이언트의 `MUSEMATION_OWNER_KEY`가 파일보다 우선합니다. SQLite에는 대기 중인 입력과 완료 결과 및 중복 확인 기록이 남습니다. 자체 암호화와 자동 삭제를 지원하지 않습니다. 백업 및 디스크 보호를 유지하세요.
 - 기존 키가 있는데 원장이 사라졌으면 자동 초기화를 거부합니다. 백업에 없는 최근 작업이 중복되지 않도록 복원 후 계정 기록을 대조하세요. 연결 해제 시 원격 커넥터, HTTPS 프록시 경로, OMP의 해당 항목을 각각 제거합니다.
+
+## CLI (`muse2cli.py`, 2cli)
+
+로컬 Muse2api 서버를 실행한 뒤 [muse2cli.py](docs/skills/muse-cli/SKILL.md)로 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. 같은 이름의 명령이 이미 설치돼 있다면 `python3 -B muse2cli.py`로 직접 실행하거나 `--bin-dir`로 다른 폴더를 선택하세요.
+
+```sh
+python3 -B muse2cli.py install-cli --json    # ~/.local/bin/muse 실행 파일 설치
+muse status --json
+muse ask --json "설계를 요약해 줘"
+git diff | muse ask -f README.md --json "변경 사항 리뷰"
+muse repl
+```
