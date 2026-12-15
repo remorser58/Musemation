@@ -28,6 +28,32 @@ def run_cli(*args: str, stdin_text: str = "", tty: bool = False) -> tuple[int, s
 
 
 class Muse2CliTests(unittest.TestCase):
+    def test_empty_key_and_account_never_submit(self) -> None:
+        for args in (
+            ("ask", "--key", "", "check"),
+            ("ask", "--account", "", "check"),
+            ("ask", "--no-wait", "--key=", "check"),
+            ("ask", "--account", "  ", "check"),
+            ("repl", "--account="),
+        ):
+            with self.subTest(args=args), patch.object(
+                client, "invoke", return_value={"id": JOB, "state": "completed", "output": "done"}
+            ) as invoke:
+                code, out, err = run_cli(*args, stdin_text="question\n/exit\n")
+                invoke.assert_not_called()
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(json.loads(err)["error"]["code"], "invalid_arguments")
+
+    def test_only_omitted_key_and_account_get_defaults(self) -> None:
+        with patch.object(client, "invoke", return_value={"id": JOB, "state": "queued"}) as invoke:
+            self.assertEqual(run_cli("ask", "--no-wait", "check")[0], 0)
+            submitted = invoke.call_args.args[1]
+            self.assertRegex(submitted["key"], f"^{client.KEY}$")
+            self.assertNotIn("account", submitted)
+            self.assertEqual(run_cli("ask", "--no-wait", "--key", "a:1", "--account", "team", "check")[0], 0)
+            submitted = invoke.call_args.args[1]
+            self.assertEqual((submitted["key"], submitted["account"]), ("a:1", "team"))
+
     def test_no_args_non_tty_prints_help(self) -> None:
         code, out, err = run_cli()
         self.assertEqual((code, err), (0, ""))
