@@ -339,10 +339,10 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 
 ## CLI (`muse2cli.py`, 2cli)
 
-로컬 `muse2api` / `server.py`를 에이전트 친화적인 원샷 명령, 파일·파이프 입력, 대화형 REPL, 시맨틱 종료 코드(`0` 완료, `1` 오류, `2` 입력 오류, `3` 인증, `4` 한도, `5` 권한 거부)로 감싼 `2cli` 프론트엔드입니다 ([스킬 문서](docs/skills/muse-cli/SKILL.md)).
+로컬 Muse2api 서버를 실행한 뒤 [muse2cli.py](docs/skills/muse-cli/SKILL.md)로 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. 같은 이름의 명령이 이미 설치돼 있다면 `python3 -B muse2cli.py`로 직접 실행하거나 `--bin-dir`로 다른 폴더를 선택하세요.
 
 ```sh
-python3 -B muse2cli.py install-cli --json    # ~/.local/bin/muse 심 설치
+python3 -B muse2cli.py install-cli --json    # ~/.local/bin/muse 실행 파일 설치
 muse status --json
 muse ask --json "설계를 요약해 줘"
 git diff | muse ask -f README.md --json "변경 사항 리뷰"

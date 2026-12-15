@@ -99,7 +99,8 @@ def _read_file_block(path_str: str) -> str:
     if not resolved.is_file():
         raise CliUsageError(f"Expected regular file: {path_str}")
     try:
-        raw = resolved.read_bytes()
+        with resolved.open("rb") as source:
+            raw = source.read(client.MAX_PROMPT + 1)
     except OSError as exc:
         raise CliUsageError(f"Cannot read file: {path_str}") from exc
     if b"\x00" in raw or len(raw) > client.MAX_PROMPT:
@@ -113,7 +114,14 @@ def _read_file_block(path_str: str) -> str:
 
 def compose_prompt(positional: str | None, files: list[str], in_stream: object) -> str:
     is_tty = bool(getattr(in_stream, "isatty", lambda: False)())
-    blocks = [_read_file_block(f) for f in files]
+    blocks = []
+    total = 0
+    for filename in files:
+        block = _read_file_block(filename)
+        total += len(block.encode("utf-8"))
+        if total > client.MAX_PROMPT:
+            raise CliUsageError(f"Combined prompt exceeds {client.MAX_PROMPT} UTF-8 bytes.")
+        blocks.append(block)
     stdin_text = ""
     if positional == "-":
         stdin_text = _read_stdin_text(in_stream, client.MAX_PROMPT).strip()
@@ -158,6 +166,8 @@ def _emit_error(err_stream: object, code: str, message: str, extra: dict | None 
 
 
 def _run_ask(args: dict, in_stream: object, out_stream: object, err_stream: object) -> int:
+    if args["timeout"] <= 0 or (args["no_wait"] and args.get("output")):
+        raise CliUsageError("Use a positive timeout and omit --output with --no-wait.")
     prompt = compose_prompt(args.get("prompt"), list(args.get("files") or []), in_stream)
     key = args.get("key") or f"cli-{uuid.uuid4().hex[:16]}"
     submit_args: dict[str, object] = {
@@ -172,7 +182,7 @@ def _run_ask(args: dict, in_stream: object, out_stream: object, err_stream: obje
         submit_args["account"] = args["account"]
 
     job = client.invoke(f"{client.MODELS[0]}_submit", submit_args)
-    if args["no_wait"]:
+    if args["no_wait"] and job.get("state") not in FINAL_STATES:
         if args["json"]:
             _emit(out_stream, job, True)
         else:
@@ -207,8 +217,14 @@ def _run_ask(args: dict, in_stream: object, out_stream: object, err_stream: obje
 def _install_cli(args: dict, out_stream: object) -> int:
     bin_dir = Path(args.get("bin_dir") or "~/.local/bin").expanduser().resolve()
     shim = bin_dir / SHORT
+    script = str(Path(__file__).resolve())
+    py = sys.executable or "python3"
+    content = f"#!/bin/sh\nexec {shlex.quote(py)} -B {shlex.quote(script)} \"$@\"\n"
+    existed = shim.exists()
+    if shim.is_symlink() or (existed and (
+            not shim.is_file() or shim.stat().st_size != len(content.encode()) or shim.read_bytes() != content.encode())):
+        raise CliUsageError(f"Existing command at {shim} belongs to another installation. Choose --bin-dir.")
     if args.get("uninstall"):
-        existed = shim.exists()
         if existed:
             shim.unlink()
         payload = {"ok": True, "action": "uninstalled", "path": str(shim), "removed": existed}
@@ -218,11 +234,10 @@ def _install_cli(args: dict, out_stream: object) -> int:
             print(f"Removed {shim}" if existed else f"Not installed: {shim}", file=out_stream)  # type: ignore[arg-type]
         return EXIT_OK
 
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    script = str(Path(__file__).resolve())
-    py = sys.executable or "python3"
-    content = f"#!/bin/sh\nexec {shlex.quote(py)} -B {shlex.quote(script)} \"$@\"\n"
-    shim.write_text(content, encoding="utf-8")
+    if not existed:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        with shim.open("x", encoding="utf-8") as target:
+            target.write(content)
     shim.chmod(0o755)
     payload = {"ok": True, "action": "installed", "path": str(shim), "target": script}
     if args["json"]:
@@ -287,6 +302,8 @@ def _run_repl(args: dict, in_stream: object, out_stream: object, err_stream: obj
             elif line.startswith("/cancel "):
                 jid = line[len("/cancel "):].strip()
                 _emit(out_stream, client.invoke(f"{client.MODELS[0]}_cancel", {"id": jid}), False)
+            elif line.startswith("/"):
+                print("Unknown command. Use /help.", file=err_stream)
             else:
                 _run_ask(
                     {
@@ -409,9 +426,9 @@ def main(
             res = client.invoke(f"{client.MODELS[0]}_{cmd}", args)
             _emit(out_s, res, json_mode)
             return EXIT_OK
-    except CliUsageError as exc:
-        _emit_error(err_s, "invalid_arguments", str(exc))
-        return EXIT_USAGE
+    except OSError as exc:
+        _emit_error(err_s, "io_error", str(exc))
+        return EXIT_ERROR
     except ValueError as exc:
         _emit_error(err_s, "invalid_arguments", str(exc))
         return EXIT_USAGE
