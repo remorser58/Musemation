@@ -169,7 +169,9 @@ def _run_ask(args: dict, in_stream: object, out_stream: object, err_stream: obje
     if args["timeout"] <= 0 or (args["no_wait"] and args.get("output")):
         raise CliUsageError("Use a positive timeout and omit --output with --no-wait.")
     prompt = compose_prompt(args.get("prompt"), list(args.get("files") or []), in_stream)
-    key = args.get("key") or f"cli-{uuid.uuid4().hex[:16]}"
+    key = args.get("key")
+    if key is None:
+        key = f"cli-{uuid.uuid4().hex[:16]}"
     submit_args: dict[str, object] = {
         "model": client.MODELS[0],
         "prompt": prompt,
@@ -178,7 +180,7 @@ def _run_ask(args: dict, in_stream: object, out_stream: object, err_stream: obje
         "workspace": args["workspace"],
         "ttl_seconds": args["ttl_seconds"],
     }
-    if args.get("account"):
+    if args.get("account") is not None:
         submit_args["account"] = args["account"]
 
     job = client.invoke(f"{client.MODELS[0]}_submit", submit_args)
@@ -409,6 +411,10 @@ def main(
     args = vars(ns)
     cmd = args.pop("command")
     try:
+        for option in ("key", "account"):
+            value = args.get(option)
+            if value is not None and not value.strip():
+                raise CliUsageError(f"--{option} cannot be empty.")
         if cmd == "ask":
             return _run_ask(args, in_s, out_s, err_s)
         if cmd == "repl":
