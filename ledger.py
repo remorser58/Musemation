@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 
+from omation_memory import ConversationMemory
 from workspace import LEVEL, MAX_PATH, allows
 
 MODELS = ("musemation",)
@@ -198,7 +199,9 @@ class Ledger:
         if gadget:
             self.routes["musemation"] = "gadget"
         self.caps = caps or {}
+        self.conversations = ConversationMemory(self, 'muse')
         if not create:
+            self.conversations.flush()
             return
         with self.tx(initial=True) as db:
             db.execute("PRAGMA user_version=3" if len(self.accounts) > 1 or account_cap is not None
@@ -494,6 +497,7 @@ class Ledger:
                           deadline,prompt,workspace,root_id,exec,account) VALUES(?,?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
                        (job_id, digest(key), fingerprint, model, role, self.routes[model], now, now+ttl, prompt,
                         "write" if access == "exec" else access, root_id, int(access == "exec"), account))
+            self.conversations.stage(db, job_id, key, prompt)
             return public(self._row(db, job_id)), True
 
     def auto_key(self, data):
@@ -863,4 +867,6 @@ class Ledger:
                        (outcome, output, now, completion_hash, id))
             if outcome in PAUSES:
                 self._worker_hold(db, model, account, outcome)
-            return dict(id=id, state=outcome, replay=False)
+        if outcome == "completed":
+            self.conversations.flush()
+        return dict(id=id, state=outcome, replay=False)
