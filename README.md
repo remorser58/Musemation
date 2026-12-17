@@ -76,6 +76,28 @@ python3 -B muse2api.py serve --account-cap 3 --dispatch-cap 5
 
 `python3 -B muse2api.py status`에서 프로필별 접속 상태를, `python3 -B client.py accounts`에서 배정·정지 내역을 봅니다. `client.py account-pause team-a`로 멈추고 상태 확인 후 `client.py account-resume team-a`로 재개합니다. 풀 구성 변경 전에는 브라우저 작업을 완료하거나 취소하세요. 서버를 멈추고 `python3 -B muse2api.py account-remove --account team-a`를 실행하면 등록만 해제되고 프로필과 영수증은 유지됩니다.
 
+### 이미 로그인된 브라우저 사용
+
+Aside 브라우저에 이미 로그인해 둔 프로필이 있으면 새 창과 새 로그인 없이 그 프로필로 보낼 수 있습니다. `python3 muse2api.py`는 첫 연결과 계정 추가 때 이 컴퓨터의 Aside 프로필을 확인하고, 로그인된 프로필을 첫 번째 선택지로 보여 줍니다. 자동화에서는 프로필 ID를 직접 지정하세요.
+
+```sh
+aside host profiles
+python3 -B muse2api.py setup --aside-profile PROFILE_ID
+python3 -B muse2api.py setup --account team-a --aside-profile OTHER_PROFILE_ID
+python3 -B muse2api.py serve
+```
+
+Muse2api는 그 프로필에 탭 하나를 열어 사용하고 서버를 끝낼 때 닫습니다. 다른 탭의 주소와 내용, 쿠키, 저장된 비밀번호는 가져가지 않습니다. 이 탭은 평소 Aside의 탭 줄에 보이지 않고, 로그인처럼 직접 하셔야 할 일이 생기면 알림과 함께 탭 줄에 나타납니다. 계정마다 서로 다른 Aside 프로필이 필요하고, 전용 창 계정과 한 풀에서 함께 쓸 수 있습니다. Aside 앱이 실행 중이고 그 프로필의 창이 열려 있어야 합니다. 모든 계정이 Aside 프로필을 쓰면 Chrome이나 Chromium은 필요하지 않습니다. `setup --aside-profile off`는 해당 계정을 전용 창으로 되돌립니다. Muse가 연령 확인(`muse.ai/access/verification`)을 요구하면 상태가 `browser_human_check_required`로 표시됩니다. 계정 소유자가 그 탭에서 직접 마쳐야 합니다.
+
+macOS에서는 Google Chrome 프로필도 같은 방식으로 쓸 수 있습니다. `python3 muse2api.py`가 이 Mac의 Chrome 프로필을 찾아 로그인된 프로필을 선택지로 보여 줍니다. 자동화에서는 프로필 폴더 이름(`Default`, `Profile 1` 등, `chrome://version`의 프로필 경로 끝)을 지정하세요.
+
+```sh
+python3 -B muse2api.py setup --chrome-profile "Profile 1"
+python3 -B muse2api.py serve
+```
+
+Muse2api는 그 프로필에 전용 창 하나를 열어 사용하고 서버를 끝낼 때 닫습니다. 자기 창을 찾으려고 그 직후에 새로 열린 창의 탭 주소만 확인하고, 그 밖의 탭 주소와 내용, 쿠키, 저장된 비밀번호는 가져가지 않습니다. 창이 열리는 순간 Chrome이 잠깐 앞으로 나오며, 곧바로 앞에 있던 Chrome 창과 쓰시던 앱을 다시 앞으로 돌려놓습니다. 그 뒤에는 쓰시던 앱 앞으로 창을 가져오지 않습니다. Chrome은 화면 어디에도 보이지 않는 창의 페이지를 멈추므로, 이 창이 일부라도 보여야 요청이 처리됩니다. 창이 완전히 가려졌거나 Dock에 들어갔거나 다른 데스크탑에 있으면 상태가 `browser_window_hidden`이 되고 요청은 보내지 않은 채 기다립니다. 기다리는 요청이 있고 다른 앱을 쓰고 계실 때는 이 창을 Chrome 창들 중 맨 위로 올렸다가 요청이 끝나면 되돌립니다. 쓰시던 앱과 키보드는 그대로입니다. Chrome을 쓰고 계실 때는 창을 옮기지 않습니다. 창을 띄워 둘 수 없다면 창이 필요 없는 Aside 프로필을 쓰세요. 그 프로필에서 Chrome 메뉴 보기 > 개발자 > "Apple Events의 JavaScript 허용"이 켜져 있어야 합니다. 이 설정을 켜면 macOS에서 Chrome 제어를 허용받은 다른 앱도 그 프로필의 모든 탭에서 스크립트를 실행할 수 있으므로, 이 용도로만 쓰는 프로필을 권합니다. 꺼져 있으면 상태가 `chrome_scripting_off`로 표시되고, 켜면 이어집니다. 처음 실행할 때 macOS가 터미널의 Chrome 제어를 허용할지 묻습니다. 계정마다 서로 다른 프로필이 필요합니다. `setup --chrome-profile off`는 해당 계정을 전용 창으로 되돌립니다. Muse는 화면에 보이지 않는 탭에서는 입력창을 준비하지 않으므로, 그 창에 다른 탭을 열어 덮지 마세요.
+
 ## 기존 커넥터로 처음 연결할 때
 
 저장소 폴더에서 한 번 실행하고 터미널을 열어 두세요.

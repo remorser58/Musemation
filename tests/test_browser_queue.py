@@ -1,8 +1,11 @@
 """Durable browser-lane fences. Every provider answer is an explicit local fixture."""
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import tempfile
 import threading
+import time
 import unittest
 
 from ledger import MODELS, DEFAULT_ACCOUNT, Ledger, Problem
@@ -23,10 +26,17 @@ class FixtureBridge:
         self.on_ask = None
         self.result = ("completed", "local fixture 한국어")
         self.code = "ready"
+        self.sights, self.in_sight = 0, True
 
     def status(self):
-        return {"ready": not self.closed, "code": self.code, "provider": MODEL,
+        return {"ready": not self.closed and self.code == "ready", "code": self.code, "provider": MODEL,
                 "transport": "browser", "restart_required": self.closed}
+
+    def sight(self):
+        self.sights += 1
+        if self.in_sight:
+            self.code = "ready"
+        return self.status()
 
     def ask(self, job_id, prompt, timeout, cancel_event=None):
         self.calls.append((job_id, prompt, timeout))
@@ -163,6 +173,34 @@ class BrowserQueueTests(unittest.TestCase):
         self.assertEqual(self.db.get(job["id"])["state"], "queued")
         self.assertEqual(self.bridge.calls, [])
 
+    def test_a_turn_is_given_no_more_time_than_its_job_has_left(self):
+        job = self.submit()
+        before = time.time()
+        self.assertTrue(self.runner.once())
+        # A turn that ends unsent has to say so before the deadline ends it as uncertain.
+        self.assertLessEqual(self.bridge.calls[0][2], self.db.get(job["id"])["deadline"] - before)
+
+    def test_a_window_that_shows_nowhere_is_put_in_sight_only_for_a_job(self):
+        self.bridge.code = "browser_window_hidden"
+        self.assertFalse(self.runner.once())
+        self.assertEqual((self.bridge.sights, self.runner.status()["code"]), (0, "browser_window_hidden"))
+        job = self.submit()
+        # Where the window cannot be shown the job waits, untouched, and the status says why.
+        self.bridge.in_sight = False
+        self.assertFalse(self.runner.once())
+        self.assertEqual((self.bridge.sights, self.bridge.calls), (1, []))
+        self.assertEqual((self.db.get(job["id"])["state"], self.runner.status()["code"]), ("queued", "browser_window_hidden"))
+        self.bridge.in_sight = True
+        self.assertTrue(self.runner.once())
+        self.assertEqual((self.bridge.sights, len(self.bridge.calls)), (2, 1))
+        self.assertEqual(self.db.get(job["id"])["state"], "completed")
+        # A paused route has no job to hand out, so nothing moves.
+        self.bridge.code = "browser_window_hidden"
+        self.submit("held")
+        self.db.control(MODEL, True)
+        self.assertFalse(self.runner.once())
+        self.assertEqual(self.bridge.sights, 2)
+
     def test_named_account_is_rejected_and_connector_still_allows_it(self):
         named = self.open(accounts=(DEFAULT_ACCOUNT, "team"))
         with self.assertRaises(Problem) as caught:
@@ -187,6 +225,45 @@ class BrowserQueueTests(unittest.TestCase):
         old.rename(old.with_name("old-profile"))
         old.mkdir(mode=0o700)
         self.assertNotEqual(a, binding(self.bridge, MODEL, "https://example.test/channel/a"))
+
+    def test_attached_session_identity_is_its_browser_profile_and_not_a_directory(self):
+        url = "https://example.test/channel/a"
+        dedicated = binding(self.bridge, MODEL, url)
+        self.bridge.attached = ("aside", "11111111-2222-4333-8444-555555555555")
+        attached = binding(self.bridge, MODEL, url)
+        self.assertNotEqual(attached, dedicated)
+        # The identity of an Aside session is what it was before Chrome sessions existed.
+        self.assertEqual(attached, hashlib.sha256(json.dumps(
+            [MODEL, "aside", "11111111-2222-4333-8444-555555555555", url], separators=(",", ":")).encode()).hexdigest())
+        self.bridge.profile_path.rmdir()
+        self.assertEqual(attached, binding(self.bridge, MODEL, url))
+        self.assertNotEqual(attached, binding(self.bridge, MODEL, "https://example.test/channel/b"))
+        seen = {attached}
+        for other in (("aside", "66666666-7777-4888-8999-000000000000"), ("chrome", "Profile 7"), ("chrome", "Profile 8")):
+            self.bridge.attached = other
+            seen.add(binding(self.bridge, MODEL, url))
+        self.assertEqual(len(seen), 4)
+
+    def test_idle_worker_takes_a_stored_job_without_waiting_for_its_next_look(self):
+        asked, idle = threading.Event(), threading.Event()
+        self.bridge.on_ask = lambda *_: asked.set() or ("completed", "local fixture")
+        wait = self.db.await_arrival
+
+        def waiting(seen, timeout, stopped):
+            idle.set()
+            wait(seen, timeout, stopped)
+
+        self.db.await_arrival = waiting
+        # A look this far apart fails the test by timeout unless the stored job itself wakes the worker.
+        self.runner.IDLE = 3600
+        self.runner.start()
+        self.addCleanup(self.runner.close)
+        self.assertTrue(idle.wait(5))
+        job = self.submit()
+        self.assertTrue(asked.wait(5))
+        self.assertEqual(self.db.get(job["id"], wait=5)["state"], "completed")
+        self.runner.close()
+        self.assertFalse(self.runner._thread.is_alive())
 
     def test_health_readiness_never_infers_response_from_ready_dom(self):
         self.runner._set(self.bridge.status())
@@ -216,6 +293,16 @@ class PoolTests(unittest.TestCase):
         self.db.browser_runners = self.runners
         self.first, self.blue = self.runners.values()
         self.task = {"model":MODEL, "prompt":"pool fixture"}
+
+    def test_pool_names_how_each_account_is_signed_in(self):
+        view = api_product.readiness(self.db)["browser_accounts"]
+        self.assertEqual({state["session"] for state in view.values()}, {"dedicated_profile"})
+        self.assertEqual(api_product.capabilities(self.db)["browser_session"], "dedicated_profile")
+        self.blue.bridge.attached = ("chrome", "Profile 7")
+        view = api_product.readiness(self.db)["browser_accounts"]
+        self.assertEqual((view["default"]["session"], view["blue"]["session"]),
+                         ("dedicated_profile", "existing_profile"))
+        self.assertEqual(api_product.capabilities(self.db)["browser_session"], "existing_profile")
 
     def test_parallel_workers_accept_distinct_jobs_and_replay_is_not_redispatched(self):
         jobs = [self.db.submit(str(i), self.task)[0] for i in range(2)]

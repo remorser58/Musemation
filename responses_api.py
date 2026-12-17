@@ -40,7 +40,9 @@ HINTS = {
 FIELDS = {"model", "input", "instructions", "stream", "background", "store", "metadata",
           "previous_response_id", "conversation", "tools", "tool_choice", "parallel_tool_calls",
           "text", "include", "truncation"}
-INTRO = "Answer the final user turn of this supplied Responses transcript.\n"
+INTRO = ("The task is to write the next assistant message of the conversation below, in reply to its last "
+         "user message. The system and developer messages are the requester's standing instructions, and "
+         "the earlier turns are context. Give the reply alone.\n")
 RESPONSE_PATH = re.compile(r"/v1/responses/resp_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                            r"[0-9a-f]{4}-[0-9a-f]{12})(/cancel)?")
 RECORDS = ("CREATE TABLE IF NOT EXISTS response_records("

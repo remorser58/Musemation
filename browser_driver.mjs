@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const FRAME = 1024 * 1024;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -22,6 +22,14 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const fail = code => Object.assign(new Error(code), { code });
 const bounded = (value, size) => typeof value === 'string' && value.isWellFormed() && Buffer.byteLength(value) <= size;
 const codeOf = error => /^[a-z_]{1,80}$/.test(error?.code ?? '') ? error.code : 'browser_operation_failed';
+
+const ASIDE_PROFILE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CHROME_PROFILE = /^(?:Default|Profile [1-9][0-9]{0,3})$/;
+// JSON for a line of its own, or for JavaScript source. JSON leaves U+2028 and U+2029 as they are,
+// and a reader that works line by line breaks the text there.
+const wire = value => JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+// The same in ASCII alone, for a reader that takes bytes as they come and could split a character.
+const ascii = value => JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
 export function canonicalConfig(raw) {
   if (!raw || !['duetomation', 'musemation'].includes(raw.provider)) throw fail('unknown_browser_provider');
@@ -33,20 +41,36 @@ export function canonicalConfig(raw) {
       !(duet ? /^\/duet(?:\/chan_[A-Za-z0-9]{8,64})?\/?$/.test(url.pathname) : /^\/(?:thread\/new\/?)?$/.test(url.pathname))) {
     throw fail('browser_url_refused');
   }
-  for (const name of ['chromium', 'profile', 'receipts']) {
+  // An attached session sends through a browser profile its owner already signed in to: an Aside
+  // Browser profile, or a Google Chrome profile on macOS. It has no Chromium and no profile
+  // directory of its own, only the receipts.
+  const aside = raw.aside ?? null, chrome = raw.chrome ?? null;
+  if (aside && (typeof aside.profile !== 'string' || !ASIDE_PROFILE.test(aside.profile) ||
+      typeof aside.command !== 'string' || !path.isAbsolute(aside.command))) throw fail('browser_session_refused');
+  if (chrome && (aside || typeof chrome.profile !== 'string' || !CHROME_PROFILE.test(chrome.profile) ||
+      [chrome.command, chrome.opener].some(file => typeof file !== 'string' || !path.isAbsolute(file)))) throw fail('browser_session_refused');
+  const attached = aside || chrome;
+  const owned = attached ? ['receipts'] : ['profile', 'receipts'];
+  for (const name of attached ? owned : ['chromium', ...owned]) {
     if (typeof raw[name] !== 'string' || !path.isAbsolute(raw[name])) throw fail('browser_path_refused');
   }
-  for (const name of ['profile', 'receipts']) {
+  for (const name of owned) {
     const st = fs.lstatSync(raw[name]);
     if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077) ||
         fs.realpathSync(raw[name]) !== raw[name]) throw fail('browser_directory_refused');
+  }
+  const channel = duet ? url.pathname.split('/')[2] || null : null;
+  if (attached) {
+    return { provider: raw.provider, chromium: null, profile: null, receipts: raw.receipts, url: url.href,
+      headless: false, channel, aside: aside && { profile: aside.profile, command: aside.command },
+      chrome: chrome && { profile: chrome.profile, command: chrome.command, opener: chrome.opener } };
   }
   const marker = readPrivate(path.join(raw.profile, 'bridge-profile.json'), 256);
   if (marker?.provider !== raw.provider || marker?.format !== 1 || marker?.purpose !== 'dedicated-2api-browser') {
     throw fail('browser_profile_refused');
   }
   return { provider: raw.provider, chromium: raw.chromium, profile: raw.profile, receipts: raw.receipts,
-    url: url.href, headless: raw.headless === true, channel: duet ? url.pathname.split('/')[2] || null : null };
+    url: url.href, headless: raw.headless === true, channel };
 }
 
 function readPrivate(filename, maximum = FRAME) {
@@ -96,6 +120,7 @@ export class Receipts {
     }
     return record;
   }
+  drop(id) { fs.rmSync(this.filename(id), { force: true }); }
   save(id, prompt, phase, output = null) {
     savePrivate(this.filename(id), { version: 1, provider: this.provider, job_id: id,
       prompt_sha256: hash(prompt), phase, output, at: new Date().toISOString() });
@@ -140,8 +165,11 @@ export class CdpPipe {
   static launch(config, fixtureArgs = []) {
     // fixtureArgs is only used by imported offline tests. The stdin protocol
     // never accepts browser flags, a debug address, scripts or a target ID.
+    // Chromium stops the page of a window that another covers whole, and a turn there neither
+    // sends nor ends. The three switches after the first row ask it to keep such a page going.
     const args = ['--remote-debugging-pipe', '--user-data-dir=' + config.profile, '--no-first-run',
       '--no-default-browser-check', '--disable-dev-shm-usage', '--disable-background-networking',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       ...(config.headless ? ['--headless=new'] : []), ...fixtureArgs, 'about:blank'];
     return new CdpPipe(spawn(config.chromium, args, { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] }));
   }
@@ -235,6 +263,462 @@ export class Page {
   }
 }
 
+// A helper process that answers each JSON line it is given with one JSON line of the same id.
+// `input` is where the lines go, when that is not the input of the process that was started.
+class LineLink {
+  constructor(child, input = child.stdin) {
+    this.child = child; this.input = input; this.sequence = 0; this.pending = new Map(); this.buffer = ''; this.dead = false; this.ended = false;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      this.buffer += chunk;
+      if (Buffer.byteLength(this.buffer) > 4 * FRAME) return this.disconnect();
+      for (let end; (end = this.buffer.indexOf('\n')) !== -1;) {
+        const line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
+        let data;
+        try { data = JSON.parse(line); } catch { continue; }
+        const waiting = this.pending.get(data?.id);
+        if (!waiting) continue;
+        this.pending.delete(data.id); clearTimeout(waiting.timer);
+        waiting.resolve(data);
+      }
+    });
+    // The far end of the pipes may outlive the process that was started here, so the end of the
+    // output, not the exit of that process, is the end of the link.
+    child.once('error', () => { this.ended = true; this.disconnect(); });
+    input.on('error', () => this.disconnect());
+    child.stdout.once('end', () => { this.ended = true; this.disconnect(); });
+  }
+  // Sends the line `message` makes of a fresh id and gives the line that answers it.
+  send(message, ms) {
+    if (this.dead) return Promise.reject(fail('browser_disconnected'));
+    const id = ++this.sequence;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(fail('browser_protocol_timeout')); }, ms);
+      this.pending.set(id, { resolve, reject, timer });
+      this.input.write(message(id) + '\n', error => {
+        if (error) this.disconnect();
+      });
+    });
+  }
+  disconnect() {
+    if (this.dead && this.pending.size === 0) return;
+    this.dead = true;
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(fail('browser_disconnected')); }
+    this.pending.clear();
+  }
+  // Ends the helper's input and waits, for `ms`, until its output ends. A helper that stays is stopped.
+  async leave(ms = 1000) {
+    this.disconnect();
+    const child = this.child;
+    const waitEnd = wait => new Promise(resolve => {
+      if (this.ended) return resolve(true);
+      const done = () => { clearTimeout(timer); child.stdout.removeListener('end', done); resolve(this.ended); };
+      const timer = setTimeout(done, wait);
+      child.stdout.once('end', done);
+    });
+    this.input.destroy();
+    if (!(await waitEnd(ms))) {
+      child.kill('SIGTERM');
+      if (!(await waitEnd(500))) { child.kill('SIGKILL'); await waitEnd(500); }
+    }
+    child.stdout.destroy();
+  }
+}
+
+// Stands between the driver and `aside mcp` and outlives the driver. Aside stops at the first
+// signal and leaves its tab open when it goes, so a stop that reaches every process of the
+// product at once would leave the tab in its owner's browser. This process is therefore started
+// outside the product's process tree. When its input ends, however the driver went, it has Aside
+// close the session's tab and only then lets Aside go. It ends within seconds of that.
+function asideRelay(command, profile, title) {
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {});
+  const aside = spawn(command, ['mcp', '--profile', profile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const leave = () => process.exit(0);
+  let closing = false, tail = '';
+  aside.once('error', leave);
+  aside.stdin.on('error', () => {});
+  process.stdout.on('error', () => {});  // the driver is gone and nobody reads the answers
+  aside.stdout.setEncoding('utf8');
+  aside.stdout.on('data', chunk => {
+    if (!closing) return void process.stdout.write(chunk);
+    tail += chunk;
+    for (let end; (end = tail.indexOf('\n')) !== -1;) {
+      const line = tail.slice(0, end); tail = tail.slice(end + 1);
+      try { if (JSON.parse(line).id === '2api-close') aside.stdin.end(); } catch {}
+    }
+  });
+  aside.stdout.once('end', leave);
+  process.stdin.on('data', chunk => { aside.stdin.write(chunk); });
+  const close = () => {
+    if (closing) return;
+    closing = true;
+    aside.stdin.write(wire({ jsonrpc: '2.0', id: '2api-close', method: 'tools/call', params: { name: 'repl', arguments: {
+      code: 'if (typeof twoapiTab !== "undefined") await closeTab(twoapiTab);', agent: 'other', title } } }) + '\n');
+    // An Aside that does not answer is let go all the same.
+    setTimeout(() => aside.stdin.end(), 5000);
+    setTimeout(() => { aside.kill('SIGKILL'); leave(); }, 8000);
+  };
+  // The driver's end of the pipe is gone, whether it was closed or broke.
+  process.stdin.once('end', close);
+  process.stdin.once('error', close);
+}
+
+// An Aside Browser profile its owner already signed in to, reached through Aside's own MCP
+// server. The driver opens one tab there, which Aside keeps out of its owner's tab strip, and
+// runs the same fixed page functions in it. It takes nothing from any other tab and no cookie or
+// saved password. The tab is closed when the session ends.
+export class AsideLink extends LineLink {
+  constructor(child, title) { super(child, child.stdio[3]); this.title = title; }
+  static async open(config) {
+    const title = config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api';
+    // `&` leaves the relay to the system once this shell is gone, so it is no descendant of the
+    // product. Its input is a pipe of its own, on fd 3: Node closes the input of a process it
+    // started as soon as that process, here the shell, is gone.
+    const link = new AsideLink(spawn('/bin/sh', ['-c', '"$@" <&3 3<&- &', 'sh', process.execPath,
+      fileURLToPath(import.meta.url), '--aside-relay', config.aside.command, config.aside.profile, title],
+    { stdio: ['ignore', 'pipe', 'ignore', 'pipe'], detached: true }), title);
+    try {
+      await link.call('initialize', { protocolVersion: '2025-06-18', capabilities: {},
+        clientInfo: { name: '2api-browser', version: '1' } }, 15000);
+      link.input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    } catch { await link.close(); throw fail('aside_unavailable'); }
+    return link;
+  }
+  async call(method, params, ms) {
+    const data = await this.send(id => wire({ jsonrpc: '2.0', id, method, params }), ms);
+    if (data.error) throw fail('aside_protocol_error');
+    return data.result || {};
+  }
+  // One call of Aside's REPL. The answer is the line that starts with a mark only this call
+  // knows, so no page text can pose as it. Without that line the printed text is the error.
+  async exec(code, ms) {
+    const mark = '2api:' + randomUUID() + ':';
+    const result = await this.call('tools/call', { name: 'repl',
+      arguments: { code: code(JSON.stringify(mark)), agent: 'other', title: this.title } }, ms + 3000);
+    const text = (Array.isArray(result.content) ? result.content : [])
+      .map(part => part?.type === 'text' && typeof part.text === 'string' ? part.text : '').join('\n');
+    const line = text.split('\n').find(item => item.startsWith(mark));
+    return line === undefined ? { error: text.slice(0, 400) } : { answer: line.slice(mark.length) };
+  }
+  // Runs statements that end in `return` and gives { ok, value }. A throw there is { ok: false }.
+  async run(body, ms = 15000) {
+    const { answer } = await this.exec(mark => 'try { const value = await (async () => { ' + body + ' })(); ' +
+      'console.log(' + mark + ' + JSON.stringify({ ok: true, value: value ?? null })); } ' +
+      'catch (error) { console.log(' + mark + ' + JSON.stringify({ ok: false })); }', ms);
+    try { return JSON.parse(answer); } catch { return { ok: false }; }
+  }
+  // The relay closes the tab when this end of its input goes, and then ends itself.
+  async close() { await this.leave(7000); }
+}
+
+// The same two operations as Page, carried out in the attached profile's tab.
+export class AsidePage {
+  constructor(link) { this.link = link; }
+  static async create(link, url) {
+    // A top-level declaration: Aside keeps it for the later calls of this session.
+    const opened = await link.exec(mark => 'const twoapiTab = await openTab(' + wire(url) + '); ' +
+      'console.log(' + mark + ' + twoapiTab.targetId);', 30000);
+    if (opened.answer === undefined) throw fail(/not connected/i.test(opened.error) ? 'aside_profile_disconnected' : 'aside_tab_unavailable');
+    return new AsidePage(link);
+  }
+  // A tab its owner closed cannot come back: the bridge must start a new session.
+  async lost() {
+    const seen = await this.link.run('return (await listBrowserTabs()).some(tab => tab.targetId === twoapiTab.targetId);', 5000);
+    if (!seen.ok || seen.value !== true) this.link.disconnect();
+    return this.link.dead;
+  }
+  async evaluate(fn, arg = null, ms = 15000) {
+    const answer = await this.link.run('return await twoapiTab.evaluate(' + fn.toString() + ', ' + wire(arg) + ');', ms);
+    if (answer.ok) return answer.value;
+    throw fail(await this.lost() ? 'browser_disconnected' : 'browser_page_changed');
+  }
+  async navigate(url, timeout = 20000) {
+    const until = Date.now() + timeout;
+    const moved = await this.link.run('await twoapiTab.goto(' + wire(url) + ', { timeout: ' + timeout + ' }); return true;', timeout);
+    if (!moved.ok) throw fail(await this.lost() ? 'browser_disconnected' : 'browser_navigation_failed');
+    while (Date.now() < until) {
+      try {
+        if (await this.evaluate(() => document.readyState === 'complete', null, Math.max(1000, until - Date.now()))) return;
+      } catch (error) { if (error.code === 'browser_disconnected') throw error; }
+      await sleep(100);
+    }
+    throw fail('browser_navigation_timeout');
+  }
+  // Aside shows a session's tab to its owner only when the tab is handed over, with a note of why.
+  async show(reason) {
+    await this.link.run('if (typeof handOff === "function") await handOff(twoapiTab, { reason: ' + wire(reason) + ' }); ' +
+      'else await twoapiTab.bringToFront(); return true;', 10000);
+  }
+}
+
+// What the driver has osascript run to reach Google Chrome on macOS: one JSON line in, one out,
+// ASCII only. It works the one tab of the session. To find that tab it looks at the address of
+// windows that opened after the session asked for its own, and at no other tab's.
+function chromeHelper() {
+  const chrome = Application('com.google.Chrome');
+  const input = $.NSFileHandle.fileHandleWithStandardInput, output = $.NSFileHandle.fileHandleWithStandardOutput;
+  const tab = request => chrome.windows.byId(request.window).tabs.byId(request.tab);
+  const gone = () => Object.assign(new Error('gone'), { errorNumber: -1728 });
+  // The application its owner is working in, by bundle ID. Asking takes no permission. The run
+  // loop keeps that answer current, and nothing else in this program ever runs it.
+  const working = () => {
+    try {
+      $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.01));
+      return $.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js;
+    } catch { return null; }
+  };
+  let owned = null;
+  // Chrome's windows, the front one first, in one question: no window that closes meanwhile can fail it.
+  const order = () => chrome.windows.id().map(String);
+  // Puts a window on top of Chrome's own, unless it is in the Dock.
+  const top = id => { try { const window = chrome.windows.byId(id); if (!window.minimized()) window.index = 1; } catch {} };
+  const act = request => {
+    // The windows that are open before the session asks for its own, the front one first.
+    if (request.op === 'windows') return { ids: chrome.running() ? order() : [], app: working() };
+    if (request.op === 'find') {
+      if (!chrome.running()) return {};
+      for (const window of chrome.windows()) {
+        if (request.before.includes(String(window.id()))) continue;
+        const tabs = window.tabs();
+        if (tabs.length === 1 && String(tabs[0].url()).endsWith(request.marker)) return owned = { window: window.id(), tab: tabs[0].id() };
+      }
+      return {};
+    }
+    if (request.op === 'activate') {
+      const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(request.app);
+      if (Number(apps.count) > 0) apps.objectAtIndex(0).activateWithOptions(2);
+      return {};
+    }
+    // An event to a Chrome that has quit would start it again.
+    if (!chrome.running()) throw gone();
+    if (request.op === 'run') return { value: tab(request).execute({ javascript: request.source }) ?? null };
+    if (request.op === 'state') return { loading: tab(request).loading() === true };
+    if (request.op === 'front') return { window: order()[0] ?? null, app: working() };
+    if (request.op === 'raise') { top(request.window); return {}; }
+    if (request.op === 'sight') {
+      // Chrome stops a page it shows nowhere. With another application in front, the session's
+      // window goes on top of Chrome's own, which takes nothing from that application. With
+      // Chrome in front it would take the keyboard: it stays, and one that was put on top goes
+      // back under the window it was put over.
+      const mine = String(request.window), first = order()[0] ?? null;
+      const front = working(), away = typeof front === 'string' && front !== 'com.google.Chrome';
+      if (first === mine) {
+        if (away || request.under == null) return {};
+        top(request.under);
+        return { under: null };
+      }
+      if (!request.unseen || !away || chrome.windows.byId(request.window).minimized()) return { under: null };
+      chrome.windows.byId(request.window).index = 1;
+      return { moved: true, under: first };
+    }
+    // The window the session's was put over is on top again, unless its owner changed the order since.
+    if (request.op === 'settle') { if (order()[0] === String(request.window)) top(request.under); return {}; }
+    if (request.op === 'own') owned = { window: request.window, tab: request.tab };
+    else if (request.op === 'goto') tab(request).url = request.url;
+    else if (request.op === 'show') { chrome.windows.byId(request.window).index = 1; chrome.activate(); }
+    return {};
+  };
+  // -1728, -1719: the tab or its window is gone. -1743: macOS does not let this program control
+  // Chrome. 12, 13: Chrome's own refusals to run a script, by the profile's setting or by policy.
+  const codes = { '-1728': 'gone', '-1719': 'gone', '-1743': 'chrome_automation_denied',
+    12: 'chrome_scripting_off', 13: 'chrome_scripting_blocked' };
+  let buffer = '';
+  for (;;) {
+    const data = input.availableData;
+    // The length arrives as text, and "0" is truthy. The end of the input is the end of the
+    // session, however the driver went, and the tab goes with it.
+    if (Number(data.length) === 0) {
+      try { if (owned && chrome.running()) tab(owned).close(); } catch {}
+      return;
+    }
+    buffer += $.NSString.alloc.initWithDataEncoding(data, $.NSASCIIStringEncoding).js;
+    for (let end; (end = buffer.indexOf('\n')) !== -1;) {
+      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+      let request, answer;
+      try { request = JSON.parse(line); } catch { continue; }
+      try { answer = { id: request.id, result: act(request) }; }
+      catch (error) { answer = { id: request.id, error: codes[error.errorNumber] || 'chrome_request_failed' }; }
+      const text = JSON.stringify(answer).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+      output.writeData($(text + '\n').dataUsingEncoding($.NSASCIIStringEncoding));
+    }
+  }
+}
+
+// Chrome gives a script's value at once and runs it in a world of its own, which the page's own
+// scripts cannot read. A promise is kept there under a name only this call knows and asked for again.
+export function chromeCall(fn, arg, slot) {
+  let out;
+  try { out = fn(arg); } catch { return JSON.stringify({ ok: false }); }
+  if (!out || typeof out.then !== 'function') return JSON.stringify({ ok: true, value: out ?? null });
+  const calls = globalThis.__private2apiCalls ||= {};
+  calls[slot] = null;
+  out.then(value => { calls[slot] = { ok: true, value: value ?? null }; }, () => { calls[slot] = { ok: false }; });
+  return JSON.stringify({ pending: true });
+}
+export function chromePoll(slot) {
+  const calls = globalThis.__private2apiCalls;
+  if (!calls || !(slot in calls)) return JSON.stringify({ ok: false });
+  if (!calls[slot]) return JSON.stringify({ pending: true });
+  const done = calls[slot];
+  delete calls[slot];
+  return JSON.stringify(done);
+}
+
+// A Google Chrome profile its owner already signed in to, on macOS. The driver has Chrome open
+// one window of its own in that profile and runs the same fixed page functions in its tab through
+// Apple Events, which the owner allows per profile (View > Developer > Allow JavaScript from
+// Apple Events). It takes nothing from any other tab and no cookie or saved password.
+export class ChromeLink {
+  // How long a helper may take over one step before its answer counts as lost. It is far more
+  // than a step takes, and never the time a caller has left: a healthy helper is not replaced.
+  constructor(config) { this.config = config; this.dead = false; this.owned = null; this.patience = 5000; this.helper = this.start(); }
+  static open(config) { return new ChromeLink(config); }
+  // The helper closes the session's tab when its input ends, so it has to outlast the driver: it
+  // stands outside the group a stop is sent to, and does not take the signals of a stop itself.
+  start() {
+    return new LineLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', this.config.chrome.command, '-l', 'JavaScript', '-e',
+      'ObjC.import("Foundation");\nObjC.import("AppKit");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
+    { stdio: ['pipe', 'pipe', 'ignore'], detached: true }));
+  }
+  async call(op, args) {
+    if (this.dead) throw fail('browser_disconnected');
+    let answer;
+    try { answer = await this.helper.send(id => ascii({ id, op, ...args }), this.patience); }
+    catch (error) {
+      if (error.code !== 'browser_protocol_timeout') { this.dead = true; throw error; }
+      // Chrome drops the answer of a script whose document is replaced under it, and the helper
+      // then waits for that answer for minutes. Another helper takes over the same tab. The
+      // script may have run, so it is not sent again: its page changed.
+      this.helper.disconnect(); this.helper.child.kill('SIGKILL');
+      this.helper = this.start();
+      if (this.owned) {
+        try { await this.helper.send(id => ascii({ id, op: 'own', ...this.owned }), this.patience); }
+        catch { this.dead = true; throw fail('browser_disconnected'); }
+      }
+      throw fail('browser_page_changed');
+    }
+    if (answer.error === 'gone') {
+      // A tab its owner closed cannot come back: the bridge must start a new session.
+      this.dead = true;
+      throw fail('browser_disconnected');
+    }
+    if (answer.error) throw fail(answer.error);
+    if (op === 'find' && answer.result?.window != null) this.owned = answer.result;
+    return answer.result || {};
+  }
+  async close() { this.dead = true; await this.helper.leave(); }
+}
+
+// The same two operations as Page, carried out in the attached profile's tab.
+export class ChromePage {
+  constructor(link, where) { this.link = link; this.where = where; this.under = null; }
+  static async create(link, config, wait = 20000) {
+    // LaunchServices hands the request to the Chrome that runs already, or starts it, so Chrome is
+    // never a child of this process. The marked page tells the new window from the owner's own.
+    const marker = '2api-' + randomUUID();
+    const before = await link.call('windows', {});
+    const opened = await new Promise(resolve => {
+      const opener = spawn(config.chrome.opener, ['-n', '-g', '-b', 'com.google.Chrome', '--args',
+        '--profile-directory=' + config.chrome.profile, '--new-window', 'data:text/plain,' + marker], { stdio: 'ignore' });
+      opener.once('error', () => resolve(false));
+      opener.once('exit', code => resolve(code === 0));
+    });
+    if (!opened) throw fail('chrome_window_unavailable');
+    let found = {};
+    for (const until = Date.now() + wait; ;) {
+      try { found = await link.call('find', { marker, before: before.ids }); }
+      catch (error) { if (!['chrome_request_failed', 'browser_page_changed'].includes(error.code)) throw error; }  // Chrome may still be starting
+      if (found.window != null) break;
+      if (Date.now() >= until) throw fail('chrome_window_unavailable');
+      await sleep(150);
+    }
+    const page = new ChromePage(link, { window: found.window, tab: found.tab });
+    await page.giveBack(before, config.chrome.opener);
+    // With scripts off the window stays, and status says so until the owner turns them on.
+    try { await page.navigate(config.url); }
+    catch (error) { if (error.code !== 'chrome_scripting_off') throw error; }
+    return page;
+  }
+  // Chrome brings a new window, and itself, to the front, and what its owner types would then go
+  // there. Once that has happened the front goes back: to the Chrome window that had it, and to
+  // the application its owner was working in.
+  async giveBack(before, opener) {
+    const chrome = 'com.google.Chrome', mine = String(this.where.window);
+    const front = () => this.link.call('front', {});
+    for (const until = Date.now() + 2000; String((await front()).window) !== mine && Date.now() < until;) await sleep(40);
+    if (before.ids.length) await this.link.call('raise', { window: before.ids[0] });
+    if (typeof before.app !== 'string' || !/^[A-Za-z0-9.-]{1,155}$/.test(before.app) || before.app === chrome) return;
+    if ((await front()).app !== chrome) return;
+    await this.link.call('activate', { app: before.app });
+    for (const until = Date.now() + 500; Date.now() < until; await sleep(40)) if ((await front()).app === before.app) return;
+    // The system may bring an application forward where another program may not.
+    await new Promise(resolve => {
+      const again = spawn(opener, ['-b', before.app], { stdio: 'ignore' });
+      again.once('error', resolve); again.once('exit', resolve);
+    });
+  }
+  async evaluate(fn, arg = null, ms = 15000) {
+    const until = Date.now() + ms, slot = randomUUID();
+    const read = async source => {
+      const { value } = await this.link.call('run', { ...this.where, source });
+      try { return JSON.parse(value); } catch { throw fail('browser_page_changed'); }
+    };
+    let answer = await read('(' + chromeCall.toString() + ')(' + fn.toString() + ', ' + ascii(arg) + ', ' + ascii(slot) + ')');
+    while (answer?.pending) {
+      if (Date.now() >= until) throw fail('browser_protocol_timeout');
+      await sleep(20);
+      answer = await read('(' + chromePoll.toString() + ')(' + ascii(slot) + ')');
+    }
+    if (answer?.ok) return answer.value;
+    throw fail('browser_page_changed');
+  }
+  async navigate(url, timeout = 20000) {
+    const until = Date.now() + timeout, leaving = randomUUID();
+    // A script in the page makes the move: an address given to Chrome itself brings the window
+    // to the front, over whatever its owner is doing. The document that is about to go carries a
+    // mark, and a page without it is the new one.
+    let moved = false;
+    try {
+      moved = await this.evaluate(({ mark, target }) => { globalThis.__private2apiLeaving = mark; location.replace(target); return true; },
+        { mark: leaving, target: url }, 3000);
+    } catch (error) { if (error.code === 'browser_disconnected') throw error; }
+    // Where no script runs yet, Chrome is given the address, and the window comes forward.
+    if (!moved) await this.link.call('goto', { ...this.where, url });
+    while (Date.now() < until) {
+      try {
+        // No script while the tab loads: the answer of one that meets the new document is lost.
+        if (!(await this.link.call('state', this.where)).loading &&
+            await this.evaluate(mark => globalThis.__private2apiLeaving !== mark && location.protocol === 'https:' &&
+              document.readyState === 'complete', leaving, 2000)) return;
+      } catch (error) { if (!['browser_page_changed', 'browser_protocol_timeout'].includes(error.code)) throw error; }
+      await sleep(100);
+    }
+    throw fail('browser_navigation_timeout');
+  }
+  // Handed to its owner, the window is theirs to place: nothing is put back over it.
+  async show() { this.under = null; await this.link.call('show', this.where); }
+  // Chrome stops a page it shows nowhere: one whose window is covered whole, is in the Dock or is
+  // on another desktop. Such a page takes no message and ends no answer until it shows again.
+  async unseen() { return await this.evaluate(() => document.visibilityState === 'hidden', null, 3000) === true; }
+  // Sees to it that the page shows, where that takes nothing from its owner, and says whether it
+  // does. `under` is the window this one was put over, which gets its place back.
+  async sight() {
+    const unseen = await this.unseen();
+    if (!unseen && this.under == null) return true;
+    const answer = await this.link.call('sight', { window: this.where.window, under: this.under, unseen });
+    if ('under' in answer) this.under = answer.under;
+    if (!unseen) return true;
+    if (!answer.moved) return false;
+    for (const until = Date.now() + 2000; Date.now() < until; await sleep(100)) if (!(await this.unseen())) return true;
+    return false;
+  }
+  async settle() {
+    const under = this.under;
+    this.under = null;
+    if (under != null) await this.link.call('settle', { window: this.where.window, under });
+  }
+}
+
 // These fixed functions execute inside the owned page. Arguments are JSON data;
 // no response, prompt, DOM text or model text is evaluated as host code.
 export function pageFacts(provider) {
@@ -242,8 +726,12 @@ export function pageFacts(provider) {
   const first = selectors => selectors.flatMap(s => [...document.querySelectorAll(s)]).find(visible);
   const duet = provider === 'duetomation';
   const composer = first(duet ? ['textarea[aria-label^="#"][aria-label$=" 채널에 메시지를 입력하세요"]', 'textarea[placeholder^="Message #"]', 'textarea[aria-label^="Message"]', 'textarea[placeholder^="Message"]'] : ['textarea']);
-  const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']);
-  const challenge = /just a moment|attention required/i.test(document.title) || !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
+  const login = !!first(['input[type="email"]', 'input[type="password"]', 'a[href="/login"]', '[data-testid="login-button"]']) ||
+    (provider === 'musemation' && !!first(['input[autocomplete~="username"][inputmode="email"]']));
+  // Cloudflare titles its check in the visitor's language. Its settings object has one name everywhere.
+  const challenge = /just a moment|attention required|잠시만 기다리/i.test(document.title) ||
+    (typeof globalThis._cf_chl_opt === 'object' && globalThis._cf_chl_opt !== null) ||
+    !!first(['iframe[src*="challenges.cloudflare.com"]', 'iframe[src*="recaptcha"]']);
   const notices = [...document.querySelectorAll('[role="alert"]')].filter(visible)
     .filter(el => !el.closest('[class*="bubble"], [data-message-id]')).map(el => el.innerText || '').join('\n').slice(0, 1000);
   const hydration = document.querySelector('[data-hatch-shell-hydration-state]');
@@ -260,8 +748,17 @@ export function museSnapshot(token = null) {
   const agents = all.filter(el => /hatch-agent-bubble-bg/.test(el.className));
   const stop = [...document.querySelectorAll('[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]')].some(shown);
   const input = [...document.querySelectorAll('textarea')].find(shown);
-  return { href: location.href, userCount: users.length, lastUser: (users.at(-1)?.innerText || '').trim(),
-    agentCount: agents.length, text: agents.map(el => (el.innerText || '').trim()).filter(Boolean).join('\n\n'), generating: stop,
+  // A bubble opens with a label that only screen readers get ("You:"). It is not part of the message.
+  const said = el => {
+    let text = el.innerText || '';
+    for (const label of el.querySelectorAll('.sr-only')) {
+      const lead = label.innerText || '';
+      if (lead && text.startsWith(lead)) text = text.slice(lead.length);
+    }
+    return text.trim();
+  };
+  return { href: location.href, userCount: users.length, lastUser: users.length ? said(users.at(-1)) : '',
+    agentCount: agents.length, text: agents.map(said).filter(Boolean).join('\n\n'), generating: stop,
     approval: [...document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')].some(shown),
     inputEmpty: !!input && !input.value,
     watch: token && globalThis.__private2apiWatch?.token === token ? {
@@ -382,13 +879,14 @@ export function sendReady({ provider, prompt, click, token = null }) {
   return true;
 }
 
-export async function duetSnapshot({ channel, streamMs = 2500, readActivity = true }) {
+export async function duetSnapshot({ channel, streamMs = 2500, readActivity = true, openActivity = true, quietMs = 60000 }) {
   const read = async (url, headers = {}) => {
     const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 4000);
     try {
       const r = await fetch(url, { headers, credentials: 'include', cache: 'no-store', signal: controller.signal });
       if (r.status === 401) return { error: 'login_required' };
-      if (r.status === 429) return { error: 'quota_exhausted' };
+      // A refused request slows this page down for now. It says nothing about the account's usage limit.
+      if (r.status === 429) return { error: 'browser_rate_limited' };
       if (!r.ok || !r.headers.get('content-type')?.includes('json')) return { error: 'browser_channel_unavailable' };
       if (!r.body) return { error: 'browser_page_changed' };
       const reader = r.body.getReader(), decoder = new TextDecoder(); let text = '', size = 0;
@@ -403,16 +901,28 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
     } catch { return { error: 'browser_read_failed' }; }
     finally { clearTimeout(timer); }
   };
-  const organizations = await read('/api/organizations');
-  if (!Array.isArray(organizations)) return { code: organizations.error || 'browser_page_changed' };
-  if (!organizations.length) return { code: 'login_required' };
   let record, headers, organization;
-  for (const org of organizations.slice(0, 16)) {
-    if (typeof org?.uuid !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(org.uuid)) continue;
-    const h = { 'x-organization-uuid': org.uuid, 'anthropic-version': '2023-06-01' };
+  const ask = async uuid => {
+    const h = { 'x-organization-uuid': uuid, 'anthropic-version': '2023-06-01' };
     const value = await read('/v1/code/channels/' + channel, h);
-    if (value.channel?.id === channel) { record = value.channel; headers = h; organization = org.uuid; break; }
-    if (value.error === 'login_required' || value.error === 'quota_exhausted') return { code: value.error };
+    if (value.channel?.id === channel) { record = value.channel; headers = h; organization = uuid; }
+    return value.error === 'login_required' || value.error === 'browser_rate_limited' ? value.error : null;
+  };
+  // The organization that showed this channel last time is asked first. Its channel record is
+  // checked in full every time, so only the search for the organization is skipped.
+  const known = globalThis.__private2apiOrganization;
+  if (known?.channel === channel) { const stopped = await ask(known.uuid); if (stopped) return { code: stopped }; }
+  if (!record) {
+    delete globalThis.__private2apiOrganization;
+    const organizations = await read('/api/organizations');
+    if (!Array.isArray(organizations)) return { code: organizations.error || 'browser_page_changed' };
+    if (!organizations.length) return { code: 'login_required' };
+    for (const org of organizations.slice(0, 16)) {
+      if (typeof org?.uuid !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(org.uuid)) continue;
+      const stopped = await ask(org.uuid);
+      if (record) { globalThis.__private2apiOrganization = { channel, uuid: org.uuid }; break; }
+      if (stopped) return { code: stopped };
+    }
   }
   if (!record) return { code: 'browser_channel_unavailable' };
   if (record.membership?.role !== 'owner' || typeof record.membership.account_id !== 'string' || !record.membership.account_id ||
@@ -433,42 +943,76 @@ export async function duetSnapshot({ channel, streamMs = 2500, readActivity = tr
   }
   items.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   if (!readActivity) return { code: 'ok', items, working: null, identity: { organization, owner: record.membership.account_id }, channel };
-  const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), streamMs);
-  const activity = []; let seen = false;
-  try {
-    const r = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
-      headers: { ...headers, accept: 'text/event-stream' }, credentials: 'include', cache: 'no-store', signal: controller.signal });
-    if (r.ok && r.body && r.headers.get('content-type')?.includes('event-stream')) {
-      const reader = r.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
-      outer: for (;;) {
-        const { value, done } = await reader.read(); if (done) break;
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-        if (buffer.length > 131072) break;
-        for (let end; (end = buffer.indexOf('\n\n')) !== -1;) {
-          const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
-          const event = block.match(/^event: ?(.*)$/m)?.[1]; if (event === undefined) continue;
-          if (event !== 'session_activity') break outer;
-          try {
-            const data = JSON.parse(block.match(/^data: ?(.*)$/m)?.[1]);
-            if (typeof data?.working === 'boolean') { seen = true; activity.push({ root: data.thread_root_id || '', working: data.working }); }
-          } catch {}
+  // One stream per page reports activity for as long as it stays open. The provider
+  // rate limits an account that opens a new one for every check.
+  let watch = globalThis.__private2apiActivity, opened = false;
+  if (watch && !watch.closed && (watch.channel !== channel || watch.organization !== organization ||
+      Date.now() - (watch.settled ? watch.heardAt : watch.openedAt) > quietMs)) watch.stop();
+  if ((!watch || watch.closed) && openActivity) {
+    const controller = new AbortController(); let settle;
+    const made = { channel, organization, roots: new Map(), seen: false, settled: false, closed: false, limited: false,
+      openedAt: Date.now(), heardAt: Date.now() };
+    made.first = new Promise(resolve => { settle = resolve; });
+    made.stop = () => { made.closed = true; controller.abort(); settle(); };
+    // The stream starts with the current activity, which is complete once another event follows or streamMs pass.
+    const complete = () => { if (made.seen && !made.closed) { made.settled = true; settle(); } };
+    const timer = setTimeout(complete, streamMs);
+    void (async () => {
+      try {
+        const r = await fetch('/v1/code/channels/' + channel + '/messages/stream?from=tail', {
+          headers: { ...headers, accept: 'text/event-stream' }, credentials: 'include', cache: 'no-store', signal: controller.signal });
+        made.limited = r.status === 429;
+        if (!r.ok || !r.body || !r.headers.get('content-type')?.includes('event-stream')) return;
+        const reader = r.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
+        for (;;) {
+          const { value, done } = await reader.read(); if (done) return;
+          made.heardAt = Date.now();
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          if (buffer.length > 131072) return;
+          for (let end; (end = buffer.indexOf('\n\n')) !== -1;) {
+            const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+            const event = block.match(/^event: ?(.*)$/m)?.[1]; if (event === undefined) continue;
+            if (event !== 'session_activity') { complete(); continue; }
+            let data; try { data = JSON.parse(block.match(/^data: ?(.*)$/m)?.[1]); } catch { continue; }
+            if (typeof data?.working !== 'boolean') continue;
+            if (made.roots.size >= 1024 && !made.roots.has(data.thread_root_id || '')) return;
+            made.roots.set(data.thread_root_id || '', data.working); made.seen = true;
+            if (Date.now() - made.openedAt >= streamMs) complete();
+          }
         }
-      }
-      await reader.cancel().catch(() => {});
-    }
-  } catch {} finally { clearTimeout(timer); controller.abort(); }
+      } catch {} finally { clearTimeout(timer); made.stop(); }
+    })();
+    watch = globalThis.__private2apiActivity = made; opened = true;
+  }
+  if (watch && !watch.closed && !watch.settled) {
+    let timer;
+    await Promise.race([watch.first, new Promise(resolve => { timer = setTimeout(resolve, streamMs + 250); })]);
+    clearTimeout(timer);
+  }
+  const live = !!watch && !watch.closed && watch.settled;
   const ids = new Set(items.map(item => item.id));
-  const working = seen ? activity.some(item => item.working && (!item.root || ids.has(item.root))) : null;
-  return { code: 'ok', items, working, identity: { organization, owner: record.membership.account_id }, channel };
+  const working = live ? [...watch.roots].some(([root, on]) => on && (!root || ids.has(root))) : null;
+  return { code: 'ok', items, working, activity: live ? 'live' : watch?.limited ? 'limited' : 'unavailable', opened,
+    identity: { organization, owner: record.membership.account_id }, channel };
 }
+
+// Unknown activity is not proof of an idle channel, and it is not a working one either.
+const activityCode = working => working === false ? 'ready' : working ? 'browser_provider_busy' : 'browser_activity_unavailable';
 
 export class BrowserDriver {
   constructor(config, { page = null, pipe = null } = {}) {
     this.config = config; this.page = page; this.pipe = pipe; this.busy = false; this.closed = false;
     this.receipts = new Receipts(config.receipts, config.provider); this.lastCode = 'browser_starting';
+    this.activityAt = 0; this.activityWait = 0;
   }
   async start() {
-    if (!this.page) {
+    if (!this.page && (this.config.aside || this.config.chrome)) {
+      this.pipe = this.config.aside ? await AsideLink.open(this.config) : ChromeLink.open(this.config);
+      try {
+        this.page = this.config.aside ? await AsidePage.create(this.pipe, this.config.url) :
+          await ChromePage.create(this.pipe, this.config);
+      } catch (error) { await this.pipe.close(); throw error; }
+    } else if (!this.page) {
       this.pipe = CdpPipe.launch(this.config);
       this.page = await Page.create(this.pipe);
       await this.page.navigate(this.config.url);
@@ -487,7 +1031,8 @@ export class BrowserDriver {
     const current = new URL(facts.href);
     const host = this.config.provider === 'duetomation' ? 'claude.ai' : 'muse.ai';
     if (current.hostname !== host || current.protocol !== 'https:') throw fail('login_required');
-    if (facts.challenge) throw fail('browser_human_check_required');
+    // Muse holds an account here until its owner proves their age. Nobody else can do that.
+    if (facts.challenge || (this.config.provider === 'musemation' && /^\/access\/verification(?:\/|$)/.test(current.pathname))) throw fail('browser_human_check_required');
     if (facts.login || /^\/(?:login|logout|signin|auth)(?:\/|$)/.test(current.pathname)) throw fail('login_required');
     if (facts.quota) throw fail('quota_exhausted');
     return facts;
@@ -496,16 +1041,36 @@ export class BrowserDriver {
     if (!channel) throw fail('browser_channel_required');
     const facts = await this.facts();
     if (new URL(facts.href).pathname.replace(/\/$/, '') !== '/duet/' + channel) throw fail('browser_channel_changed');
-    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity }, 22000);
+    const snapshot = await this.page.evaluate(duetSnapshot, { channel, readActivity, openActivity: Date.now() >= this.activityAt }, 22000);
     if (!snapshot || snapshot.code !== 'ok') throw fail(snapshot?.code || 'browser_page_changed');
+    if (snapshot.opened) {
+      // A stream may be replaced after a short gap. A refused one waits longer before each further attempt.
+      this.activityWait = snapshot.activity === 'limited' ? Math.min(300000, Math.max(30000, this.activityWait * 2)) : 0;
+      this.activityAt = Date.now() + Math.max(15000, this.activityWait);
+    }
     snapshot.identityHash = this.receipts.identity(snapshot.identity);
     return snapshot;
   }
   async status() {
     if (this.closed) return this.details('browser_closed');
     if (this.busy) return this.details('browser_busy');
+    // A window that was put on top for a job that did not come goes back under.
+    try { await this.page.settle?.(); } catch (error) { return this.details(codeOf(error)); }
+    return this.look();
+  }
+  // The queue asks for this when a job waits and the session's window shows nowhere.
+  async sight() {
+    if (this.closed) return this.details('browser_closed');
+    if (this.busy) return this.details('browser_busy');
+    try { await this.page.sight?.(); } catch (error) { return this.details(codeOf(error)); }
+    return this.look();
+  }
+  // Before anything is typed, a window that shows nowhere ends the turn: nothing was sent.
+  async inSight() { if (this.page.sight && !(await this.page.sight())) throw fail('browser_window_hidden'); }
+  async look() {
     try {
       const facts = await this.facts();
+      if (await this.page.unseen?.()) return this.details('browser_window_hidden');
       if (this.config.provider === 'duetomation' && !this.config.channel &&
           !new URL(facts.href).pathname.startsWith('/duet/chan_')) return this.details('browser_channel_required');
       if (!facts.ready) return this.details('browser_page_not_ready');
@@ -521,7 +1086,7 @@ export class BrowserDriver {
             { account_identity_verified: true, channel: checked.channel });
         }
         const state = await this.duet();
-        return this.details(state.working === false ? 'ready' : 'browser_provider_busy', state.working === false,
+        return this.details(activityCode(state.working), state.working === false,
           { account_identity_verified: true, account_identity_sha256: state.identityHash, channel: this.config.channel });
       }
       const state = await this.page.evaluate(museSnapshot);
@@ -536,14 +1101,18 @@ export class BrowserDriver {
     let attempted = false, watchToken = null;
     const until = Date.now() + seconds * 1000;
     const remaining = () => { if (this.closed || Date.now() >= until) throw fail('browser_turn_timeout'); };
+    // Whoever asked stops waiting when the time is up, and must then take the turn for one that
+    // may have been sent. Before anything is sent it ends a little ahead of that, as one that was not.
+    const ahead = until - Math.min(5000, seconds * 250);
+    const unsent = () => { if (this.closed || Date.now() >= ahead) throw fail('browser_turn_timeout'); };
     try {
       const saved = this.receipts.get(id, prompt);
       if (saved) return { outcome: saved.phase === 'completed' ? 'completed' : 'uncertain', output: saved.phase === 'completed' ? saved.output : null, replay: true };
-      remaining();
+      unsent(); await this.inSight();
       if (this.config.provider === 'musemation') await this.page.navigate('https://muse.ai/thread/new');
       let facts;
       while (true) {
-        remaining(); facts = await this.facts();
+        unsent(); await this.inSight(); facts = await this.facts();
         if (facts.ready) break;
         await sleep(150);
       }
@@ -551,7 +1120,7 @@ export class BrowserDriver {
       let base;
       if (this.config.provider === 'duetomation') {
         base = await this.duet();
-        if (base.working !== false) throw fail('browser_provider_busy');
+        if (base.working !== false) throw fail(activityCode(base.working));
       } else {
         base = await this.page.evaluate(museSnapshot);
         if (new URL(base.href).pathname.replace(/\/$/, '') !== '/thread/new' || base.userCount || base.agentCount || base.generating || base.approval) {
@@ -566,35 +1135,46 @@ export class BrowserDriver {
       const filled = await this.page.evaluate(compose, { provider: this.config.provider, prompt });
       if (!filled?.ok) throw fail(filled?.code || 'browser_composer_changed');
       while (true) {
-        remaining(); await this.facts();
+        unsent(); await this.inSight(); await this.facts();
         if (await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: false })) break;
         await sleep(100);
       }
       if (this.config.provider === 'duetomation') {
         // Re-check the channel after typing and immediately before crossing the fence.
         base = await this.duet();
-        if (base.working !== false) throw fail('browser_provider_busy');
+        if (base.working !== false) throw fail(activityCode(base.working));
       }
-      remaining();
+      unsent(); await this.inSight();
       this.receipts.save(id, prompt, 'click_started');
       attempted = true;
-      if (!(await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken }))) throw fail('browser_send_unconfirmed');
+      const sent = await this.page.evaluate(sendReady, { provider: this.config.provider, prompt, click: true, token: watchToken });
+      if (sent === false) {
+        // The page function says no before it clicks: the text, the button or the watch was no
+        // longer what the turn had left there. Nothing was sent, and the record of the attempt goes.
+        this.receipts.drop(id);
+        attempted = false;
+        throw fail('browser_composer_changed');
+      }
+      if (sent !== true) throw fail('browser_send_unconfirmed');
       const output = this.config.provider === 'duetomation' ? await this.waitDuet(id, prompt, base, remaining, watchToken) : await this.waitMuse(id, prompt, base, remaining, watchToken);
       if (!bounded(output, 65536) || !output.trim() || output.includes('\0')) throw fail('browser_output_invalid');
       this.receipts.save(id, prompt, 'completed', output);
       return { outcome: 'completed', output };
     } catch (error) {
-      const code = codeOf(error);
+      let code = codeOf(error);
+      // A turn that ran out of time in a window that shows nowhere stopped there, not at the provider.
+      if (code === 'browser_turn_timeout' && !this.closed) { try { if (await this.page.unseen?.()) code = 'browser_window_hidden'; } catch {} }
       return { outcome: attempted ? 'uncertain' : ['login_required', 'quota_exhausted'].includes(code) ? code : 'failed', output: null, code };
     } finally {
       if (watchToken) { try { await this.page.evaluate(stopWatch, watchToken, 1000); } catch {} }
+      try { await this.page.settle?.(); } catch {}
       this.busy = false;
     }
   }
   async waitMuse(id, prompt, base, remaining, watchToken) {
     let acknowledged = false, last = '', stableAt = Date.now(), thread = null;
     while (true) {
-      remaining(); await this.facts();
+      remaining(); await this.page.sight?.(); await this.facts();
       const state = await this.page.evaluate(museSnapshot, watchToken);
       const current = new URL(state.href);
       if (current.hostname !== 'muse.ai' || !/^\/thread\/[A-Za-z0-9_-]+\/?$/.test(current.pathname)) throw fail('browser_thread_changed');
@@ -620,7 +1200,7 @@ export class BrowserDriver {
     const prior = new Set(base.items.map(item => item.id));
     let acknowledged = null, last = '', stableAt = Date.now();
     while (true) {
-      remaining(); const state = await this.duet(false);
+      remaining(); await this.page.sight?.(); const state = await this.duet(false);
       const watch = await this.page.evaluate(readDuetWatch, watchToken);
       if (!watch?.armed || !watch.connected || watch.closed || watch.error) throw fail('browser_activity_disconnected');
       const fresh = state.items.filter(item => !prior.has(item.id));
@@ -639,6 +1219,13 @@ export class BrowserDriver {
       if (acknowledged && watch.sawGeneration && watch.ended && text && watch.active === false && Date.now() - stableAt >= 1500) return text;
       await sleep(150);
     }
+  }
+  // Brings the tab of an attached profile forward when its owner has to act in it.
+  // Shows the tab of an attached profile to its owner, who has to act in it, with `reason` as the note.
+  async show(reason) {
+    const note = bounded(reason, 400) && reason.trim() ? reason : (this.config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api') + ' needs you in this tab.';
+    await this.page.show?.(note);
+    return { shown: true };
   }
   async close() { this.closed = true; await this.pipe?.close(); }
 }
@@ -663,6 +1250,8 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
       } else {
         if (!driver || initializing) throw fail('browser_not_started');
         if (request.op === 'status') emit(request.id, await driver.status());
+        else if (request.op === 'show') emit(request.id, await driver.show(request.reason));
+        else if (request.op === 'sight') emit(request.id, await driver.sight());
         else if (request.op === 'ask') emit(request.id, await driver.ask(request.job_id, request.prompt, request.timeout));
         else throw fail('unknown_browser_operation');
       }
@@ -683,7 +1272,9 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
 
 let isEntrypoint = false;
 try { isEntrypoint = !!process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; } catch {}
-if (isEntrypoint) {
+if (isEntrypoint && process.argv[2] === '--aside-relay') {
+  asideRelay(...process.argv.slice(3, 6));
+} else if (isEntrypoint) {
   process.umask(0o077);
   const server = serveProtocol(process.stdin, process.stdout);
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, async () => {

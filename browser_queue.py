@@ -7,9 +7,14 @@ from ledger import MODELS, FINAL, DEFAULT_ACCOUNT, Problem, digest
 
 
 def binding(bridge, provider, url):
-    profile = bridge.profile_path
-    info = profile.stat()
-    value = [provider, str(profile.resolve()), info.st_dev, info.st_ino, url or ""]
+    attached = getattr(bridge, "attached", None)
+    if attached:
+        # An already signed-in profile has no directory of ours. Its browser and ID name the place.
+        value = [provider, *attached, url or ""]
+    else:
+        profile = bridge.profile_path
+        info = profile.stat()
+        value = [provider, str(profile.resolve()), info.st_dev, info.st_ino, url or ""]
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -33,6 +38,7 @@ class BrowserRunner:
             result = dict(self._state)
             result["reply_seen_at"] = self._reply_seen_at
         result["transport"] = "browser"
+        result["session"] = "existing_profile" if getattr(self.bridge, "attached", None) else "dedicated_profile"
         return result
 
     def _set(self, state):
@@ -66,6 +72,10 @@ class BrowserRunner:
             self._set({"ready": False, "code": "browser_profile_changed", "provider": self.provider})
             return False
         state = self.bridge.status()
+        if state.get("code") == "browser_window_hidden" and self.db.waiting(self.provider, self.route, self.account):
+            # A browser stops a page it shows nowhere. With a job to do, the window is put where it
+            # shows, when that takes nothing from its owner.
+            state = self.bridge.sight()
         if state.get("restart_required") and not self.stop.is_set() and not self.db.stop.is_set():
             quota, accounts = self.db.dispatch_status(self.provider)
             if not quota["paused"] and not accounts[self.account]["paused"]:
@@ -90,7 +100,8 @@ class BrowserRunner:
                 cancelled.set()
                 outcome, output = "uncertain", None
             else:
-                wait = max(1, min(600, item["deadline"] - int(self.db.clock())))
+                # Never more than the job has left: a turn that ends unsent must say so before the deadline does.
+                wait = max(1, min(600, item["deadline"] - self.db.clock()))
                 try:
                     outcome, output = self.bridge.ask(uid, item["instructions"] + "\n\n" + item["input"],
                                                       wait, cancel_event=cancelled)
@@ -121,21 +132,27 @@ class BrowserRunner:
             monitor.join(1)
             self._active_cancel = None
 
+    # Seconds between two looks at the queue: after a turn, and with nothing to do.
+    BUSY, IDLE = .25, 2
+
     def _loop(self):
         while not self.stop.is_set() and not self.db.stop.is_set():
+            seen = self.db.arrivals()
             try:
                 worked = self.once()
-                delay = .25 if worked else 2
+                delay = self.BUSY if worked else self.IDLE
             except Problem as exc:
                 self._set({"ready": False, "code": exc.code, "provider": self.provider})
-                delay = 2
+                delay = self.IDLE
             except Exception:
                 self._set({"ready": False, "code": "browser_unavailable", "provider": self.provider})
                 delay = 5
-            self.stop.wait(delay)
+            # A job stored since `seen` was read ends the wait. It does not sit out a whole look.
+            self.db.await_arrival(seen, delay, self.stop.is_set)
 
     def close(self):
         self.stop.set()
+        self.db.rouse()
         if self._active_cancel is not None:
             self._active_cancel.set()
         if self._thread is not None:

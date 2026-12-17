@@ -1,5 +1,6 @@
 """Optional 2api product entry points and a local, authenticated discovery surface."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import http.client
@@ -42,7 +43,7 @@ def capabilities(db):
                       "/v1/readiness", "/v1/health"],
         "backend": "browser" if browser else db.routes[MODEL],
         "browser_binding": db.routes[MODEL].split(":", 1)[1] if browser else None,
-        "browser_session": "dedicated_profile" if browser else None,
+        "browser_session": browser_session(db) if browser else None,
         "browser_accounts": list(db.worker_accounts(MODEL)) if browser else None,
         "account_header": "X-Worker-Account",
         "conversation_isolation": "dedicated_channel_with_history" if MODEL == "duetomation" and browser
@@ -54,6 +55,13 @@ def capabilities(db):
                       "retrieve": True, "cancel": "background_only",
                       "previous_response_id": False, "store_false": False},
     }
+
+
+def browser_session(db):
+    """Whether the pool sends through its own profiles or through a browser its owner already signed in to."""
+    runners = getattr(db, "browser_runners", {})
+    attached = any(getattr(runner.bridge, "attached", None) for runner in runners.values())
+    return "existing_profile" if attached else "dedicated_profile"
 
 
 def readiness(db):
@@ -151,6 +159,157 @@ def browser_urls(primary, named):
     return urls
 
 
+def session_profiles(config):
+    """The accounts that send through an already signed-in browser profile, as {account: (kind, profile)}.
+
+    `kind` is "aside" with an Aside Browser profile ID, or "chrome" with the directory name of a
+    Google Chrome profile.
+    """
+    from browser_bridge import ASIDE_PROFILE, CHROME_PROFILE
+    names = {DEFAULT_ACCOUNT, *config.get("browser_accounts", {})}
+    sessions = {}
+    for kind, pattern in (("aside", ASIDE_PROFILE), ("chrome", CHROME_PROFILE)):
+        chosen = config.get(kind + "_profiles", {})
+        if (not isinstance(chosen, dict) or not set(chosen) <= names or set(chosen) & set(sessions)
+                or not all(isinstance(v, str) and pattern.fullmatch(v) for v in chosen.values())
+                or len(set(chosen.values())) != len(chosen)):
+            raise SystemExit("Invalid signed-in browser profiles. Give each browser account its own "
+                             "Aside profile ID or Chrome profile directory.")
+        sessions.update({name: (kind, profile) for name, profile in chosen.items()})
+    return sessions
+
+
+def store_sessions(config, sessions):
+    """Writes {account: (kind, profile)} into the settings, one key for each browser that has any."""
+    for kind in ("aside", "chrome"):
+        config.pop(kind + "_profiles", None)
+        chosen = {name: profile for name, (place, profile) in sessions.items() if place == kind}
+        if chosen:
+            config[kind + "_profiles"] = chosen
+
+
+def session_label(session):
+    kind, profile = session
+    return "Aside " + profile[:8] if kind == "aside" else "Chrome " + profile
+
+
+def aside_listing():
+    """Aside Browser profiles of this computer as [(profile ID, label, connected)]. Empty without Aside."""
+    from browser_bridge import ASIDE_PROFILE, aside_command
+    command = aside_command()
+    if not command:
+        return []
+    try:
+        answer = subprocess.run([command, "host", "profiles", "--json"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=20)
+        rows = json.loads(answer.stdout)["profiles"] if answer.returncode == 0 else []
+        return [(row["profileId"], str(row.get("label") or row["profileId"][:8])[:60], row.get("connected") is True)
+                for row in rows if isinstance(row, dict) and isinstance(row.get("profileId"), str)
+                and ASIDE_PROFILE.fullmatch(row["profileId"])]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return []
+
+
+def chrome_listing():
+    """Google Chrome profiles of this Mac as [(directory, label, scripted)]. Empty where Chrome cannot be reached.
+
+    `scripted` says the owner turned on "Allow JavaScript from Apple Events" in that profile.
+    """
+    from browser_bridge import CHROME_PROFILE, chrome_root, chrome_tools
+    if not chrome_tools():
+        return []
+    root, rows = chrome_root(), []
+    try:
+        known = json.loads((root / "Local State").read_text(encoding="utf-8"))["profile"]["info_cache"]
+        for directory in sorted(known, key=lambda name: (name != "Default", len(name), name)):
+            if not CHROME_PROFILE.fullmatch(directory) or not isinstance(known[directory], dict):
+                continue
+            try:
+                settings = json.loads((root / directory / "Preferences").read_text(encoding="utf-8"))
+                scripted = settings["browser"]["allow_javascript_apple_events"] is True
+            except (OSError, ValueError, KeyError, TypeError):
+                scripted = False
+            rows.append((directory, str(known[directory].get("name") or directory)[:60], scripted))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return rows
+
+
+def session_states(sessions):
+    """What each signed-in profile shows for this provider, as {(kind, profile): status code}. Sends nothing."""
+    from browser_bridge import BrowserBridge, BrowserError
+
+    def look(session):
+        with tempfile.TemporaryDirectory(prefix="2api-session-") as scratch:
+            try:
+                with BrowserBridge(MODEL, Path(scratch).resolve(), None, **dict([session])) as bridge:
+                    until = time.monotonic() + 8
+                    while True:
+                        code = bridge.status()["code"]
+                        if code == "browser_window_hidden":
+                            # The window opened behind its owner's. Chrome reads no page it does not show.
+                            code = bridge.sight()["code"]
+                        # A page that still loads its app says nothing about the account yet.
+                        if code != "browser_page_not_ready" or time.monotonic() >= until:
+                            return code
+                        time.sleep(.5)
+            except BrowserError as exc:
+                return exc.code
+
+    if not sessions:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(4, len(sessions))) as pool:
+        return dict(zip(sessions, pool.map(look, sessions)))
+
+
+# A page in one of these states belongs to a signed-in account.
+SIGNED_IN = ("ready", "browser_channel_required", "browser_channel_selected", "browser_provider_busy",
+             "browser_activity_unavailable", "browser_draft_present")
+
+
+def choose_session(account, attached):
+    """Where `account` signs in: (kind, profile) of an Aside or Chrome profile, or None for a dedicated window.
+
+    Asks only when this computer has such a profile no other account uses.
+    """
+    taken = {session for name, session in attached.items() if name != account}
+    listing = [row for row in (*((("aside", profile), label, usable) for profile, label, usable in aside_listing()),
+                               *((("chrome", profile), label, usable) for profile, label, usable in chrome_listing()))
+               if row[0] not in taken]
+    if not listing:
+        return attached.get(account)
+    print("이미 로그인된 브라우저 프로필을 찾습니다.", flush=True)
+    states = session_states([session for session, _, usable in listing if usable])
+    signed, others, unset = [], [], []
+    for session, label, _ in listing:
+        kind, profile = session
+        browser = "Aside" if kind == "aside" else "Chrome"
+        # Two profiles can carry the same name. The start of the ID, or the directory, tells them apart.
+        mark = profile[:8] if kind == "aside" else profile
+        shown = label if label == mark else f"{label}  ·  {mark}"
+        code = states.get(session, "aside_profile_disconnected" if kind == "aside" else "chrome_scripting_off")
+        if code in SIGNED_IN:
+            signed.append((session, f"이미 로그인된 {browser} 프로필 사용  ·  {shown}"))
+        elif code == "chrome_scripting_off":
+            unset.append((session, shown))
+        else:
+            note = {"login_required": "로그인 필요", "aside_profile_disconnected": "창 닫힘",
+                    "browser_human_check_required": "본인 확인 필요", "browser_page_not_ready": "화면 준비 안 됨",
+                    "browser_window_hidden": "창이 가려져 확인하지 못함",
+                    "chrome_automation_denied": "Chrome 제어 허용 필요", "quota_exhausted": "사용량 한도"}.get(code, code)
+            others.append((session, f"{browser} 프로필 사용  ·  {shown}  ·  {note}"))
+    options = [*signed, (None, "전용 창에서 새로 로그인"), *others]
+    if unset:
+        # Chrome profiles that do not take scripts yet stay out of the first list. Signing in turns the setting on.
+        options.append((unset, "다른 Chrome 프로필 사용  ·  스크립트 허용을 켜는 단계가 있습니다"))
+    chosen = choose(f"[{account}] {PRODUCT} 로그인 위치", options)
+    if chosen is not unset:
+        return chosen
+    print("Chrome의 'Apple Events의 JavaScript 허용'을 켜면 Chrome 제어를 허용받은 다른 앱도 그 프로필의 탭에서 "
+          "스크립트를 실행할 수 있습니다. 이 용도로만 쓰는 프로필을 권합니다.", flush=True)
+    return choose("사용할 Chrome 프로필", unset)
+
+
 def read_config(home):
     path = home / CONFIG_NAME
     if not path.exists():
@@ -165,8 +324,9 @@ def read_config(home):
     except (OSError, ValueError):
         raise SystemExit("Cannot read 2api settings. Restore the original settings file.") from None
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("provider") != MODEL
-            or set(value) - {"schema", "provider", "backend", "chromium", "url", "gadget",
-                             "port", "worker_port", "chat_wait", "dispatch_cap", "account_cap", "browser_accounts"}
+            or set(value) - {"schema", "provider", "backend", "chromium", "url", "gadget", "port", "worker_port",
+                             "chat_wait", "dispatch_cap", "account_cap", "browser_accounts", "aside_profiles",
+                             "chrome_profiles"}
             or value.get("backend") not in ("browser", "connector", "gadget")
             or (MODEL == "duetomation" and value.get("backend") == "gadget")):
         raise SystemExit("The settings belong to another provider or use an unsupported backend.")
@@ -176,6 +336,7 @@ def read_config(home):
     validate_options(value)
     if "browser_accounts" in value:
         browser_urls(value.get("url"), value["browser_accounts"])
+    session_profiles(value)
     return value
 
 
@@ -226,7 +387,7 @@ def initialize(home):
         server.keys(home, first)
 
 
-def browser_requirements(chromium):
+def node_requirement():
     node = shutil.which("node")
     if not node:
         raise SystemExit("Node.js 22 이상을 설치한 뒤 터미널을 다시 열어 주세요.")
@@ -237,6 +398,10 @@ def browser_requirements(chromium):
         raise SystemExit("node --version으로 Node.js 설치 상태를 확인하세요.") from None
     if major < 22:
         raise SystemExit(f"Node.js {version}이 설치돼 있습니다. 22 이상으로 업데이트하세요.")
+
+
+def browser_requirements(chromium):
+    node_requirement()
     return chromium_path(chromium)
 
 
@@ -246,7 +411,9 @@ def connection_info(home, config):
     print(f"모델      {ALIAS}")
     print(f"키 파일   {home / 'owner.key'} (내용은 표시하지 않습니다)")
     if config["backend"] == "browser":
-        names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
+        attached = session_profiles(config)
+        names = [name + (f" ({session_label(attached[name])})" if name in attached else "")
+                 for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))]
         print("등록 프로필  " + ", ".join(names))
     print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
 
@@ -260,14 +427,21 @@ def nudge_star_once(first_setup):
 
 def sign_in(home, config, account, url, guided):
     from browser_bridge import BrowserBridge, BrowserError
+    session = session_profiles(config).get(account)
     try:
-        bridge = BrowserBridge(MODEL, home, chromium_path(config.get("chromium")),
-                               url=url, headless=False, account=account)
+        bridge = BrowserBridge(MODEL, home, None if session else chromium_path(config.get("chromium")),
+                               url=url, headless=False, account=account, **dict([session] if session else []))
     except BrowserError as exc:
-        raise SystemExit("브라우저 설정을 확인하세요. " + exc.code) from None
-    print(f"[{account}] 열리는 전용 창에서 로그인하세요. 기존 브라우저 로그인은 가져오지 않습니다.", flush=True)
+        raise SystemExit("브라우저 설정을 확인하세요. " + SESSION_HELP.get(exc.code, exc.code)) from None
+    if session:
+        print(f"[{account}] {session_label(session)} 프로필의 기존 로그인을 사용합니다. " +
+              ("새 창은 열지 않습니다." if session[0] == "aside" else "그 프로필에 전용 창 하나를 엽니다."), flush=True)
+    else:
+        print(f"[{account}] 열리는 전용 창에서 로그인하세요. 기존 브라우저 로그인은 가져오지 않습니다.", flush=True)
     if guided and MODEL == "duetomation" and "/duet/chan_" not in bridge.url:
-        print("본인만 참여한 비공개 채널을 열거나 새로 만드세요. 확인된 채널 주소를 자동으로 저장합니다.", flush=True)
+        print(({"aside": "Aside에 새로 열린 Claude Duet 탭에서 ", "chrome": "Chrome에 새로 열린 Claude Duet 창에서 "}[session[0]]
+               if session else "") +
+              "본인만 참여한 비공개 채널을 열거나 새로 만드세요. 확인된 채널 주소를 자동으로 저장합니다.", flush=True)
     if not guided:
         print("로그인이 끝나면 이 터미널에서 Ctrl+C를 누르세요.", flush=True)
     last = None
@@ -278,7 +452,8 @@ def sign_in(home, config, account, url, guided):
             if state.get("restart_required") or code in ("node_missing", "node_version_unsupported",
                     "browser_directory_refused", "browser_profile_refused", "browser_profile_busy",
                     "browser_account_changed", "browser_driver_unavailable", "browser_directory_unavailable"):
-                raise SystemExit(f"[{account}] {code}. 전용 프로필과 로그인 계정을 확인한 뒤 다시 시작하세요.")
+                raise SystemExit(f"[{account}] {code}. " + SESSION_HELP.get(
+                    code, "전용 프로필과 로그인 계정을 확인한 뒤 다시 시작하세요."))
             if guided and state.get("ready"):
                 return bridge.url
             if guided and code == "browser_channel_selected" and state.get("account_identity_verified"):
@@ -299,13 +474,41 @@ def sign_in(home, config, account, url, guided):
                     "browser_human_check_required": "브라우저에 표시된 본인 확인을 마쳐 주세요.",
                     "browser_draft_present": "입력 중인 초안을 직접 정리해 주세요.",
                     "browser_page_not_ready": "입력창을 기다리고 있습니다. 로그인이 필요하면 열린 창에서 진행하세요.",
+                    "browser_window_hidden": SESSION_HELP["browser_window_hidden"],
+                    "browser_rate_limited": "제공자가 요청을 잠시 제한했습니다. 곧 다시 확인합니다.",
+                    "browser_activity_unavailable": "작업 상태를 읽지 못했습니다. 곧 다시 확인합니다.",
+                    "chrome_scripting_off": SESSION_HELP["chrome_scripting_off"] + " 켜면 자동으로 이어집니다.",
                     "ready": "로그인 확인이 끝났습니다. Ctrl+C로 로그인 창을 닫으세요.",
                 }.get(code, "전용 브라우저의 상태를 확인하세요.")
                 print(f"[{account}] {code}  {hint}", flush=True)
+                if session and code in OWNER_ACTION:
+                    # Aside keeps the tab out of its owner's sight until it is handed over. Chrome raises its window.
+                    bridge.show(f"{PRODUCT}: {hint}")
                 last = code
             time.sleep(2)
     finally:
         bridge.close()
+
+
+# Page states that wait for the owner to act in the tab.
+OWNER_ACTION = ("login_required", "browser_channel_required", "browser_channel_refused", "browser_channel_changed",
+                "browser_human_check_required", "browser_draft_present", "chrome_scripting_off",
+                "browser_window_hidden")
+# What the owner does when an attached Aside or Chrome profile cannot be reached.
+SESSION_HELP = {
+    "aside_missing": "Aside CLI를 찾을 수 없습니다. Aside를 설치하거나 전용 창 로그인을 선택하세요.",
+    "aside_unavailable": "Aside에 연결할 수 없습니다. Aside 앱을 실행한 뒤 다시 시작하세요.",
+    "aside_profile_disconnected": "Aside에서 이 프로필의 창을 연 뒤 다시 시작하세요.",
+    "aside_tab_unavailable": "Aside 프로필 ID를 aside host profiles로 확인한 뒤 다시 시작하세요.",
+    "chrome_session_unsupported": "Chrome 프로필 연결은 macOS에서만 됩니다. 전용 창 로그인을 선택하세요.",
+    "chrome_profile_missing": "이 이름의 Chrome 프로필이 없습니다. chrome://version의 프로필 경로 끝 이름을 확인하세요.",
+    "chrome_window_unavailable": "Chrome에 창을 열지 못했습니다. Google Chrome을 실행한 뒤 다시 시작하세요.",
+    "chrome_automation_denied": "시스템 설정 > 개인정보 보호 및 보안 > 자동화에서 이 터미널의 Google Chrome 제어를 허용하세요.",
+    "chrome_scripting_off": "그 Chrome 프로필 창의 메뉴에서 보기 > 개발자 > 'Apple Events의 JavaScript 허용'을 켜세요.",
+    "chrome_scripting_blocked": "관리 정책이 Chrome의 스크립트 실행을 막고 있습니다. 전용 창 로그인을 선택하세요.",
+    "browser_window_hidden": "Chrome은 화면 어디에도 보이지 않는 창의 페이지를 멈춥니다. 이 세션의 창이 일부라도 보이게 두세요. "
+                             "완전히 가려졌거나, Dock에 들어갔거나, 다른 데스크탑에 있으면 요청이 기다립니다.",
+}
 
 
 def read_status(home):
@@ -376,7 +579,8 @@ def start_menu(current, config, args):
     if config["backend"] != "browser":
         return None
     names = [DEFAULT_ACCOUNT, *config.get("browser_accounts", {})]
-    if args.account or not current or (args.backend and args.backend != current.get("backend")) or args.url:
+    if (args.account or not current or (args.backend and args.backend != current.get("backend")) or args.url
+            or args.aside_profile is not None or args.chrome_profile is not None):
         return args.account or DEFAULT_ACCOUNT
     options = [("run", "저장된 계정으로 시작"), ("add", "계정 추가 후 시작"),
                ("login", "다시 로그인할 계정 선택")]
@@ -404,10 +608,24 @@ def diagnose(home, config):
     if not (home / CONFIG_NAME).is_file():
         issues.append("아직 저장된 설정이 없습니다.")
     if config["backend"] == "browser":
+        attached = session_profiles(config)
         try:
-            browser_requirements(config.get("chromium"))
+            if all(name in attached for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))):
+                node_requirement()
+            else:
+                browser_requirements(config.get("chromium"))
         except SystemExit as exc:
             issues.append(str(exc))
+        kinds = {kind for kind, _ in attached.values()}
+        seen = {profile: connected for profile, _, connected in aside_listing()} if "aside" in kinds else {}
+        scripted = {profile: usable for profile, _, usable in chrome_listing()} if "chrome" in kinds else {}
+        for name, (kind, profile) in attached.items():
+            if kind == "aside" and not seen.get(profile):
+                issues.append(f"[{name}] " + ("Aside에서 프로필 " + profile[:8] + "의 창을 여세요." if profile in seen
+                                              else SESSION_HELP["aside_tab_unavailable"]))
+            if kind == "chrome" and not scripted.get(profile):
+                issues.append(f"[{name}] " + SESSION_HELP["chrome_scripting_off" if profile in scripted
+                                                           else "chrome_profile_missing"])
         if MODEL == "duetomation" and "/duet/chan_" not in config.get("url", ""):
             issues.append("Duet 비공개 채널을 선택해야 합니다.")
     if config["backend"] == "gadget" and not (sys.platform.startswith("linux")
@@ -447,7 +665,8 @@ def manage_accounts(home, config):
                 code = paused or table["paused"] or state.get("code") or status["code"]
                 code = {"duet_credit_source_unverified":"공유 플랜 미승인", "login_required":"로그인 필요",
                         "connector_requires_worker":"작업자 연결 대기", "ready":"준비됨", "manual":"일시정지",
-                        "browser_starting":"시작 중", "provider_busy":"처리 중"}.get(code, code)
+                        "browser_starting":"시작 중", "provider_busy":"처리 중",
+                        "browser_window_hidden":"창이 가려짐"}.get(code, code)
                 action = "상한 확인" if paused == "account_dispatch_cap" else "재개" if paused else "일시정지"
                 label = f"{row['account']}  {code}  5시간 {used}건  진행 {row['in_flight']}건  · {action}"
                 options.append((row, label))
@@ -510,7 +729,25 @@ def run(argv=None):
     parser.add_argument("--dispatch-cap", type=int, help="Local dispatch cap per rolling five-hour window.")
     parser.add_argument("--account-cap", type=int, help="Local dispatch cap per account in the same window.")
     parser.add_argument("--account", help="Browser profile ID for start, setup, login or account-remove.")
+    parser.add_argument("--aside-profile", metavar="ID",
+                        help="Send through an Aside Browser profile that is already signed in (IDs: aside host "
+                             "profiles). 'off' returns the account to a dedicated window.")
+    parser.add_argument("--chrome-profile", metavar="DIRECTORY",
+                        help="Send through a Google Chrome profile on this Mac that is already signed in, by its "
+                             "directory name (Default, Profile 1, ...). 'off' returns the account to a dedicated window.")
     args = parser.parse_args(argsv)
+    from browser_bridge import ASIDE_PROFILE, CHROME_PROFILE
+    if args.aside_profile is not None and (args.command not in ("start", "setup") or not (
+            args.aside_profile == "off" or ASIDE_PROFILE.fullmatch(args.aside_profile))):
+        parser.error("Use --aside-profile with start or setup and an ID from `aside host profiles`, or off.")
+    if args.chrome_profile is not None and (args.command not in ("start", "setup") or args.aside_profile is not None
+            or not (args.chrome_profile == "off" or CHROME_PROFILE.fullmatch(args.chrome_profile))):
+        parser.error("Use --chrome-profile alone with start or setup and a profile directory name such as "
+                     "'Profile 1', or off.")
+    # What the options ask for: a signed-in profile, False for a dedicated window, None for no change.
+    wanted = next((False if value == "off" else (kind, value)
+                   for kind, value in (("aside", args.aside_profile), ("chrome", args.chrome_profile))
+                   if value is not None), None)
     if args.account is not None and (args.command not in ("start", "setup", "login", "account-remove")
                                      or not valid_account(args.account)):
         parser.error("Use --account with start, setup, login or account-remove and a valid lowercase account ID.")
@@ -537,6 +774,13 @@ def run(argv=None):
         parser.error("start는 대화형 터미널에서 실행하세요. 자동 실행에는 setup과 serve를 사용하세요.")
     account = args.account or DEFAULT_ACCOUNT
     named = dict(current.get("browser_accounts", {}))
+    attached = session_profiles(current)
+
+    def attach(name, session):
+        attached.pop(name, None)
+        if session:
+            attached[name] = session
+
     if args.command == "account-remove":
         if account not in named:
             parser.error("Select a registered non-default browser account with --account.")
@@ -546,12 +790,14 @@ def run(argv=None):
             if server.Ledger(home / "jobs.sqlite3").browser_busy():
                 parser.error("Finish or cancel pending browser work before changing the pool.")
             del named[account]
+            kept = "Its receipts were kept." if account in attached else "Profile files and receipts were kept."
+            attach(account, None)
+            current.pop("browser_accounts", None)
             if named:
                 current["browser_accounts"] = named
-            else:
-                del current["browser_accounts"]
+            store_sessions(current, attached)
             write_config(home, current)
-        print("Removed from the browser pool. Profile files and receipts were kept.")
+        print("Removed from the browser pool. " + kept)
         return
     config = {**current, "schema": 1, "provider": MODEL,
               "backend": args.backend or current.get("backend", "browser"),
@@ -581,11 +827,22 @@ def run(argv=None):
                     return manage_accounts(home, config)
         selected = start_menu(current, config, args)
         if config["backend"] == "browser":
-            if selected is None and not (home / "browser" / MODEL / "bridge-profile.json").is_file():
+            if (selected is None and DEFAULT_ACCOUNT not in attached
+                    and not (home / "browser" / MODEL / "bridge-profile.json").is_file()):
                 selected = DEFAULT_ACCOUNT
-            if args.headless and selected:
+            if selected and wanted is None:
+                attach(selected, choose_session(selected, attached))
+            elif selected:
+                attach(selected, wanted)
+            if args.headless and selected and selected not in attached:
                 parser.error("첫 로그인에는 브라우저 창이 필요합니다. --headless를 빼고 다시 실행하세요.")
-            while True:
+            dedicated = any(name not in attached for name in (DEFAULT_ACCOUNT, *named, selected or DEFAULT_ACCOUNT))
+            if not dedicated:
+                try:
+                    node_requirement()
+                except SystemExit as exc:
+                    parser.error(str(exc))
+            while dedicated:
                 try:
                     config["chromium"] = browser_requirements(config.get("chromium"))
                     break
@@ -609,6 +866,11 @@ def run(argv=None):
         parser.error("--url is a browser option.")
     if args.url is not None and account == DEFAULT_ACCOUNT:
         config["url"] = args.url
+    if wanted is not None:
+        if config["backend"] != "browser":
+            parser.error("--aside-profile and --chrome-profile are browser options.")
+        attach(account, wanted)
+    store_sessions(config, attached)
     initialize(home)
     if args.command == "setup" or guided:
         with server.instance(home):
@@ -617,7 +879,7 @@ def run(argv=None):
             if guided:
                 select_ports(config)
             if config["backend"] == "browser":
-                if not guided:
+                if not guided and any(name not in attached for name in (DEFAULT_ACCOUNT, *named, account)):
                     config["chromium"] = chromium_path(config.get("chromium"))
                 if guided and selected:
                     url = args.url or (config.get("url") if selected == DEFAULT_ACCOUNT else named.get(selected))
@@ -640,9 +902,10 @@ def run(argv=None):
                 config["url"] = urls.pop(DEFAULT_ACCOUNT)
                 if urls:
                     config["browser_accounts"] = urls
+                session_profiles(config)
             if config["backend"] == "gadget" and not config.get("gadget"):
                 parser.error("Pass --gadget with the absolute paired Linux CLI path.")
-            if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url"))
+            if (any(current.get(k) != config.get(k) for k in ("browser_accounts", "url", "aside_profiles", "chrome_profiles"))
                     and server.Ledger(home / "jobs.sqlite3").browser_busy()):
                 parser.error("Finish or cancel pending browser work before changing the pool.")
             if current != config:
@@ -682,7 +945,12 @@ def run(argv=None):
     if args.account_cap is not None:
         values += ["--account-cap", str(args.account_cap)]
     if config["backend"] == "browser":
-        values += ["--browser-chromium", config["chromium"] if guided else browser_requirements(config.get("chromium"))]
+        if all(name in attached for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))):
+            node_requirement()
+            values.append("--browser-attached")
+        else:
+            values += ["--browser-chromium",
+                       config["chromium"] if guided else browser_requirements(config.get("chromium"))]
         if config.get("url"):
             values += ["--browser-url", config["url"]]
         if args.headless:
