@@ -77,9 +77,14 @@ class BrowserError(Exception):
         super().__init__(code)
 
 
-def is_chromium_executable(path):
-    return (path.is_file() and os.access(path, os.X_OK)
-            and (os.name != "nt" or path.resolve().suffix.lower() == ".exe"))
+def chromium_executable(path):
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    if os.name == "nt":
+        path = path.resolve()
+        if path.suffix.lower() != ".exe":
+            return None
+    return path
 
 
 def private_directory(path):
@@ -150,8 +155,8 @@ class BrowserBridge:
         # The signed-in place this bridge sends through, as (kind, profile), or None for its own window.
         self.attached = ("aside", aside) if aside is not None else ("chrome", chrome) if chrome is not None else None
         if self.attached is None:
-            path = Path(chromium or "").expanduser().absolute()
-            if not chromium or not is_chromium_executable(path):
+            path = chromium_executable(Path(chromium or "").expanduser().absolute())
+            if path is None:
                 raise BrowserError("chromium_missing")
             self.chromium = str(path)
         elif aside is not None and chrome is not None:
