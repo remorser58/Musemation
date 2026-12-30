@@ -408,12 +408,9 @@ class WorkspaceTests(TestCase):
         locked.mkdir()
         (locked / "a.md").write_text("a", encoding="utf-8", newline="\n")
         if os.name == "nt":
-            import subprocess
-            for path, right in ((locked, "DC"), (locked / "a.md", "D")):
-                subprocess.run(["icacls", str(path), "/deny", support.EVERYONE + f":({right})"],
-                               capture_output=True, check=True)
-                self.addCleanup(subprocess.run, ["icacls", str(path), "/remove:d", support.EVERYONE],
-                                capture_output=True, check=True)
+            # Windows denies a rename while a reader holds the file without delete sharing.
+            held = (locked / "a.md").open("rb")
+            self.addCleanup(held.close)
         else:
             locked.chmod(0o555)
             self.addCleanup(locked.chmod, 0o755)

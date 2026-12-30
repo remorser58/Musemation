@@ -28,7 +28,8 @@ class ConnectionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name).resolve()
         self.state = self.folder / "local state"
-        self.env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME":str(self.folder), ENV+"_HOME":str(self.state), "LC_ALL":"C.UTF-8"}
+        self.env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME":str(self.folder),
+                    "USERPROFILE":str(self.folder), ENV+"_HOME":str(self.state), "LC_ALL":"C.UTF-8"}
 
     def launch(self, *args, success=True):
         r = subprocess.run(CMD + list(args), cwd=self.folder, stdin=subprocess.DEVNULL,

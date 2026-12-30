@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 
+import api_product
 import host_os
 
 
@@ -98,18 +99,22 @@ def encode(obj):
 
 
 def owner_config():
-    port = os.getenv("MUSEMATION_PORT", "8089")
-    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
-        raise ClientError("config", "MUSEMATION_PORT must be an integer from 1 to 65535.")
     token = os.getenv("MUSEMATION_OWNER_KEY")
     if token is None:
         try:
             home = Path(os.getenv("MUSEMATION_HOME") or "~/.musemation").expanduser()
-            home.lstat()  # a read alone must not create a missing home
+            home.lstat()  # Reading configuration must not create a missing home.
             host_os.private_directory(home)
+            port = api_product.owner_port(home)
             token = host_os.read_private(home / "owner.key", 256)[0].decode("ascii").strip()
+        except SystemExit as exc:
+            raise ClientError("config", str(exc)) from None
         except (OSError, host_os.NotPrivate, ValueError, RuntimeError):
             raise ClientError("config", "Cannot read owner.key. Check MUSEMATION_HOME or MUSEMATION_OWNER_KEY.") from None
+    else:
+        port = os.getenv("MUSEMATION_PORT", str(api_product.DEFAULT_PORT))
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ClientError("config", "MUSEMATION_PORT must be an integer from 1 to 65535.")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{40,128}", token):
         raise ClientError("config", "Missing or invalid owner key.")
     return int(port), token

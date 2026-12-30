@@ -776,8 +776,8 @@ def main():
                        help="Every browser account uses an already signed-in Aside or Chrome profile; use the 2api CLI.")
     serve.add_argument("--require-idle", action="store_true",
                        help="Refuse startup if the ledger has unfinished jobs.")
-    serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))
-    serve.add_argument("--worker-port", type=int, default=8090)
+    serve.add_argument("--port", type=int, default=os.getenv("MUSEMATION_PORT"))
+    serve.add_argument("--worker-port", type=int, default=os.getenv("MUSEMATION_WORKER_PORT"))
     serve.add_argument("--workspace", help="Absolute project directory for explicitly scoped jobs.")
     serve.add_argument("--allow-write", action="store_true", help="Permit worker jobs requesting write access.")
     serve.add_argument("--allow-exec", action="store_true",
@@ -805,16 +805,14 @@ def main():
     serve.add_argument("--muse-cap", type=int, help="Optional local dispatch count per rolling five hours.")
     serve.add_argument("--muse-gadget", help="Absolute path to a paired Linux musegadget executable.")
     args = parser.parse_args()
-    home = Path(os.getenv("MUSEMATION_HOME") or DEFAULT_HOME).expanduser()
-    private(home)
+    home = Path(os.getenv("MUSEMATION_HOME") or DEFAULT_HOME).expanduser().absolute()
+    if args.command == "serve" and (args.port is None or args.worker_port is None):
+        api_product.listener_ports(args, api_product.read_config(home))
     if args.command == "init":
-        with instance(home):
-            path = home / "jobs.sqlite3"
-            first = not path.exists() and not any(home.glob("*.key"))
-            Ledger(path, create=first)
-            keys(home, True)
+        api_product.initialize(home)
         print("Private keys and job ledger ready in", home)
         return
+    private(home)
     if args.command in ("account-add", "account-remove"):
         remove = args.command == "account-remove"
         path = account_key(home, args.account, remove)

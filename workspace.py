@@ -905,9 +905,9 @@ class Workspace:
                 path = os.path.realpath(candidate, strict=True)
                 info = os.stat(path)
                 # A private directory, or a system-owned sticky temp with a private mkdtemp child.
-                trusted = ((info.st_uid == os.getuid() and not info.st_mode & 0o077)
-                           or (info.st_uid == 0 and info.st_mode & stat.S_ISVTX))
-                if not trusted or not stat.S_ISDIR(info.st_mode) or not os.access(path, os.W_OK | os.X_OK):
+                if not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
+                    host_os.private_directory(path)
+                if not stat.S_ISDIR(info.st_mode) or not os.access(path, os.W_OK | os.X_OK):
                     continue
                 ancestor = path
                 while _identity(os.stat(ancestor)) != self._anchor:
@@ -915,7 +915,7 @@ class Workspace:
                     if parent == ancestor:
                         return path
                     ancestor = parent
-            except (OSError, ValueError):
+            except (OSError, ValueError, host_os.NotPrivate):
                 continue
         raise ValueError("exec_scratch_unavailable")
 
@@ -928,7 +928,7 @@ class Workspace:
                         os.mkdir(os.path.join(scratch, name), 0o700)
                     # Only now, while no command has run, and never through a link: the server writes
                     # nothing outside the scratch folder, whatever the links are called.
-                    home = os.open(os.path.join(scratch, "home"), _DIR)
+                    home = host_os.open(os.path.join(scratch, "home"), _DIR)
                     try:
                         for name, target in sorted(self.links.items()):
                             _link(home, name.split("/"), target)

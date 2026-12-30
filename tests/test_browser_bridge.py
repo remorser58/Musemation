@@ -353,7 +353,7 @@ class BrowserBridgeTests(unittest.TestCase):
                  "print('held', flush=True)\n"
                  "time.sleep(30)\n")
         driver = ("import os, subprocess, sys\n"
-                  "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+                  "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], stdout=sys.stdout)\n"
                   "sys.stdin.readline()\n"
                   "os._exit(9)\n")
         supervisor = host_os.Tree([sys.executable, "-c", driver, child, str(child_lock)], bridge._lockfile,

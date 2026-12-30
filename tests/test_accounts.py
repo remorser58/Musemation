@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import stat
 import host_support as support
 import subprocess
 import sys
@@ -131,6 +130,9 @@ class AccountLedgerTests(unittest.TestCase):
         previous = {"__name__":"prior_release_ledger"}
         exec(compile(read.stdout, "prior_release_ledger.py", "exec"), previous)
         legacy_path = self.home / "legacy"
+        if os.name == "nt":
+            # The old schema and transactions are unchanged. Its POSIX file check needs the native ACL equivalent.
+            previous["Ledger"]._check = Ledger._check
         old = previous["Ledger"](legacy_path, create=True, clock=lambda:self.now)
         if MODEL == "duetomation":
             old.set_plan_consent(True)
@@ -544,14 +546,14 @@ class CommandScratchTests(unittest.TestCase):
         (self.project / "notes.txt").write_text("project text\n", encoding="utf-8", newline="\n")
 
     def check_private_scratch(self, host_tmp):
-        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "TMPDIR":str(host_tmp), "TEMP":str(self.outside), "TMP":str(self.outside)}
+        env = {"TMPDIR":str(host_tmp), "TEMP":str(self.outside), "TMP":str(self.outside)}
         with patch.dict(os.environ, env), patch("tempfile.tempdir", str(host_tmp)), \
                 patch("workspace.confinement", return_value=True):
             workspace = Workspace(str(self.project), allow_write=True, allow_exec=True)
             self.addCleanup(workspace.close)
             scratch = Path(workspace._scratch_folder())
             self.assertTrue(scratch.parent.samefile(self.outside))
-            self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
+            support.assert_private(self, scratch)
             (scratch / "home" / "notes.txt").write_text("account draft\n", encoding="utf-8", newline="\n")
             (scratch / "tmp" / "draft.txt").write_text("account draft\n", encoding="utf-8", newline="\n")
             reader = Workspace(str(self.project))
@@ -575,7 +577,7 @@ class CommandScratchTests(unittest.TestCase):
         self.check_private_scratch(alias)
 
     def test_unavailable_external_temp_fails_before_creating_scratch(self):
-        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "TMPDIR":str(self.inner), "TEMP":str(self.inner), "TMP":str(self.inner)}
+        env = {"TMPDIR":str(self.inner), "TEMP":str(self.inner), "TMP":str(self.inner)}
         access = os.access
         def writable(path, mode):
             return Path(path).is_relative_to(self.project) and access(path, mode)

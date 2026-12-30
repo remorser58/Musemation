@@ -7,6 +7,7 @@ import re
 import sys
 
 from ledger import VERSION
+import api_product
 import host_os
 import omp_profile
 from worker import catalog, GUIDE
@@ -17,7 +18,7 @@ def omp():
     return {"mcpServers":{"musemation":{
         "command":sys.executable,
         "args":["-B",str(Path(__file__).resolve().with_name("client.py")),"mcp"],
-        "env":{"MUSEMATION_HOME":str(home), "MUSEMATION_PORT":os.getenv("MUSEMATION_PORT","8089")}
+        "env":{"MUSEMATION_HOME":str(home), "MUSEMATION_PORT":api_product.owner_port(home)}
     }}}
 
 
