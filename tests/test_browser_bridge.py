@@ -353,11 +353,14 @@ class BrowserBridgeTests(unittest.TestCase):
                  "print('held', flush=True)\n"
                  "time.sleep(30)\n")
         driver = ("import os, subprocess, sys\n"
-                  "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], stdout=sys.stdout)\n"
+                  "child = subprocess.Popen([sys.executable, '-c', " + repr(child) + ", sys.argv[1]],\n"
+                  "                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+                  "print(child.stdout.readline().decode().strip(), flush=True)\n"
                   "sys.stdin.readline()\n"
                   "os._exit(9)\n")
-        supervisor = host_os.Tree([sys.executable, "-c", driver, child, str(child_lock)], bridge._lockfile,
-                                  cwd=Path(host_os.__file__).parent)
+        env = {**host_os.environment(("PATH",)), "PYTHONPATH": str(Path(host_os.__file__).parent)}
+        supervisor = host_os.Tree([sys.executable, "-c", driver, str(child_lock)], bridge._lockfile,
+                                  cwd=self.home, env=env)
         bridge._process = supervisor
         self.assertTrue(host_os.readable(supervisor.stdout, 5))
         self.assertEqual(supervisor.stdout.readline().strip(), b"held")

@@ -152,9 +152,13 @@ class ConnectionTests(unittest.TestCase):
                 except OSError:
                     time.sleep(.02)
             self.assertIsNone(p.poll())
-            before = {f.name:f.read_bytes() for f in self.state.iterdir()}
+            def snapshot():
+                # Windows locks byte zero beyond the end of an empty lock file. Don't read past EOF.
+                return {f.name: f.read_bytes() if f.stat().st_size else b"" for f in self.state.iterdir()}
+
+            before = snapshot()
             out = self.launch("--check")
-            self.assertEqual(before, {f.name:f.read_bytes() for f in self.state.iterdir()})
+            self.assertEqual(before, snapshot())
             self.assertIn("로컬 API 응답 확인 (connector)", out)
             self.assertEqual(out.count("기록 없음"), 2)
         finally:
