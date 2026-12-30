@@ -18,12 +18,34 @@ import { BrowserDriver, CdpPipe, ChromeLink, ChromePage, Page, Receipts, canonic
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const native = process.env.TWOAPI_TEST_CHROMIUM;
+const windows = process.platform === 'win32';
+const root = fileURLToPath(new URL('../', import.meta.url));
+// Direct node --test runs need the same launcher as a driver started by the bridge.
+function python(code, ...args) {
+  return execFileSync(process.env.TWOAPI_PYTHON || (windows ? 'python' : 'python3'),
+    ['-B', '-c', 'import host_os, json, sys; ' + code, ...args], { cwd: root, encoding: 'utf8', windowsHide: true });
+}
+// Children inherit the access list of this private folder on Windows.
+const temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-tests-'));
+test.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
+const scratch = path.join(temporary, 'private');
+const [interpreter, detach] = JSON.parse(python(
+  'host_os.private_directory(sys.argv[1]); print(json.dumps([sys.executable, host_os.DETACH]))', scratch));
+process.env.TWOAPI_PYTHON = interpreter;
+process.env.TWOAPI_DETACH = JSON.stringify(detach);
+// Windows needs an interpreter for a script. Both paths are separate arguments, including spaces.
+const executable = file => windows ? [process.execPath, file] : file;
 
 function processRows() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,stat='], { encoding: 'utf8', timeout: 2000 })
+  const [command, ...args] = windows ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) running" }'] :
+    ['ps', '-axo', 'pid=,ppid=,stat='];
+  const rows = execFileSync(command, args, { encoding: 'utf8', timeout: 2000, windowsHide: true })
     .trim().split('\n').map(line => line.trim().split(/\s+/))
     .filter(parts => parts.length === 3)
     .map(([pid, parent, state]) => ({ pid: Number(pid), parent: Number(parent), state }));
+  assert.ok(rows.some(row => row.pid === process.pid), 'the process list must include this test');
+  return rows;
 }
 
 function browserDescendants(pid) {
@@ -39,7 +61,7 @@ function browserDescendants(pid) {
 }
 
 function fixture(t, provider = 'musemation', automaticCleanup = true) {
-  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-driver-'));
+  const folder = fs.mkdtempSync(path.join(scratch, 'driver-'));
   if (automaticCleanup) t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   const profile = path.join(folder, 'profile'), receipts = path.join(folder, 'receipts');
   fs.mkdirSync(profile, { mode: 0o700 }); fs.mkdirSync(receipts, { mode: 0o700 });
@@ -129,7 +151,16 @@ test('configuration pins HTTPS provider, dedicated marker, private paths and fla
     assert.throws(() => canonicalConfig({ ...raw, url }), { code: 'browser_url_refused' });
   }
   assert.equal(canonicalConfig({ ...raw, extraArgs: ['--no-sandbox'] }).extraArgs, undefined);
-  fs.chmodSync(raw.profile, 0o755);
+  if (windows) {
+    for (const chromium of [path.join(raw.profile, 'browser.cmd'), '/browser.exe']) {
+      assert.throws(() => canonicalConfig({ ...raw, chromium }), { code: 'browser_path_refused' });
+    }
+  }
+  const expose = file => windows ?
+    python('sys.path.insert(0, "tests"); import host_support; host_support.expose(sys.argv[1])', file) : fs.chmodSync(file, 0o755);
+  expose(path.join(raw.profile, 'bridge-profile.json'));
+  assert.throws(() => canonicalConfig(raw), { code: 'browser_state_refused' });
+  expose(raw.profile);
   assert.throws(() => canonicalConfig(raw), { code: 'browser_directory_refused' });
 });
 
@@ -137,15 +168,20 @@ test('durable receipt phases, prompt binding, private mode and account pin', t =
   const config = fixture(t), store = new Receipts(config.receipts, config.provider);
   store.save('job', 'prompt', 'click_started');
   assert.equal(store.get('job', 'prompt').phase, 'click_started');
-  assert.equal(fs.statSync(store.filename('job')).mode & 0o777, 0o600);
+  if (windows) python('host_os.check_private(sys.argv[1])', store.filename('job'));
+  else assert.equal(fs.statSync(store.filename('job')).mode & 0o777, 0o600);
   assert.throws(() => store.get('job', 'different'), { code: 'browser_receipt_conflict' });
   store.save('job', 'prompt', 'completed', 'answer');
   assert.equal(store.get('job', 'prompt').output, 'answer');
   const identity = store.identity({ organization: 'one', owner: 'owner' });
   assert.equal(store.identity({ organization: 'one', owner: 'owner' }), identity);
   assert.throws(() => store.identity({ organization: 'one', owner: 'another' }), { code: 'browser_account_changed' });
+  fs.linkSync(store.filename('job'), path.join(config.receipts, 'alias.json'));
+  assert.throws(() => store.get('job', 'prompt'), { code: 'browser_state_refused' });
   fs.unlinkSync(store.filename('job'));
-  fs.symlinkSync(path.join(config.profile, 'bridge-profile.json'), store.filename('job'));
+  // A directory junction needs no symlink privilege on Windows. Both are reparse points.
+  if (windows) fs.symlinkSync(config.profile, store.filename('job'), 'junction');
+  else fs.symlinkSync(path.join(config.profile, 'bridge-profile.json'), store.filename('job'));
   assert.throws(() => store.get('job', 'prompt'), { code: 'browser_state_refused' });
 });
 
@@ -568,13 +604,13 @@ const musePage = { pageFacts: { href: null, ready: true, draft: false, login: fa
   museSnapshot: { href: null, generating: false, approval: false } };
 // The Aside CLI as a scripted executable in a private directory. asked() is what it was asked.
 function fakeAside(t, script) {
-  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-aside-'));
+  const folder = fs.mkdtempSync(path.join(scratch, 'aside-'));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   const command = path.join(folder, 'aside');
   fs.copyFileSync(new URL('./fake_aside.cjs', import.meta.url), command); fs.chmodSync(command, 0o700);
   fs.writeFileSync(command + '.json', JSON.stringify(script));
   const noted = () => { try { return fs.readFileSync(command + '.log', 'utf8').trim().split('\n').map(line => JSON.parse(line)); } catch { return []; } };
-  return { folder, command, noted, asked: () => noted().filter(row => row.op !== 'exit') };
+  return { folder, command: executable(command), noted, asked: () => noted().filter(row => row.op !== 'exit') };
 }
 function attached(t, script) {
   const { receipts, url } = fixture(t), aside = fakeAside(t, script);
@@ -583,9 +619,11 @@ function attached(t, script) {
 
 test('an attached Aside profile needs a valid ID and CLI path, and no browser or profile of its own', t => {
   const { receipts, url } = fixture(t);
-  const config = canonicalConfig({ provider: 'musemation', receipts, url, aside: { profile: ASIDE, command: '/opt/aside' } });
-  assert.deepEqual([config.chromium, config.profile, config.aside], [null, null, { profile: ASIDE, command: '/opt/aside' }]);
-  for (const aside of [{ profile: 'Default', command: '/opt/aside' }, { profile: ASIDE, command: 'aside' }, { profile: ASIDE }]) {
+  const command = path.join(receipts, 'aside');
+  const config = canonicalConfig({ provider: 'musemation', receipts, url, aside: { profile: ASIDE, command } });
+  assert.deepEqual([config.chromium, config.profile, config.aside], [null, null, { profile: ASIDE, command }]);
+  for (const aside of [{ profile: 'Default', command }, { profile: ASIDE, command: 'aside' }, { profile: ASIDE },
+    { profile: ASIDE, command: [command, '--flag'] }, { profile: ASIDE, command: [command, command, command] }]) {
     assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, aside }), { code: 'browser_session_refused' });
   }
 });
@@ -645,7 +683,7 @@ test('an attached profile that is closed, unknown or without its CLI fails the s
     assert.deepEqual(aside.asked(), [{ op: 'session', profile: ASIDE }]);
   }
   const { config } = attached(t, { profiles: signedIn });
-  config.aside.command += '-missing';
+  config.aside.command = path.join(config.receipts, 'aside-missing');
   await assert.rejects(new BrowserDriver(config).start(), { code: 'aside_unavailable' });
 });
 
@@ -731,7 +769,7 @@ function written(folder, seen, ms = 5000) {
 }
 
 function fakeChrome(t, script, open = []) {
-  const folder = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'twoapi-chrome-'));
+  const folder = fs.mkdtempSync(path.join(scratch, 'chrome-'));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   for (const name of ['osascript', 'open']) {
     fs.copyFileSync(new URL('./fake_osascript.cjs', import.meta.url), path.join(folder, name));
@@ -742,7 +780,7 @@ function fakeChrome(t, script, open = []) {
   set(script);
   fs.writeFileSync(path.join(folder, 'chrome.windows'), JSON.stringify(open));
   const noted = () => text('chrome.log').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { folder, command: path.join(folder, 'osascript'), opener: path.join(folder, 'open'), set,
+  return { folder, command: executable(path.join(folder, 'osascript')), opener: executable(path.join(folder, 'open')), set,
     asked: () => noted().filter(row => !['session', 'exit', 'look'].includes(row.op)),
     // The tabs whose address Chrome was asked for.
     looked: () => [...new Set(noted().filter(row => row.op === 'look').map(row => row.tab))],
@@ -756,7 +794,7 @@ function chromeSession(t, script, open = []) {
 }
 
 test('an attached Chrome profile needs a directory name and absolute tools, and no Aside profile beside it', t => {
-  const { receipts, url } = fixture(t), tools = { command: '/usr/bin/osascript', opener: '/usr/bin/open' };
+  const { receipts, url } = fixture(t), tools = { command: path.join(receipts, 'osascript'), opener: path.join(receipts, 'open') };
   const config = canonicalConfig({ provider: 'musemation', receipts, url, chrome: { profile: CHROME, ...tools } });
   assert.deepEqual([config.chromium, config.profile, config.aside, config.chrome], [null, null, null, { profile: CHROME, ...tools }]);
   for (const chrome of [{ profile: 'Profile 0', ...tools }, { profile: '../Default', ...tools }, { profile: 'Guest Profile', ...tools },
@@ -764,7 +802,7 @@ test('an attached Chrome profile needs a directory name and absolute tools, and 
     assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, chrome }), { code: 'browser_session_refused' });
   }
   assert.throws(() => canonicalConfig({ provider: 'musemation', receipts, url, chrome: { profile: CHROME, ...tools },
-    aside: { profile: ASIDE, command: '/opt/aside' } }), { code: 'browser_session_refused' });
+    aside: { profile: ASIDE, command: path.join(receipts, 'aside') } }), { code: 'browser_session_refused' });
 });
 
 test('the driver works a window of its own in an attached Chrome profile and closes it on the way out', async t => {

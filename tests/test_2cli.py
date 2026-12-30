@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -163,7 +164,7 @@ class Muse2CliTests(unittest.TestCase):
             code, out, _ = run_cli("install-cli", "--bin-dir", tmp, "--json")
             self.assertEqual(code, 0)
             info = json.loads(out)
-            shim = Path(tmp) / "muse"
+            shim = Path(tmp) / ("muse.cmd" if os.name == "nt" else "muse")
             self.assertTrue(shim.is_file())
             self.assertIn("muse2cli.py", shim.read_text(encoding="utf-8"))
             self.assertEqual(Path(info["path"]), shim.resolve())

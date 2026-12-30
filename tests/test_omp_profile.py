@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 
 import config
+import host_os
+import host_support as support
 import connect
 import omp_profile
 from omp_profile import ProfileError
@@ -54,7 +56,7 @@ RENDERED = {"name": "known", "prompt": "PRESET", "opening": "You are a subagent.
 
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def skill(folder, name, description, hidden=False, files=None):
@@ -70,7 +72,7 @@ class Base(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.temp = Path(tmp.name).resolve()
         self.home = self.temp / "home"
-        self.home.mkdir(mode=0o700)
+        host_os.private_directory(self.home)
         self.kit = self.temp / "omp-ulw"
         put(self.kit / "index.ts", INDEX)
         put(self.kit / "src/request/presets.ts", PRESETS)
@@ -85,16 +87,16 @@ class Base(unittest.TestCase):
         search = self.agents / "insane-search"
         skill(search, "insane-search", ">\n  Reach blocked sites\n  by every method.",
               files={"references/fallback.md": "line\n" * 10000, "references/data.bin": "x",
-                     "secrets.md": "s", ".hidden.md": "h", "references/nul.md": "a\x00b\n",
+                     "secrets.md": "s", ".hidden.md": "h", "references/contains-nul.md": "a\x00b\n",
                      "notes.credentials/x.md": "c", "참고/메모.md": "메모\n",
                      "resources/template.html": "<html></html>\n"})
         os.symlink(".hidden.md", search / "link.md")
-        os.symlink("references", search / "refs")
+        os.symlink("references", search / "refs", target_is_directory=True)
         put(search / "notes (credentials).md", "c")
         put(search / "नमस्ते.md", "namaste\n")
         # A skill installed elsewhere and linked into a root is not a folder the owner chose.
         skill(self.temp / "elsewhere" / "linked", "linked", "Linked from outside.")
-        os.symlink(self.temp / "elsewhere" / "linked", self.agents / "linked")
+        os.symlink(self.temp / "elsewhere" / "linked", self.agents / "linked", target_is_directory=True)
         skill(self.agents / "binary", "binary", "Has a NUL.")
         put(self.agents / "binary" / "SKILL.md", "---\nname: binary\n---\n\x00\n")
         (search / "references/latin1.md").write_bytes(b"caf\xe9\n")
@@ -125,7 +127,7 @@ class ProfileTests(Base):
                   "description: |\n  # Heading\n  details\n---\nBody\n")
         visible = self.built().text
         self.assertNotIn("- private-skill:", visible)
-        self.assertEqual(omp_profile.front_matter(path.read_text())["description"], "# Heading details")
+        self.assertEqual(omp_profile.front_matter(path.read_text(encoding="utf-8"))["description"], "# Heading details")
 
     def test_relative_root_preserves_the_owners_home_alias(self):
         alias = self.home / "my-skills"
@@ -177,7 +179,7 @@ class ProfileTests(Base):
     def test_the_profile_is_stored_privately_and_a_changed_one_is_refused(self):
         built = self.built()
         path = self.home / omp_profile.FILE
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        support.assert_private(self, path)
         text = omp_profile.load(str(self.home)).text
         self.assertEqual(text, built.text)
         self.assertTrue(text.startswith("<omp-model-preset>\nYou are a subagent.\n\nPRESET\n\n"
@@ -189,21 +191,25 @@ class ProfileTests(Base):
                       "- agents/refactor: Agents refactor.\n</skills>", text)
         self.assertEqual((built.summary()["skills"], built.summary()["decisions"]),
                          (2, ["review-work/references/change-risk.md", "programming/references/pre-edit.md"]))
-        original = path.read_text()
+        original = path.read_text(encoding="utf-8")
 
         def stored(value, mode=0o600):
-            path.write_text(value)
-            path.chmod(mode)
+            path.write_text(value, encoding="utf-8", newline="\n")
+            if os.name == "nt":
+                (support.expose if mode != 0o600 else support.close_off)(path)
+            else:
+                path.chmod(mode)
         # The digest covers every field: a granted folder cannot be swapped by editing the file.
         for change in (original.replace("PRESET", "PRESET!", 1),
-                       original.replace(str(self.agents / "refactor"), str(self.temp), 1)):
+                       original.replace(json.dumps(str(self.agents / "refactor"), ensure_ascii=False),
+                                        json.dumps(str(self.temp), ensure_ascii=False), 1)):
             stored(change)
             with self.assertRaisesRegex(ProfileError, "changed"):
                 omp_profile.load(str(self.home))
         stored(original.replace('"roots"', '"routes"', 1))
         with self.assertRaisesRegex(ProfileError, "changed"):
             omp_profile.load(str(self.home))
-        for mode in (0o644, 0o700):
+        for mode in ((0o644,) if os.name == "nt" else (0o644, 0o700)):
             stored(original, mode)
             with self.assertRaisesRegex(ProfileError, "private"):
                 omp_profile.load(str(self.home))
@@ -240,7 +246,7 @@ class ProfileTests(Base):
                      "references/data.bin", "/etc/hosts.md", "references//x.md", ""):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_path_denied"):
                 built.read("insane-search", path)
-        for path in ("references/latin1.md", "references/nul.md"):
+        for path in ("references/latin1.md", "references/contains-nul.md"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "skill_not_text"):
                 built.read("insane-search", path)
         for name, path in (("nope", "SKILL.md"), ("insane-search", "references/missing.md"),
@@ -260,13 +266,13 @@ class ProfileTests(Base):
                               bun=str(self.temp / "no-bun"))
         with self.assertRaisesRegex(ProfileError, "named twice"):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots * 2)
-        # An owner's path through a link and up again means where the link leads, then up.
+        # POSIX follows the link before .., Windows normalizes .. before following the link.
         (self.temp / "away" / "deep").mkdir(parents=True)
-        os.symlink(self.temp / "away" / "deep", self.temp / "hop")
+        os.symlink(self.temp / "away" / "deep", self.temp / "hop", target_is_directory=True)
         with mock.patch.object(omp_profile, "render", return_value=RENDERED), \
-                self.assertRaisesRegex(ProfileError, "is not a folder"):
+                self.assertRaisesRegex(ProfileError, "named twice" if os.name == "nt" else "is not a folder"):
             omp_profile.build(str(self.home), str(self.kit), "known-model",
-                              [*self.roots, str(self.temp / "hop" / ".." / ".agents")])
+                              [*self.roots, str(self.temp / "hop" / ".." / ".agents" / "skills")])
         variant = self.agents.parent / "SKILLS"
         if variant.is_dir():  # a case-insensitive volume: the same folder by another spelling
             with self.assertRaisesRegex(ProfileError, "named twice"):
@@ -277,7 +283,7 @@ class ProfileTests(Base):
         self.assertEqual([p.name for p in self.home.iterdir()], [omp_profile.FILE])
         # A build that stopped left its staging file: another build never touches it (it may be live).
         stopped = self.home / ".omp-profile-stopped.tmp"
-        stopped.write_text("partial")
+        stopped.write_text("partial", encoding="utf-8", newline="\n")
         # A procedure skill_read would not serve is not offered, and is on record with the one the
         # renderer missed.
         (self.kit / "skills/programming/references/pre-edit.md").write_bytes(b"\x00")
@@ -298,7 +304,7 @@ class ProfileTests(Base):
         stored = built.summary()
         with self.assertRaisesRegex(ProfileError, "no preset for 'other-model'"):
             omp_profile.build(str(self.home), str(self.kit), "other-model", self.roots, bun=BUN)
-        (self.kit / "index.ts").write_text("export {}\n")
+        (self.kit / "index.ts").write_text("export {}\n", encoding="utf-8", newline="\n")
         with self.assertRaisesRegex(ProfileError, "subagent wrapper"):
             omp_profile.build(str(self.home), str(self.kit), "known-model", self.roots, bun=BUN)
         (self.kit / "src/request/presets.ts").unlink()
@@ -345,7 +351,7 @@ class ProfileTests(Base):
                                   ({"network": True, "sockets": True}, "open closed")):
             rules = workspace.profile(str(root), str(scratch), str(Path.home().resolve()), **options)
             out = subprocess.run(["/usr/bin/sandbox-exec", "-p", rules, "/usr/bin/python3", "-c", probe],
-                                 cwd=root, capture_output=True, text=True, timeout=30,
+                                 cwd=root, capture_output=True, encoding="utf-8", timeout=30,
                                  env={"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch)})
             self.assertEqual(" ".join(out.stdout.split()), expected, out.stderr[-300:])
 
@@ -518,10 +524,11 @@ class ServedTests(Base):
 
 class CommandTests(Base):
     def run_cli(self, script, *args):
-        env = {"HOME": str(self.temp), ENV: str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER", "PATH")),
+               "HOME": str(self.temp), "USERPROFILE": str(self.temp), ENV: str(self.home),
                "LC_ALL": "C.UTF-8"}
         return subprocess.run([sys.executable, "-B", str(ROOT / script), *args], cwd=self.temp, env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=20)
 
     def test_the_owner_builds_reads_and_connects_with_the_profile(self):
         missing = self.run_cli("server.py", "omp-profile", "show")
@@ -537,7 +544,7 @@ class CommandTests(Base):
         prepared = self.run_cli("connect.py", "--prepare", "--omp-profile")
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         path = self.home / "connector.openapi.json"
-        self.assertIn("/work/skill_read", json.loads(path.read_text())["paths"])
+        self.assertIn("/work/skill_read", json.loads(path.read_text(encoding="utf-8"))["paths"])
         # The tool's own earlier forms are replaced: the other profile mode and an earlier version.
         # The saved host stays without --host. Changes by hand still stop it (tests/test_connect.py).
         steps = ((("--host", "one.example.org"), True, "one.example.org"), ((), False, "one.example.org"),
@@ -545,14 +552,14 @@ class CommandTests(Base):
         for args, profiled, host in steps:
             done = self.run_cli("connect.py", "--prepare", *args, *(["--omp-profile"] if profiled else []))
             self.assertEqual(done.returncode, 0, done.stderr)
-            spec = json.loads(path.read_text())
+            spec = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(("/work/skill_read" in spec["paths"], spec["servers"][0]["url"]),
                              (profiled, "https://" + host))
         # A version edited by hand is the owner's, not a form any release generated.
         spec["info"]["version"] = "0.3.0"
-        path.write_text(json.dumps(spec))
+        path.write_text(json.dumps(spec), encoding="utf-8", newline="\n")
         self.assertEqual(self.run_cli("connect.py", "--prepare", "--omp-profile").returncode, 1)
-        self.assertEqual(json.loads(path.read_text())["info"]["version"], "0.3.0")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["info"]["version"], "0.3.0")
         # A skill folder inside the project could be changed by its commands: the server does not start.
         overlap = self.run_cli("server.py", "serve", "--omp-profile", "--workspace", str(self.kit),
                                "--port", "45671", "--worker-port", "45672")
@@ -570,19 +577,17 @@ class CommandTests(Base):
     def test_the_earlier_digests_are_those_releases_specs(self):
         # Compare the shipped JSON bytes as documents. This also works without an origin remote.
         git = ["git", "-C", str(ROOT)]
-        if subprocess.check_output([*git, "rev-parse", "--is-shallow-repository"], text=True).strip() == "true":
+        if subprocess.check_output([*git, "rev-parse", "--is-shallow-repository"], encoding="utf-8").strip() == "true":
             self.skipTest("release artifacts require complete history")
         name = "connector.openapi.json"
-        revisions = subprocess.check_output([*git, "log", "--format=%H", "--", name], text=True)
+        revisions = subprocess.check_output([*git, "log", "--format=%H", "--", name], encoding="utf-8")
         found = set()
         for revision in revisions.splitlines():
             spec = json.loads(subprocess.check_output([*git, "show", f"{revision}:{name}"]))
             version = spec["info"]["version"]
-            if version in ("0.2.0", "0.3.0", "0.4.0"):
-                found.add(connect.hashlib.sha256(connect.canonical(spec, "HOST").encode()).hexdigest())
-            if version == "0.4.0":
-                # The pool release changes only the worker spec's version. First compare its
-                # default form to the shipped 0.4 document, then exercise the alternate form.
+            found.add(connect.hashlib.sha256(connect.canonical(spec, "HOST").encode()).hexdigest())
+            if version not in ("0.2.0", "0.3.0"):
+                # Versions with skill support shipped both plain and profiled forms.
                 with mock.patch.object(config, "VERSION", version):
                     self.assertEqual(config.connector("connector.example.com"), spec)
                     profiled = config.connector("connector.example.com", skills=True)
@@ -597,7 +602,7 @@ class CommandTests(Base):
         path = self.temp / "connector.openapi.json"
         for spec, known, outcome in ((earlier, True, "replaced"), (earlier, False, "kept"),
                                      ({**earlier, "openapi": True}, True, "kept")):
-            path.write_text(json.dumps(spec))
+            path.write_text(json.dumps(spec), encoding="utf-8", newline="\n")
             path.chmod(0o600)
             digest = connect.hashlib.sha256(connect.canonical(earlier, "HOST").encode()).hexdigest()
             with self.subTest(known=known, spec=spec.get("openapi")), \

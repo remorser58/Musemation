@@ -10,7 +10,7 @@
 // (MIT, Copyright (c) 2026 MUSE2API Authors),
 // 3da31f6a21155554ea63f4edff2026b22f3781e5. See THIRD_PARTY_NOTICES.md.
 // This is a separately implemented bounded transport, not those projects' API.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,6 +31,30 @@ const wire = value => JSON.stringify(value).replace(/\u2028/g, '\\u2028').replac
 // The same in ASCII alone, for a reader that takes bytes as they come and could split a character.
 const ascii = value => JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
+const windows = process.platform === 'win32';
+// A native executable or an interpreter and script. Never accept a drive-relative
+// path on Windows, where isAbsolute alone also accepts a path like /command.
+const absolute = file => typeof file === 'string' && path.isAbsolute(file) && path.parse(path.normalize(file)).root !== '\\';
+const argv = tool => Array.isArray(tool) ? tool : [tool];
+const executable = file => absolute(file) && !(windows && /\.(cmd|bat)$/i.test(file));
+const validTool = tool => (!Array.isArray(tool) || tool.length === 2) && argv(tool).every(executable);
+function launchTool(tool, args, options) {
+  const [file, ...prefix] = argv(tool);
+  return spawn(file, [...prefix, ...args], { ...options, windowsHide: true });
+}
+
+// Windows stat has no owner, access list or safe open-without-following-links flag.
+// Read and write through host_os, including the data itself, so a second open cannot
+// substitute a different file. Only a missing state file means there is no receipt.
+function windowsState(operation, name, { limit, input } = {}) {
+  const bridge = fileURLToPath(new URL('./browser_bridge.py', import.meta.url));
+  try {
+    return execFileSync(process.env.TWOAPI_PYTHON,
+      ['-B', '-S', bridge, '--driver-state', operation, name, ...(limit ? [String(limit)] : [])],
+      { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, timeout: 5000 });
+  } catch { throw fail(operation === 'directory' ? 'browser_directory_refused' : 'browser_state_refused'); }
+}
+
 export function canonicalConfig(raw) {
   if (!raw || !['duetomation', 'musemation'].includes(raw.provider)) throw fail('unknown_browser_provider');
   const duet = raw.provider === 'duetomation';
@@ -46,15 +70,15 @@ export function canonicalConfig(raw) {
   // directory of its own, only the receipts.
   const aside = raw.aside ?? null, chrome = raw.chrome ?? null;
   if (aside && (typeof aside.profile !== 'string' || !ASIDE_PROFILE.test(aside.profile) ||
-      typeof aside.command !== 'string' || !path.isAbsolute(aside.command))) throw fail('browser_session_refused');
+      !validTool(aside.command))) throw fail('browser_session_refused');
   if (chrome && (aside || typeof chrome.profile !== 'string' || !CHROME_PROFILE.test(chrome.profile) ||
-      [chrome.command, chrome.opener].some(file => typeof file !== 'string' || !path.isAbsolute(file)))) throw fail('browser_session_refused');
+      !validTool(chrome.command) || !validTool(chrome.opener))) throw fail('browser_session_refused');
   const attached = aside || chrome;
   const owned = attached ? ['receipts'] : ['profile', 'receipts'];
-  for (const name of attached ? owned : ['chromium', ...owned]) {
-    if (typeof raw[name] !== 'string' || !path.isAbsolute(raw[name])) throw fail('browser_path_refused');
-  }
+  if (!attached && !executable(raw.chromium)) throw fail('browser_path_refused');
   for (const name of owned) {
+    if (!absolute(raw[name])) throw fail('browser_path_refused');
+    if (windows) { windowsState('directory', raw[name]); continue; }
     const st = fs.lstatSync(raw[name]);
     if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o077) ||
         fs.realpathSync(raw[name]) !== raw[name]) throw fail('browser_directory_refused');
@@ -76,6 +100,7 @@ export function canonicalConfig(raw) {
 function readPrivate(filename, maximum = FRAME) {
   let fd;
   try {
+    if (windows) return JSON.parse(windowsState('read', filename, { limit: maximum }));
     fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o077) || st.nlink !== 1 || st.size > maximum) {
@@ -89,6 +114,10 @@ function readPrivate(filename, maximum = FRAME) {
 }
 
 function savePrivate(filename, value) {
+  if (windows) {
+    windowsState('save', filename, { input: JSON.stringify(value) });
+    return;
+  }
   const temp = filename + '.' + randomUUID() + '.tmp';
   let fd;
   try {
@@ -330,9 +359,9 @@ class LineLink {
 // product at once would leave the tab in its owner's browser. This process is therefore started
 // outside the product's process tree. When its input ends, however the driver went, it has Aside
 // close the session's tab and only then lets Aside go. It ends within seconds of that.
-function asideRelay(command, profile, title) {
+function asideRelay(profile, title, ...command) {
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {});
-  const aside = spawn(command, ['mcp', '--profile', profile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const aside = launchTool(command, ['mcp', '--profile', profile], { stdio: ['pipe', 'pipe', 'ignore'] });
   const leave = () => process.exit(0);
   let closing = false, tail = '';
   aside.once('error', leave);
@@ -371,12 +400,12 @@ export class AsideLink extends LineLink {
   constructor(child, title) { super(child, child.stdio[3]); this.title = title; }
   static async open(config) {
     const title = config.provider === 'duetomation' ? 'Duet2api' : 'Muse2api';
-    // `&` leaves the relay to the system once this shell is gone, so it is no descendant of the
-    // product. Its input is a pipe of its own, on fd 3: Node closes the input of a process it
-    // started as soon as that process, here the shell, is gone.
-    const link = new AsideLink(spawn('/bin/sh', ['-c', '"$@" <&3 3<&- &', 'sh', process.execPath,
-      fileURLToPath(import.meta.url), '--aside-relay', config.aside.command, config.aside.profile, title],
-    { stdio: ['ignore', 'pipe', 'ignore', 'pipe'], detached: true }), title);
+    // The bridge supplies the OS launcher separately from the protocol. The relay keeps
+    // a pipe on fd 3 because Node closes a launcher's stdin when the launcher exits.
+    const [launcher, ...prefix] = JSON.parse(process.env.TWOAPI_DETACH);
+    const link = new AsideLink(spawn(launcher, [...prefix, process.execPath, fileURLToPath(import.meta.url),
+      '--aside-relay', config.aside.profile, title, ...argv(config.aside.command)],
+    { stdio: ['ignore', 'pipe', 'ignore', 'pipe'], detached: true, windowsHide: true }), title);
     try {
       await link.call('initialize', { protocolVersion: '2025-06-18', capabilities: {},
         clientInfo: { name: '2api-browser', version: '1' } }, 15000);
@@ -576,7 +605,10 @@ export class ChromeLink {
   // The helper closes the session's tab when its input ends, so it has to outlast the driver: it
   // stands outside the group a stop is sent to, and does not take the signals of a stop itself.
   start() {
-    return new LineLink(spawn('/bin/sh', ['-c', 'trap "" TERM HUP INT; exec "$0" "$@"', this.config.chrome.command, '-l', 'JavaScript', '-e',
+    const command = argv(this.config.chrome.command);
+    const helper = process.platform === 'darwin' ?
+      ['/bin/sh', '-c', 'trap "" TERM HUP INT; exec "$0" "$@"', ...command] : command;
+    return new LineLink(launchTool(helper, ['-l', 'JavaScript', '-e',
       'ObjC.import("Foundation");\nObjC.import("AppKit");\nfunction run() { (' + chromeHelper.toString() + ')(); }'],
     { stdio: ['pipe', 'pipe', 'ignore'], detached: true }));
   }
@@ -618,7 +650,7 @@ export class ChromePage {
     const marker = '2api-' + randomUUID();
     const before = await link.call('windows', {});
     const opened = await new Promise(resolve => {
-      const opener = spawn(config.chrome.opener, ['-n', '-g', '-b', 'com.google.Chrome', '--args',
+      const opener = launchTool(config.chrome.opener, ['-n', '-g', '-b', 'com.google.Chrome', '--args',
         '--profile-directory=' + config.chrome.profile, '--new-window', 'data:text/plain,' + marker], { stdio: 'ignore' });
       opener.once('error', () => resolve(false));
       opener.once('exit', code => resolve(code === 0));
@@ -653,7 +685,7 @@ export class ChromePage {
     for (const until = Date.now() + 500; Date.now() < until; await sleep(40)) if ((await front()).app === before.app) return;
     // The system may bring an application forward where another program may not.
     await new Promise(resolve => {
-      const again = spawn(opener, ['-b', before.app], { stdio: 'ignore' });
+      const again = launchTool(opener, ['-b', before.app], { stdio: 'ignore' });
       again.once('error', resolve); again.once('exit', resolve);
     });
   }
@@ -1260,24 +1292,32 @@ export function serveProtocol(input, output, factory = config => new BrowserDriv
   input.setEncoding('utf8');
   input.on('data', chunk => {
     buffer += chunk;
-    if (Buffer.byteLength(buffer) > FRAME) { closed = true; driver?.close(); input.destroy(); return; }
+    if (Buffer.byteLength(buffer) > FRAME) { void shutdown(); input.destroy(); return; }
     for (let end; (end = buffer.indexOf('\n')) !== -1;) {
       const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); void handle(line);
     }
   });
-  const shutdown = async () => { if (!closed) { closed = true; await driver?.close(); } };
+  let stopping;
+  const shutdown = () => {
+    closed = true;
+    return stopping ??= Promise.resolve(driver?.close());
+  };
   input.once('end', shutdown);
+  input.once('error', shutdown);
   return { shutdown };
 }
 
 let isEntrypoint = false;
 try { isEntrypoint = !!process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href; } catch {}
 if (isEntrypoint && process.argv[2] === '--aside-relay') {
-  asideRelay(...process.argv.slice(3, 6));
+  asideRelay(...process.argv.slice(3));
 } else if (isEntrypoint) {
-  process.umask(0o077);
+  if (!windows) process.umask(0o077);
   const server = serveProtocol(process.stdin, process.stdout);
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, async () => {
-    await server.shutdown(); process.exit(0);
-  });
+  const leave = async () => { await server.shutdown(); process.exit(0); };
+  // Windows ends a session through the input pipe. Do not wait for unrelated turn timers.
+  process.stdin.once('end', leave);
+  process.stdin.once('error', leave);
+  process.stdin.once('close', leave);
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, leave);
 }

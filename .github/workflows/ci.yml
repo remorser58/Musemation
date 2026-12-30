@@ -21,10 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.12", "3.14"]
     env:
       PYTHONDONTWRITEBYTECODE: "1"
+      OMATION_MEMORY_WRITER: "off"
     steps:
       - name: Checkout complete source history
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -40,12 +41,17 @@ jobs:
         run: |
           import os
           from pathlib import Path
-          import tempfile
+          import secrets
+          import sys
+          sys.path.insert(0, os.getcwd())
+          import host_os
 
-          directory = Path(tempfile.mkdtemp(prefix="twoapi-ci-", dir=Path("/tmp").resolve(strict=True)))
-          directory.chmod(0o700)
+          parent = Path(os.environ["RUNNER_TEMP"]) if os.name == "nt" else Path("/tmp")
+          directory = parent.resolve(strict=True) / ("twoapi-ci-" + secrets.token_hex(6))
+          host_os.private_directory(directory)
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
-              environment.write(f"TMPDIR={directory}\nTWOAPI_CI_TMP={directory}\n")
+              for name in ("TMPDIR", "TEMP", "TMP", "TWOAPI_CI_TMP"):
+                  environment.write(f"{name}={directory}\n")
       - name: Select Node.js for offline browser fixtures
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -58,9 +64,18 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Check the official OpenAI SDK against loopback endpoints
         if: matrix.python == '3.12'
+        shell: python
         run: |
-          python -m pip install --only-binary=:all: --target "$TWOAPI_CI_TMP/sdk" openai==3.68.0
-          PYTHONPATH=".:$TWOAPI_CI_TMP/sdk" python -B tests/test_sdk_integration.py -v
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          sdk = Path(os.environ["TWOAPI_CI_TMP"]) / "sdk"
+          subprocess.run([sys.executable, "-m", "pip", "install", "--only-binary=:all:", "--target", str(sdk),
+                          "openai==3.68.0"], check=True)
+          os.environ["PYTHONPATH"] = os.pathsep.join([os.getcwd(), str(sdk)])
+          subprocess.run([sys.executable, "-B", "tests/test_sdk_integration.py", "-v"], check=True)
       - name: Run browser protocol and DOM fixtures
         run: node --test tests/browser_driver.test.mjs
       - name: Remove the allocated CI temporary directory
@@ -70,18 +85,20 @@ jobs:
           import os
           from pathlib import Path
           import shutil
-          import stat
+          import sys
+          sys.path.insert(0, os.getcwd())
+          import host_os
 
           allocated = os.environ.get("TWOAPI_CI_TMP")
           if allocated:
               directory = Path(allocated)
-              if directory.parent != Path("/tmp").resolve(strict=True) or not directory.name.startswith("twoapi-ci-"):
+              parent = Path(os.environ["RUNNER_TEMP"]) if os.name == "nt" else Path("/tmp")
+              if directory.parent != parent.resolve(strict=True) or not directory.name.startswith("twoapi-ci-"):
                   raise SystemExit("Refusing an unrelated CI temporary directory.")
-              if directory.exists() or directory.is_symlink():
-                  info = directory.lstat()
-                  if (directory.resolve(strict=True) != directory or not stat.S_ISDIR(info.st_mode)
-                          or info.st_uid != os.getuid() or info.st_mode & 0o077):
+              if os.path.lexists(directory):
+                  if directory.resolve(strict=True) != directory:
                       raise SystemExit("Refusing a changed CI temporary directory.")
+                  host_os.private_directory(directory)
                   shutil.rmtree(directory)
 
   source-artifact:
@@ -111,4 +128,3 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
-

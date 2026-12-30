@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import host_os
 import chat
 import ledger
 from ledger import Ledger
@@ -492,7 +493,7 @@ class ServedFlag(unittest.TestCase):
             first.bind(("127.0.0.1", 0))
             second.bind(("127.0.0.1", 0))
             ports = [str(first.getsockname()[1]), str(second.getsockname()[1])]
-        env = {"HOME":str(home), "MUSEMATION_HOME":str(home), "LC_ALL":"C.UTF-8"}
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME":str(home), "MUSEMATION_HOME":str(home), "LC_ALL":"C.UTF-8"}
         proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "server.py"), "serve", "--keyless-chat",
                                  "--port", ports[0], "--worker-port", ports[1]],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

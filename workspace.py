@@ -1,11 +1,8 @@
-"""Bounded, opt-in file operations and confined commands for one trusted POSIX directory."""
+"""Bounded, opt-in file operations and confined commands for one trusted directory."""
 import contextlib
-import ctypes
 import errno
-import fcntl
 import hashlib
 import os
-import pwd
 import re
 import secrets
 import select
@@ -19,6 +16,7 @@ import threading
 import time
 import unicodedata
 
+import host_os
 
 MAX_FILE = 32768       # text that one call carries
 MAX_LARGE = 1048576    # largest file that is read in parts, searched, edited, moved or deleted
@@ -32,8 +30,8 @@ OUTPUT_TAIL = 24576    # and the last
 GRANTS = ("none", "read", "write", "exec")  # each one includes those before it
 SANDBOX = "/usr/bin/sandbox-exec"
 _SCOPE = threading.RLock()
-_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+_DIR = os.O_RDONLY | host_os.O_DIRECTORY | host_os.O_NOFOLLOW
+_READ = os.O_RDONLY | host_os.O_NOFOLLOW | host_os.O_NONBLOCK | host_os.O_NOCTTY
 _EXT = frozenset("""
     c cc cpp css cs csv dart go h hpp html java js jsx json kt kts md mjs
     mm php py rb rs rst sql swift toml ts tsx txt vue xml yaml yml
@@ -221,7 +219,7 @@ def _component(name):
     if not all(c.isalnum() or c in " _-." for c in plain):
         return False
     folded = plain.casefold()
-    return folded not in _DENY and not _BAD_NAME.search(folded)
+    return folded not in _DENY and not _BAD_NAME.search(folded) and host_os.usable_name(plain)
 
 
 def _parts(path, directory=False):
@@ -242,7 +240,7 @@ def _walk(base, parts, device=None, passed=None):
     fd = os.dup(base)
     try:
         for name in parts:
-            child = os.open(name, _DIR, dir_fd=fd)
+            child = host_os.open(name, _DIR, dir_fd=fd)
             os.close(fd)
             fd = child
             if device is not None or passed is not None:
@@ -257,9 +255,9 @@ def _walk(base, parts, device=None, passed=None):
 
 @contextlib.contextmanager
 def _root(root):
-    start = os.open("/", _DIR)
+    start, parts = host_os.top(root)
     try:
-        with _walk(start, root.split("/")[1:]) as directory:
+        with _walk(start, parts) as directory:
             yield directory
     finally:
         os.close(start)
@@ -292,9 +290,9 @@ def _lines(content):
 
 def _read(directory, name, device):
     # Reject special files before opening, then validate the descriptor itself.
-    before = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    before = host_os.stat(name, dir_fd=directory, follow_symlinks=False)
     _check_file(before, device)
-    fd = os.open(name, _READ, dir_fd=directory)
+    fd = host_os.open(name, _READ, dir_fd=directory)
     try:
         info = os.fstat(fd)
         _check_file(info, device)
@@ -335,34 +333,22 @@ def _window(path, whole, args):
             "truncated": last < len(lines)}
 
 
-def _lock(*directories):
-    # Advisory directory locks coordinate separate gateway processes on the same local filesystem.
-    held = set()
-    for directory in directories:
-        identity = _identity(os.fstat(directory))
-        if identity not in held:  # one folder opened twice is locked once
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held.add(identity)
-
-
 def _synced(*directories):
     """The change was made. A failure from here on leaves its durability unknown."""
     try:
         for directory in directories:
-            os.fsync(directory)
+            host_os.sync_folder(directory)
     except OSError:
         raise ValueError("commit_unconfirmed") from None
 
 
 def _publish(directory, name, data, device, info=None):
     """Stage beside the target, then replace the file that was read as info or publish a new name."""
-    new, mode = info is None, 0o600
+    new = info is None
     if not new:
-        _require(info.st_uid == os.geteuid() and not info.st_mode & 0o111 and
-                 info.st_mode & stat.S_IWUSR, "write_denied")
-        mode = info.st_mode & 0o666
+        _changeable(info)
     temp = ".work-" + secrets.token_hex(16)
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    fd = host_os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | host_os.O_NOFOLLOW, 0o600, dir_fd=directory)
     published = False
     try:
         try:
@@ -371,28 +357,28 @@ def _publish(directory, name, data, device, info=None):
                 count = os.write(fd, data[written:])
                 _require(count > 0, "write_failed")
                 written += count
-            os.fchmod(fd, mode)
+            host_os.copy_access(fd, name, info, dir_fd=directory)
             os.fsync(fd)
             staged = os.fstat(fd)
             _check_file(staged, device)
-            _require(_stamp(staged) == _stamp(os.stat(temp, dir_fd=directory, follow_symlinks=False)),
+            _require(_stamp(staged) == _stamp(host_os.stat(temp, dir_fd=directory, follow_symlinks=False)),
                      "file_changed")
             if new:
                 try:
-                    os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                    host_os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
                 except FileExistsError:
                     raise ValueError("already_exists") from None
                 published = True
             else:
-                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                current = host_os.stat(name, dir_fd=directory, follow_symlinks=False)
                 _require(_stamp(info) == _stamp(current), "file_changed")
-                os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+                host_os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
                 published = True
         finally:
             os.close(fd)
             if new or not published:
-                os.unlink(temp, dir_fd=directory)
-        os.fsync(directory)
+                host_os.unlink(temp, dir_fd=directory)
+        host_os.sync_folder(directory)
     except OSError:
         if published:
             raise ValueError("commit_unconfirmed") from None
@@ -408,12 +394,12 @@ def _write(directory, name, args, device):
         _require(args["create"] is True)
     else:
         digest = _sha(args["expected_sha256"])
-    _lock(directory)
-    info = None
-    if not new:
-        old, info = _read(directory, name, device)
-        _require(old["sha256"] == digest, "stale_revision")
-    return {"path": args["path"], **_publish(directory, name, data, device, info), "created": new}
+    with host_os.folder_lock(directory):
+        info = None
+        if not new:
+            old, info = _read(directory, name, device)
+            _require(old["sha256"] == digest, "stale_revision")
+        return {"path": args["path"], **_publish(directory, name, data, device, info), "created": new}
 
 
 def _edit(directory, name, args, device):
@@ -424,64 +410,63 @@ def _edit(directory, name, args, device):
     _require(old and type(every) is bool)
     _require(old != new, "no_change")
     digest = _sha(args["expected_sha256"]) if "expected_sha256" in args else None
-    _lock(directory)
-    whole, info = _read(directory, name, device)
-    _require(digest in (None, whole["sha256"]), "stale_revision")
-    count = whole["content"].count(old)
-    _require(count, "text_not_found")
-    _require(count == 1 or every, "text_not_unique")
-    data = _text(whole["content"].replace(old, new), MAX_LARGE)
-    return {"path": args["path"], **_publish(directory, name, data, device, info), "replacements": count}
+    with host_os.folder_lock(directory):
+        whole, info = _read(directory, name, device)
+        _require(digest in (None, whole["sha256"]), "stale_revision")
+        count = whole["content"].count(old)
+        _require(count, "text_not_found")
+        _require(count == 1 or every, "text_not_unique")
+        data = _text(whole["content"].replace(old, new), MAX_LARGE)
+        return {"path": args["path"], **_publish(directory, name, data, device, info), "replacements": count}
 
 
 def _mkdir(directory, name, path):
-    _lock(directory)
-    try:
-        os.mkdir(name, 0o700, dir_fd=directory)
-    except FileExistsError:
-        raise ValueError("already_exists") from None
-    _synced(directory)
+    with host_os.folder_lock(directory):
+        try:
+            host_os.mkdir(name, 0o700, dir_fd=directory)
+        except FileExistsError:
+            raise ValueError("already_exists") from None
+        _synced(directory)
     return {"path": path, "created": True}
 
 
 def _delete(directory, name, args, device):
     path = args["path"]
-    _lock(directory)
-    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    if stat.S_ISDIR(info.st_mode):
-        _require("expected_sha256" not in args)
-        _require(info.st_dev == device, "mount_denied")
-        try:
-            os.rmdir(name, dir_fd=directory)
-        except OSError as exc:
-            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                raise ValueError("directory_not_empty") from None
-            raise
-    else:
-        _parts(path)  # a file is served only under an allowed name
-        _require("expected_sha256" in args, "sha256_required")
-        digest = _sha(args["expected_sha256"])
-        whole, seen = _read(directory, name, device)
-        _require(whole["sha256"] == digest, "stale_revision")
-        _changeable(seen)
-        _require(_stamp(seen) == _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)),
-                 "file_changed")
-        os.unlink(name, dir_fd=directory)
-    _synced(directory)
+    with host_os.folder_lock(directory):
+        info = host_os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            _require("expected_sha256" not in args)
+            _require(info.st_dev == device, "mount_denied")
+            try:
+                host_os.rmdir(name, dir_fd=directory)
+            except OSError as exc:
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise ValueError("directory_not_empty") from None
+                raise
+        else:
+            _parts(path)  # a file is served only under an allowed name
+            _require("expected_sha256" in args, "sha256_required")
+            digest = _sha(args["expected_sha256"])
+            whole, seen = _read(directory, name, device)
+            _require(whole["sha256"] == digest, "stale_revision")
+            _changeable(seen)
+            _require(_stamp(seen) == _stamp(host_os.stat(name, dir_fd=directory, follow_symlinks=False)),
+                     "file_changed")
+            host_os.unlink(name, dir_fd=directory)
+        _synced(directory)
     return {"path": path, "deleted": "directory" if stat.S_ISDIR(info.st_mode) else "file"}
 
 
 def _changeable(info):
     """A file that write and edit may replace: this user's, writable by them and not executable."""
-    _require(info.st_uid == os.geteuid() and not info.st_mode & 0o111 and info.st_mode & stat.S_IWUSR,
-             "write_denied")
+    _require(host_os.changeable(info), "write_denied")
 
 
 def _served(directory, device, prefix, seen=None):
     """Whether every entry under a directory is one the tools would serve under its new path prefix,
     with the depth and length that path gives it, at most 768 entries."""
     seen = [0] if seen is None else seen
-    with os.scandir(directory) as entries:
+    with host_os.scandir(directory) as entries:
         for entry in entries:
             seen[0] += 1
             path = prefix + "/" + entry.name
@@ -502,40 +487,11 @@ def _served(directory, device, prefix, seen=None):
                     _served(inner, device, path, seen)
 
 
-_RENAME = []
-
-
-def _rename(origin, name, destination, target):
-    """Rename in one step and never onto an existing name: renameatx_np or renameat2."""
-    if not _RENAME:
-        call = flag = None
-        try:
-            libc = ctypes.CDLL(None, use_errno=True)
-            call, flag = ((getattr(libc, "renameatx_np", None), 0x4) if sys.platform == "darwin" else
-                          (getattr(libc, "renameat2", None), 0x1))  # RENAME_EXCL, RENAME_NOREPLACE
-        except OSError:
-            pass
-        if call is not None:
-            call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-            call.restype = ctypes.c_int
-        _RENAME.append((call, flag))
-    call, flag = _RENAME[0]
-    _require(call is not None, "move_unavailable")
-    if call(origin, os.fsencode(name), destination, os.fsencode(target), flag) != 0:
-        code = ctypes.get_errno()
-        if code in (errno.EEXIST, errno.ENOTEMPTY):
-            raise ValueError("already_exists")
-        # On Linux EINVAL also says that the filesystem does not support the flag.
-        unsupported = (errno.ENOSYS, errno.ENOTSUP) + ((errno.EINVAL,) if sys.platform != "darwin" else ())
-        _require(code not in unsupported, "move_unavailable")
-        raise OSError(code, os.strerror(code))
-
-
 def _move(base, source, target, args, device):
     passed = []
-    with _walk(base, source[:-1], device) as origin, _walk(base, target[:-1], device, passed) as destination:
-        _lock(origin, destination)
-        info = os.stat(source[-1], dir_fd=origin, follow_symlinks=False)
+    with _walk(base, source[:-1], device) as origin, _walk(base, target[:-1], device, passed) as destination, \
+            host_os.folder_lock(origin, destination):
+        info = host_os.stat(source[-1], dir_fd=origin, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             _require("expected_sha256" not in args)
             _require(info.st_dev == device, "mount_denied")
@@ -553,7 +509,12 @@ def _move(base, source, target, args, device):
                 whole, seen = _read(origin, source[-1], device)
                 _require(whole["sha256"] == _sha(args["expected_sha256"]), "stale_revision")
                 _require(_stamp(seen) == _stamp(info), "file_changed")
-        _rename(origin, source[-1], destination, target[-1])
+        try:
+            host_os.rename_new(source[-1], target[-1], src_dir_fd=origin, dst_dir_fd=destination)
+        except FileExistsError:
+            raise ValueError("already_exists") from None
+        except NotImplementedError:
+            raise ValueError("move_unavailable") from None
         _synced(origin, destination)
     return {"path": args["path"], "to": args["to"],
             "moved": "directory" if stat.S_ISDIR(info.st_mode) else "file"}
@@ -568,7 +529,7 @@ def _scan(directory, parts, device, query):
     while pending and not truncated:
         branch = pending.pop()
         try:
-            with _walk(directory, branch, device) as parent, os.scandir(parent) as entries:
+            with _walk(directory, branch, device) as parent, host_os.scandir(parent) as entries:
                 for entry in entries:
                     scanned += 1
                     if scanned > 768 or len(hits) >= (32 if searching else 128):
@@ -811,15 +772,11 @@ def idle(done, left):
 class Workspace:
     def __init__(self, root: str, allow_write=False, allow_exec=False, *, sockets=False, network=False,
                  readable=(), protect=(), links=None):
-        _require(type(root) is str and os.path.isabs(root) and not root.startswith("//")
-                 and "\x00" not in root and ".." not in root.split("/"), "invalid_workspace_root")
+        self.root = host_os.project_root(root) if type(root) is str else None
+        _require(self.root is not None, "invalid_workspace_root")
         _require(all(type(flag) is bool for flag in (allow_write, allow_exec, sockets, network)))
         _require(allow_write or not allow_exec)  # a command can write, so exec includes write
-        self.root = os.path.normpath(root)
         self.allow_write, self.allow_exec, self.sockets, self.network = allow_write, allow_exec, sockets, network
-        _require(self.root not in ("/", "/tmp", "/home", "/Users", os.path.expanduser("~"))
-                 and self.root.split("/")[1] not in {"dev", "sys", "proc", "etc", "run"}
-                 and not any(p.startswith(".") for p in self.root.split("/")), "invalid_workspace_root")
         try:
             with _root(self.root) as directory:
                 self._anchor = _identity(os.fstat(directory))
@@ -993,6 +950,7 @@ class Workspace:
             scratch = self._scratch_folder()
         except OSError as exc:
             raise ValueError("exec_failed") from exc
+        import pwd  # commands run on macOS only
         tools, sdk = _developer()
         name = pwd.getpwuid(os.getuid()).pw_name
         env = {"PATH": os.pathsep.join([*tools, os.environ.get("PATH", "/usr/bin:/bin")]),

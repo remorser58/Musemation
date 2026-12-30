@@ -7,6 +7,7 @@ import re
 import sys
 
 from ledger import VERSION
+import host_os
 import omp_profile
 from worker import catalog, GUIDE
 
@@ -54,6 +55,7 @@ def connector(host, workspace="none", skills=False):
 
 
 if __name__ == "__main__":
+    host_os.utf8_streams()
     ap = argparse.ArgumentParser()
     commands = ap.add_subparsers(dest="target",required=True)
     commands.add_parser("omp")

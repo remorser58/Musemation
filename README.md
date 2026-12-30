@@ -6,9 +6,9 @@
   <a href="https://muse.ai/"><img src="muse.webp" alt="Muse mascot wearing headphones at a laptop" width="80%"></a>
 </p>
 
-Musemation (Muse2api, 뮺동화, also called 뮺쫀쿠 or 뮺2api) is a zero-dependency Python gateway for Meta Muse that exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions` and `/v1/responses`), CLI, and stdio MCP server, with isolated browser account pools and bounded local workspace tools on macOS and Linux.
+Musemation (Muse2api, 뮺동화, also called 뮺쫀쿠 or 뮺2api) is a Python gateway for Meta Muse that exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions` and `/v1/responses`), CLI, and stdio MCP server, with isolated browser account pools and bounded local workspace tools on Windows, macOS and Linux. See the [installation guide](OPERATIONS.md) for prerequisites and startup commands.
 
-**Musemation(뮺동화·뮺쫀쿠)**는 Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받는 프로젝트입니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Python 3.10 이상, macOS 또는 Linux용입니다.
+**Musemation(뮺동화·뮺쫀쿠)**는 Meta Muse 한 곳에 요청을 맡기고 로컬 HTTP API, CLI 또는 MCP에서 결과를 받는 프로젝트입니다. 등록한 폴더의 코드 읽기·검색과 조건부 수정도 지원합니다. 단독 실행에 다른 저장소나 외부 Python 패키지가 필요하지 않습니다. Windows, macOS, Linux에서 Python 3.10 이상으로 실행할 수 있습니다.
 
 이 프로젝트는 [MIT 라이선스](LICENSE)로 배포합니다. 외부 프로젝트에서 가져온 부분은 [제3자 고지](THIRD_PARTY_NOTICES.md)를 확인하세요.
 
@@ -22,40 +22,68 @@ Musemation (Muse2api, 뮺동화, also called 뮺쫀쿠 or 뮺2api) is a zero-dep
 
 ## 터미널에서 시작하기
 
-저장소 또는 압축을 푼 폴더에서 실행하세요.
+저장소 루트 또는 릴리스 압축을 푼 폴더에서 실행하세요. Python 3.10 이상이 필요합니다. 브라우저 모드에서는 Aside를 쓸 때도 Node.js 22 이상이 필요합니다. 전용 프로필을 쓰려면 Windows에서는 Chrome, Chromium 또는 Microsoft Edge를, macOS와 Linux에서는 Chrome 또는 Chromium을 설치하세요. 커넥터 모드에는 로컬 브라우저 드라이버가 필요하지 않습니다.
+
+**Windows PowerShell**
+
+```powershell
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+python --version
+node --version
+python muse2api.py
+```
+
+첫 줄은 이 PowerShell 창에서 프로그램과 주고받는 텍스트를 BOM 없는 UTF-8로 설정합니다. 다른 창에서 파이프로 JSON이나 한글을 주고받을 때도 같은 설정을 사용하세요. 아래 셸 예시의 `python3`는 Windows에서 `python`으로 바꿔 실행하세요.
+
+**macOS와 Linux**
 
 ```sh
+python3 --version
+node --version
 python3 muse2api.py
 ```
 
-처음에는 연결 방식을 선택합니다. Enter를 누르면 브라우저 연결에 필요한 Node.js 22 이상과 Chrome 또는 Chromium을 확인합니다. 포트가 사용 중이면 비어 있는 포트를 선택해 저장할 수 있습니다. 전용 브라우저 창에서 Muse에 로그인하면 입력창을 확인한 뒤 서버가 시작됩니다.
+처음에는 연결 방식을 선택합니다. 기본값은 브라우저 모드입니다. 브라우저를 찾지 못하면 실행 파일의 절대 경로를 입력하거나 `start --chromium` 뒤에 해당 경로를 지정하세요. 포트가 사용 중이면 비어 있는 포트를 선택해 저장할 수 있습니다. 전용 브라우저 창에서 Muse에 로그인하면 입력창을 확인한 뒤 서버가 시작됩니다.
 
 다음에는 같은 명령에서 저장된 계정으로 시작하거나 계정을 추가하고 다시 로그인할 수 있습니다. 서버가 실행 중이면 다른 터미널에서 같은 명령을 실행해 계정 상태와 배정 건수를 확인하고 계정별로 일시정지·재개할 수 있습니다. `q`로 메뉴를 닫아도 기존 서버는 유지됩니다.
 
-설정만 점검할 때는 `python3 muse2api.py doctor`를 사용하세요. 별도 상태 폴더는 `python3 muse2api.py start --home` 뒤에 폴더 경로를 지정하고 다른 명령에도 같은 `--home`을 사용하세요. 자동화에서 대화형 메뉴를 생략하려면 아래의 `setup`, `login`, `serve`를 사용하세요.
+설정만 점검하려면 Windows에서 `python muse2api.py doctor`, macOS와 Linux에서 `python3 muse2api.py doctor`를 실행하세요. 별도 상태 폴더를 쓰려면 `start --home` 뒤에 경로를 지정하고 이후 `muse2api.py` 명령에도 같은 `--home`을 사용하세요.
+
+기본 상태 폴더는 `~/.musemation`(PowerShell에서는 `$HOME\.musemation`)입니다. 소스와 작업 폴더 밖의 로컬 디스크에 프로그램이 직접 만들도록 하세요. Windows에서는 현재 사용자, SYSTEM, Administrators만 접근할 수 있도록 ACL을 설정합니다. 기존 폴더가 거부되면 보안 탭에서 상속된 권한과 직접 부여한 권한을 확인하세요. macOS와 Linux의 기본 권한은 폴더 `0700`, 키와 설정 파일 `0600`입니다.
 
 ## Muse2api로 직접 요청하기
 
-Muse2api는 같은 저장소에 포함된 OpenAI 호환 **텍스트 API** 실행 모드입니다. Python 3.10+, Node.js 22+와 Chrome/Chromium이 필요합니다. 브라우저는 다른 브라우저 프로필과 분리된 전용 프로필에서 실행하며, 로그인은 공식 페이지에서 직접 합니다. 요청은 Meta Muse에만 전송합니다.
+Muse2api는 OpenAI 호환 **텍스트 API** 실행 모드입니다. 요청은 Meta Muse에만 전송합니다. 대화형 메뉴를 생략하고 전용 브라우저 프로필을 설정하려면 아래 명령을 한 줄씩 실행하세요. `login`으로 열린 공식 페이지에서 직접 로그인하고 터미널에서 Ctrl+C를 눌러 로그인 절차를 마친 뒤 다음 명령을 실행하세요.
+
+**Windows PowerShell**
+
+```powershell
+python -B muse2api.py setup
+python -B muse2api.py login
+python -B muse2api.py serve
+```
+
+**macOS와 Linux**
 
 ```sh
 python3 -B muse2api.py setup
 python3 -B muse2api.py login
+# 로그인이 끝나면 이 터미널에서 Ctrl+C를 누르세요.
 python3 -B muse2api.py serve
 ```
 
-Muse는 요청마다 새 대화를 열고, 전송한 사용자 메시지와 새 답변의 연결 및 생성 종료를 확인합니다. 기존 브라우저 쿠키나 다른 프로필을 가져오지 않습니다. 서버는 전경에서 실행되며 Ctrl+C로 종료합니다. 로그인한 프로필로 창 없이 실행하려면 `serve --headless`를 사용합니다.
+Muse는 요청마다 새 대화를 열고, 전송한 사용자 메시지와 새 답변의 연결 및 생성 종료를 확인합니다. 기존 브라우저 쿠키나 다른 프로필을 가져오지 않습니다. 서버는 전경에서 실행되며 Ctrl+C로 종료합니다. 로그인한 전용 프로필로 창 없이 실행하려면 `serve --headless`를 사용합니다.
 
 | 설정 | 값 |
 | --- | --- |
-| Base URL | `http://127.0.0.1:8089/v1` |
+| Base URL(기본값) | `http://127.0.0.1:8089/v1` |
 | 모델 ID | `muse2api` 또는 기존 `musemation` |
 | API 키 파일 | `~/.musemation/owner.key` |
 | Chat Completions | `POST /v1/chat/completions` |
 | Responses | 생성, 조회, 백그라운드 작업 취소 |
 | 준비 상태 | `python3 -B muse2api.py status` |
 
-브라우저 모드에서는 계정별 전용 프로필로 텍스트 요청을 처리합니다. 여러 커넥터 계정, 작업 폴더 도구, OMP 프로필이 필요한 기존 실행 경로는 아래 설명대로 계속 사용할 수 있습니다. `--backend connector` 또는 사전 페어링한 Linux 기기의 `--backend gadget --gadget /absolute/path/musegadget`를 명시하면 해당 경로를 사용합니다.
+브라우저 모드에서는 계정별 프로필로 텍스트를 처리하며 작업 폴더에 접근할 수 없습니다. 기존 커넥터를 쓰려면 `setup --backend connector`로 설정한 뒤 `serve`를 실행하세요. 작업 폴더나 OMP 프로필을 쓰려면 아래의 `server.py serve` 예시처럼 필요한 옵션을 직접 지정하세요. 페어링된 Linux 기기에서만 `--backend gadget --gadget /absolute/path/musegadget`를 사용할 수 있습니다. 기기 모드에서는 작업 폴더와 OMP 프로필을 사용할 수 없습니다.
 
 완료된 답변을 저장한 뒤 JSON 또는 SSE로 반환합니다. SSE는 실시간 토큰 스트림이 아닙니다. 도구 호출·이미지 입력·토큰 사용량·서버가 이어 주는 `previous_response_id`는 지원하지 않으며 지원하지 않는 입력을 먼저 거절합니다. [API 계약과 클라이언트 예시](API.md), [재시작·업데이트·복구](OPERATIONS.md)를 확인하세요.
 
@@ -78,7 +106,7 @@ python3 -B muse2api.py serve --account-cap 3 --dispatch-cap 5
 
 ### 이미 로그인된 브라우저 사용
 
-Aside 브라우저에 이미 로그인해 둔 프로필이 있으면 새 창과 새 로그인 없이 그 프로필로 보낼 수 있습니다. `python3 muse2api.py`는 첫 연결과 계정 추가 때 이 컴퓨터의 Aside 프로필을 확인하고, 로그인된 프로필을 첫 번째 선택지로 보여 줍니다. 자동화에서는 프로필 ID를 직접 지정하세요.
+Windows, macOS, Linux에서 Aside 앱과 CLI를 설치하고 로그인한 프로필 창을 열어 두면 새 창과 새 로그인 없이 그 프로필로 보낼 수 있습니다. `python3 muse2api.py`는 첫 연결과 계정 추가 때 이 컴퓨터의 Aside 프로필을 확인하고, 로그인된 프로필을 첫 번째 선택지로 보여 줍니다. 자동화에서는 프로필 ID를 직접 지정하세요.
 
 ```sh
 aside host profiles
@@ -87,9 +115,9 @@ python3 -B muse2api.py setup --account team-a --aside-profile OTHER_PROFILE_ID
 python3 -B muse2api.py serve
 ```
 
-Muse2api는 그 프로필에 탭 하나를 열어 사용하고 서버를 끝낼 때 닫습니다. 다른 탭의 주소와 내용, 쿠키, 저장된 비밀번호는 가져가지 않습니다. 이 탭은 평소 Aside의 탭 줄에 보이지 않고, 로그인처럼 직접 하셔야 할 일이 생기면 알림과 함께 탭 줄에 나타납니다. 계정마다 서로 다른 Aside 프로필이 필요하고, 전용 창 계정과 한 풀에서 함께 쓸 수 있습니다. Aside 앱이 실행 중이고 그 프로필의 창이 열려 있어야 합니다. 모든 계정이 Aside 프로필을 쓰면 Chrome이나 Chromium은 필요하지 않습니다. `setup --aside-profile off`는 해당 계정을 전용 창으로 되돌립니다. Muse가 연령 확인(`muse.ai/access/verification`)을 요구하면 상태가 `browser_human_check_required`로 표시됩니다. 계정 소유자가 그 탭에서 직접 마쳐야 합니다.
+Muse2api는 그 프로필에 탭 하나를 열어 사용하고 서버를 끝낼 때 닫습니다. 다른 탭의 주소와 내용, 쿠키, 저장된 비밀번호는 가져가지 않습니다. 이 탭은 평소 Aside의 탭 줄에 보이지 않고, 로그인처럼 직접 하셔야 할 일이 생기면 알림과 함께 탭 줄에 나타납니다. 계정마다 서로 다른 Aside 프로필이 필요하고, 전용 창 계정과 한 풀에서 함께 쓸 수 있습니다. Aside 앱이 실행 중이고 그 프로필의 창이 열려 있어야 합니다. 모든 계정이 Aside 프로필을 쓰면 별도 Chromium 계열 브라우저를 설치할 필요가 없습니다. `setup --aside-profile off`는 해당 계정을 전용 창으로 되돌립니다. Muse가 연령 확인(`muse.ai/access/verification`)을 요구하면 상태가 `browser_human_check_required`로 표시됩니다. 계정 소유자가 그 탭에서 직접 마쳐야 합니다.
 
-macOS에서는 Google Chrome 프로필도 같은 방식으로 쓸 수 있습니다. `python3 muse2api.py`가 이 Mac의 Chrome 프로필을 찾아 로그인된 프로필을 선택지로 보여 줍니다. 자동화에서는 프로필 폴더 이름(`Default`, `Profile 1` 등, `chrome://version`의 프로필 경로 끝)을 지정하세요.
+기존 Google Chrome 프로필에 연결하는 `--chrome-profile`은 Apple Events를 쓰므로 macOS에서만 지원합니다. `python3 muse2api.py`가 이 Mac의 Chrome 프로필을 찾아 로그인된 프로필을 선택지로 보여 줍니다. 자동화에서는 프로필 폴더 이름(`Default`, `Profile 1` 등, `chrome://version`의 프로필 경로 끝)을 지정하세요.
 
 ```sh
 python3 -B muse2api.py setup --chrome-profile "Profile 1"
@@ -128,7 +156,7 @@ python3 -B connect.py --host muse.example.com
 
 ## 개인용 앱과 기기 경로
 
-기본 전송은 개인용 Muse의 커넥터입니다. 로그인 토큰 추출, Muse Code 구독 키나 Meta Model API로의 자동 전환은 지원하지 않습니다. 계정에 이미 구매한 추가 토큰이 있으면 앱에서 사용할 수 있습니다. 실제 결제·차감 여부를 이 서버가 확인하거나 차단하지는 못합니다.
+`connect.py`와 `server.py serve`의 기본 전송은 개인용 Muse의 커넥터입니다. 로그인 토큰 추출, Muse Code 구독 키나 Meta Model API로의 자동 전환은 지원하지 않습니다. 계정에 이미 구매한 추가 토큰이 있으면 앱에서 사용할 수 있습니다. 실제 결제·차감 여부를 이 서버가 확인하거나 차단하지는 못합니다.
 
 페어링된 공식 Linux 기기에서만 다음 방식으로 텍스트를 직접 요청할 수 있습니다. 본인 계정에서 개인적·비상업적 사용 조건과 SDK 사용 조건을 확인한 뒤 사용하세요. 기기 설치나 등록은 수행하지 않습니다.
 
@@ -170,7 +198,7 @@ python3 -B client.py get "$JOB_ID" --wait 20
 # python3 -B client.py cancel "$JOB_ID"
 ```
 
-프롬프트 자리에 `-`를 사용하면 표준 입력을 읽습니다. 작업 등록 성공은 추론 완료와 다릅니다. `state=completed`일 때만 `output`을 결과로 사용하고 검증하세요.
+PowerShell에서는 위의 변수 할당을 `$JOB_ID = "반환된_작업_ID"`로 바꾸세요. 프롬프트 자리에 `-`를 사용하면 표준 입력을 읽습니다. 작업 등록 성공은 추론 완료와 다릅니다. `state=completed`일 때만 `output`을 결과로 사용하고 검증하세요.
 
 ## 여러 작업자 계정 연결
 
@@ -201,7 +229,7 @@ python3 -B client.py account-resume team-a
 
 ## 로컬 CLI 오케스트레이터와 MCP
 
-`python3 -B config.py omp` 출력에서 `mcpServers.musemation` 항목만 현재 OMP 프로필의 `mcp.json`에 병합하고 MCP를 다시 로드합니다. 출력에는 키가 포함되지 않습니다. 일반 stdio MCP 클라이언트에는 절대 경로로 `python3 -B client.py mcp`를 등록합니다.
+`python3 -B config.py omp` 출력에서 `mcpServers.musemation` 항목만 현재 OMP 프로필의 `mcp.json`에 병합하고 MCP를 다시 로드합니다. 출력에는 키가 포함되지 않습니다. 일반 stdio MCP 클라이언트에는 같은 출력에서 Python 실행 파일의 절대 경로를 복사하고, 인자는 `-B`, `client.py`의 절대 경로, `mcp` 순으로 등록하세요.
 
 | 소유자 MCP 도구 | 인자 |
 |---|---|
@@ -234,7 +262,7 @@ JSON 작업자 경로는 각각 `/work/reserve`에 빈 객체, `/work/receive`�
 
 ## 파일 작업과 명령 실행
 
-서버 소스와 개인 데이터 경로에서 분리된 전용 작업 사본의 절대 경로를 지정합니다. 기본은 폴더 접근 차단입니다.
+커넥터 모드에서는 Windows, macOS, Linux에서 파일을 읽고 검색하거나 수정할 수 있습니다. 기본은 폴더 접근 차단입니다. 서버 소스와 개인 데이터 경로에서 분리된 전용 작업 사본의 절대 경로를 `--workspace`에 지정하세요. Windows에서는 아래 경로를 드라이브 문자가 포함된 로컬 경로로 바꾸고 공백이 있으면 따옴표로 감싸세요. 도구에 전달하는 상대 경로는 Windows에서도 `src/example.py`처럼 `/`로 구분합니다.
 
 ```sh
 python3 -B server.py serve --public-host connector.example.com --workspace /absolute/path/to/project
@@ -244,7 +272,7 @@ python3 -B client.py submit musemation 'src에서 오류 처리를 검토해 줘
 
 권한은 `read`, `write`, `exec` 세 단계이고 뒤 단계가 앞 단계를 포함합니다. 쓰기(전체 교체, 부분 수정, 폴더 만들기, 이동, 삭제)에는 서버 옵션 `--allow-write`, 요청 역할 `worker`, 작업 옵션 `--workspace write`가 모두 필요합니다. `reviewer`와 `researcher`는 읽기까지 가능합니다. 모든 도구 호출은 `running` 상태, 원래 루트의 식별자, 살아 있는 `id`와 `ticket`을 검사합니다. 취소·일시 정지·만료·완료 후에는 파일을 변경할 수 없습니다. 이미 수행한 파일 변경은 자동 복구되지 않습니다.
 
-명령 실행에는 서버 옵션 `--allow-exec`, 요청 역할 `worker`, 작업 옵션 `--workspace exec`가 모두 필요합니다. macOS에서만 동작하고, 명령은 프로젝트 폴더에 갇혀 실행됩니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·시스템과 패키지의 데이터베이스는 읽을 수 없고, 네트워크는 막혀 있습니다. 소유자는 `--exec-read`, `--exec-sockets`, `--exec-network`로 범위를 넓히고 `--exec-deny`로 더 막을 수 있습니다. 작업이 취소·일시 정지·보고·만료되면 실행 중인 명령도 끝납니다.
+명령 실행에는 서버 옵션 `--allow-write --allow-exec`, 요청 역할 `worker`, 작업 옵션 `--workspace exec`가 모두 필요합니다. macOS에서만 동작하고, 명령은 프로젝트 폴더에 갇혀 실행됩니다. 폴더 밖과 어느 깊이의 `.git`에도 쓸 수 없고, 홈 폴더의 나머지·터미널·시스템과 패키지의 데이터베이스는 읽을 수 없고, 네트워크는 막혀 있습니다. 소유자는 `--exec-read`, `--exec-sockets`, `--exec-network`로 범위를 넓히고 `--exec-deny`로 더 막을 수 있습니다. 작업이 취소·일시 정지·보고·만료되면 실행 중인 명령도 끝납니다.
 
 ```sh
 python3 -B server.py serve --public-host connector.example.com --workspace /absolute/path/to/project --allow-write --allow-exec
@@ -267,7 +295,7 @@ python3 -B server.py omp-profile text   # Muse가 받는 전문
 python3 -B connect.py --host muse.example.com --omp-profile
 ```
 
-- 프로필은 `~/.musemation/omp-profile.json`에 소유자 전용(0600)으로 저장됩니다. 들어가는 순서는 OMP가 서브에이전트에게 주는 모델 프리셋(`<omp-model-preset>`), superkit의 결정 절차(`<omp-decision-skills>`), OMP 도구와 커넥터 도구의 대응표, 스킬 목록입니다.
+- 프로필은 `~/.musemation/omp-profile.json`에 비공개로 저장됩니다. Windows에서는 ACL로 보호하고 macOS와 Linux에서는 `0600` 권한을 사용합니다. 들어가는 순서는 OMP가 서브에이전트에게 주는 모델 프리셋(`<omp-model-preset>`), superkit의 결정 절차(`<omp-decision-skills>`), OMP 도구와 커넥터 도구의 대응표, 스킬 목록입니다.
 - `--model`은 프리셋을 고를 OMP 모델 id입니다. superkit에는 Muse 전용 프리셋이 없습니다. 이 기기의 OMP 기본 모델을 쓰면 메인 세션과 같은 작업 방식이 됩니다. superkit에 그 모델의 프리셋이 없으면 빌드가 멈춥니다.
 - 스킬은 superkit의 `skills` 폴더를 먼저 읽고 `--skills` 폴더를 그 뒤에 읽습니다. 이름이 겹친 뒤쪽 스킬은 OMP처럼 `agents/refactor` 형태가 됩니다. `disable-model-invocation`이 켜진 스킬은 목록에서 빠지지만, 결정 절차처럼 경로로는 읽을 수 있습니다. 고른 폴더 밖으로 이어지는 링크로 들어온 스킬은 건너뜁니다. 그 스킬의 폴더를 `--skills`로 직접 지정하세요. superkit의 결정 절차를 읽지 못하면 빌드가 경고하고 `show`의 `decisions_missing`에 남깁니다.
 - `serve --omp-profile` 또는 `connect.py --omp-profile`로 켭니다. `receive`의 `instructions`는 프로필 전문과 이번 작업의 권한 안내가 됩니다. MCP `initialize` 안내와 도구 목록에는 `skill_read`가 들어갑니다. `GET /v1/capabilities`의 `omp_profile`에서 모델, 프리셋, SHA-256, 스킬 수를 봅니다.
@@ -276,7 +304,7 @@ python3 -B connect.py --host muse.example.com --omp-profile
 - SUPER 목표와 오케스트레이션 정책은 넣지 않습니다. OMP도 그 정책을 메인 세션에만 줍니다. Muse는 리드 세션이 맡긴 작업 하나를 하는 서브에이전트입니다.
 - OMP의 `task`, `todo`, `eval`, 브라우저, 웹 도구는 커넥터에 없습니다. 스킬이 그런 도구를 요구하면 Muse는 자체 기능을 쓰거나, 하지 못한 일을 보고에 적습니다. 프로필을 켜면 Muse의 자체 검색·읽기 기능 사용을 허용합니다. 로그인, 결제, 게시, 메시지 전송은 계속 금지합니다.
 
-insane-search처럼 인터넷에서 내용을 가져오는 스킬을 실제로 실행하게 하려면 명령의 네트워크를 엽니다.
+macOS에서만 다음 예시를 사용할 수 있습니다. insane-search처럼 인터넷에서 내용을 가져오는 스킬을 실제로 실행하게 하려면 명령의 네트워크를 엽니다.
 
 ```sh
 python3 -B server.py serve --public-host muse.example.com --omp-profile \
@@ -365,7 +393,24 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 
 ## CLI (`muse2cli.py`, 2cli)
 
-로컬 Muse2api 서버를 실행한 뒤 [muse2cli.py](docs/skills/muse-cli/SKILL.md)로 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. 같은 이름의 명령이 이미 설치돼 있다면 `python3 -B muse2cli.py`로 직접 실행하거나 `--bin-dir`로 다른 폴더를 선택하세요.
+로컬 Muse2api 서버를 실행한 뒤 새 터미널에서 [muse2cli.py](docs/skills/muse-cli/SKILL.md)로 질문하거나 파일과 표준 입력을 함께 보낼 수 있습니다. 설치 없이 상태를 보려면 Windows에서는 `python -B muse2cli.py status --json`, macOS와 Linux에서는 `python3 -B muse2cli.py status --json`을 실행하세요. 같은 이름의 명령이 있으면 `install-cli --bin-dir` 뒤에 다른 폴더를 지정하세요.
+
+**Windows PowerShell**
+
+`install-cli`는 `muse.cmd`를 만듭니다. 설치 결과의 `path`를 받아 실행하면 설치 폴더가 `PATH`에 없어도 됩니다.
+
+```powershell
+$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$launcher = (python -B muse2cli.py install-cli --json | ConvertFrom-Json).path
+& $launcher status --json
+& $launcher ask --json "설계를 요약해 줘"
+git diff | & $launcher ask -f README.md --json "변경 사항 리뷰"
+& $launcher repl
+```
+
+**macOS와 Linux**
+
+아래 예시는 설치 폴더 `~/.local/bin`이 `PATH`에 있을 때의 명령입니다. 없으면 `~/.local/bin/muse`처럼 경로를 지정하세요.
 
 ```sh
 python3 -B muse2cli.py install-cli --json    # ~/.local/bin/muse 실행 파일 설치

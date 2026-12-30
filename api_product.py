@@ -2,20 +2,17 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
-import fcntl
 import http.client
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
 import time
 
+import host_os
 from ledger import DEFAULT_ACCOUNT, MAX_ACCOUNTS, MODELS, VERSION, require, valid_account
 
 MODEL = MODELS[0]
@@ -132,13 +129,9 @@ def chromium_path(value=None):
         if not p.is_absolute() or not p.is_file() or not os.access(p, os.X_OK):
             raise SystemExit("Pass an absolute executable Chromium or Google Chrome path.")
         return str(p.resolve())
-    candidates = [shutil.which(n) for n in ("chromium", "chromium-browser", "google-chrome",
-                                          "google-chrome-stable")]
-    candidates += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                   "/Applications/Chromium.app/Contents/MacOS/Chromium"]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return str(Path(candidate).resolve())
+    found = host_os.find_chromium()
+    if found:
+        return str(Path(found).resolve())
     raise SystemExit("Chrome 또는 Chromium을 설치하세요. 다른 위치에 설치한 경우 --chromium으로 실행 파일을 지정하세요.")
 
 
@@ -195,13 +188,13 @@ def session_label(session):
 
 def aside_listing():
     """Aside Browser profiles of this computer as [(profile ID, label, connected)]. Empty without Aside."""
-    from browser_bridge import ASIDE_PROFILE, aside_command
-    command = aside_command()
+    from browser_bridge import ASIDE_PROFILE
+    command = host_os.find_aside()
     if not command:
         return []
     try:
         answer = subprocess.run([command, "host", "profiles", "--json"], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, encoding="utf-8", timeout=20)
         rows = json.loads(answer.stdout)["profiles"] if answer.returncode == 0 else []
         return [(row["profileId"], str(row.get("label") or row["profileId"][:8])[:60], row.get("connected") is True)
                 for row in rows if isinstance(row, dict) and isinstance(row.get("profileId"), str)
@@ -312,15 +305,12 @@ def choose_session(account, attached):
 
 def read_config(home):
     path = home / CONFIG_NAME
-    if not path.exists():
-        return {}
-    st = path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
-        raise SystemExit("The 2api settings must be a private regular file (0600).")
-    if st.st_size > 8192:
-        raise SystemExit("Invalid 2api settings size.")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(host_os.read_private(path, 8192)[0].decode("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
     except (OSError, ValueError):
         raise SystemExit("Cannot read 2api settings. Restore the original settings file.") from None
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("provider") != MODEL
@@ -359,16 +349,12 @@ def write_config(home, value):
         raise SystemExit("Invalid 2api settings size.")
     fd, filename = tempfile.mkstemp(prefix=".api-product-", dir=home)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
             out.write(encoded)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(filename, home / CONFIG_NAME)
-        directory = os.open(home, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        host_os.replace_file(filename, home / CONFIG_NAME)
+        host_os.sync_folder(home)
     finally:
         if os.path.exists(filename):
             os.unlink(filename)
@@ -388,11 +374,11 @@ def initialize(home):
 
 
 def node_requirement():
-    node = shutil.which("node")
+    node = host_os.which("node.exe" if os.name == "nt" else "node")
     if not node:
         raise SystemExit("Node.js 22 이상을 설치한 뒤 터미널을 다시 열어 주세요.")
     try:
-        version = subprocess.check_output([node, "--version"], text=True, timeout=5).strip()
+        version = subprocess.check_output([node, "--version"], encoding="utf-8", timeout=5).strip()
         major = int(version.removeprefix("v").split(".")[0])
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SystemExit("node --version으로 Node.js 설치 상태를 확인하세요.") from None
@@ -415,7 +401,7 @@ def connection_info(home, config):
         names = [name + (f" ({session_label(attached[name])})" if name in attached else "")
                  for name in (DEFAULT_ACCOUNT, *config.get("browser_accounts", {}))]
         print("등록 프로필  " + ", ".join(names))
-    print(f"계정 관리  python3 {ALIAS}.py manage --home {shlex.quote(str(home))}", flush=True)
+    print(f"계정 관리  {host_os.command(ALIAS + '.py', 'manage', '--home', str(home))}", flush=True)
 
 
 def nudge_star_once(first_setup):
@@ -516,7 +502,7 @@ def read_status(home):
     try:
         port, key = client.owner_config()
     except client.ClientError:
-        raise SystemExit(f"소유자 키를 읽을 수 없습니다. python3 {ALIAS}.py doctor --home {shlex.quote(str(home))}로 설정 폴더를 확인하세요.") from None
+        raise SystemExit(f"소유자 키를 읽을 수 없습니다. {host_os.command(ALIAS + '.py', 'doctor', '--home', str(home))}로 설정 폴더를 확인하세요.") from None
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         conn.request("GET", "/v1/readiness", headers={"Authorization": "Bearer " + key})
@@ -529,7 +515,7 @@ def read_status(home):
             raise SystemExit(f"포트 {port}에서 {PRODUCT}를 확인할 수 없습니다. 실행 중인 서버를 확인하세요.")
         return answer.status, body
     except (OSError, http.client.HTTPException, ValueError):
-        raise SystemExit(f"포트 {port}에 연결할 수 없습니다. python3 {ALIAS}.py start --home {shlex.quote(str(home))}로 서버를 실행하세요.") from None
+        raise SystemExit(f"포트 {port}에 연결할 수 없습니다. {host_os.command(ALIAS + '.py', 'start', '--home', str(home))}로 서버를 실행하세요.") from None
     finally:
         conn.close()
 
@@ -552,12 +538,12 @@ def select_ports(config):
     with socket.socket() as owner, socket.socket() as worker:
         for key, sock in (("port", owner), ("worker_port", worker)):
             # Match the HTTP listener so a just-closed connection does not force a port change.
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            host_os.exclusive_port(sock)
             port = config[key]
             try:
                 sock.bind(("127.0.0.1", port))
             except OSError as exc:
-                if exc.errno != errno.EADDRINUSE:
+                if exc.errno != errno.EADDRINUSE and not (os.name == "nt" and exc.errno == errno.EACCES):
                     raise SystemExit(f"포트 {port}을 열 수 없습니다. {exc.strerror}") from None
                 sock.bind(("127.0.0.1", 0))
                 free = sock.getsockname()[1]
@@ -642,7 +628,7 @@ def diagnose(home, config):
     if issues:
         for issue in issues:
             print("- " + issue)
-        print(f"시작  python3 {ALIAS}.py start --home {shlex.quote(str(home))}")
+        print(f"시작  {host_os.command(ALIAS + '.py', 'start', '--home', str(home))}")
         raise SystemExit(1)
     print("저장된 설정과 실행 환경을 확인했습니다. 실시간 연결은 status로 확인하세요.")
 
@@ -696,13 +682,16 @@ def run_server(argv):
 
 
 def main(argv=None):
+    host_os.utf8_streams()
     try:
         return run(argv)
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
     except (EOFError, KeyboardInterrupt):
         print("\n종료했습니다.")
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            raise SystemExit(f"포트가 사용 중입니다. python3 {ALIAS}.py start로 다른 포트를 선택하세요.") from None
+            raise SystemExit(f"포트가 사용 중입니다. {host_os.command(ALIAS + '.py', 'start')}로 다른 포트를 선택하세요.") from None
         raise SystemExit(f"{PRODUCT} 실행 실패. {exc.strerror or exc}") from None
 
 
@@ -751,8 +740,6 @@ def run(argv=None):
     if args.account is not None and (args.command not in ("start", "setup", "login", "account-remove")
                                      or not valid_account(args.account)):
         parser.error("Use --account with start, setup, login or account-remove and a valid lowercase account ID.")
-    if os.name != "posix":
-        parser.error("The current release supports macOS and Linux.")
     home = (args.home or Path(os.getenv(MODEL.upper() + "_HOME") or server.DEFAULT_HOME)).expanduser().absolute()
     os.environ[MODEL.upper() + "_HOME"] = str(home)
     current = read_config(home)
@@ -817,14 +804,10 @@ def run(argv=None):
             parser.error("manage는 대화형 터미널에서 실행하세요.")
         return manage_accounts(home, config)
     if guided:
-        if current and (home / "server.lock").is_file():
-            with (home / "server.lock").open("rb") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if args.account or args.backend or args.url or config["port"] != current.get("port", DEFAULT_PORT):
-                        parser.error("서버를 중지한 뒤 설정을 변경하세요.")
-                    return manage_accounts(home, config)
+        if current and (home / "server.lock").is_file() and host_os.locked(home / "server.lock"):
+            if args.account or args.backend or args.url or config["port"] != current.get("port", DEFAULT_PORT):
+                parser.error("서버를 중지한 뒤 설정을 변경하세요.")
+            return manage_accounts(home, config)
         selected = start_menu(current, config, args)
         if config["backend"] == "browser":
             if (selected is None and DEFAULT_ACCOUNT not in attached

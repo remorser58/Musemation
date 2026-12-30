@@ -6,8 +6,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 import api_product as api
+import host_support as support
 from ledger import Ledger, MODELS
 import server
 
@@ -43,7 +44,7 @@ class ProductSetupTests(unittest.TestCase):
 
     def command(self, *args):
         return subprocess.run([sys.executable, "-B", str(ENTRY), *args], cwd=ROOT, env=self.env,
-                              text=True, capture_output=True, timeout=10)
+                              encoding="utf-8", capture_output=True, timeout=10)
 
     def guided(self, args, answers):
         output = io.StringIO()
@@ -134,13 +135,13 @@ class ProductSetupTests(unittest.TestCase):
     def test_saved_aside_profiles_must_name_registered_accounts_one_profile_each(self):
         self.assertEqual(self.command("setup", "--aside-profile", self.PROFILE, *self.channel(1)).returncode, 0)
         path = self.home / api.CONFIG_NAME
-        good = json.loads(path.read_text())
+        good = json.loads(path.read_text(encoding="utf-8"))
         for chosen in ({"stranger": self.PROFILE}, {"default": "Default"}, {"default": 7}, [self.PROFILE]):
             with self.subTest(chosen=chosen):
-                path.write_text(json.dumps({**good, "aside_profiles": chosen}))
+                path.write_text(json.dumps({**good, "aside_profiles": chosen}), encoding="utf-8")
                 with self.assertRaises(SystemExit):
                     api.read_config(self.home)
-        path.write_text(json.dumps(good))
+        path.write_text(json.dumps(good), encoding="utf-8")
         self.assertEqual(api.read_config(self.home), good)
 
     def test_serve_names_the_session_kind_of_the_saved_pool(self):
@@ -169,7 +170,7 @@ class ProductSetupTests(unittest.TestCase):
         root = self.home.parent / "chrome"
         for profile in profiles:
             (root / profile).mkdir(parents=True, exist_ok=True)
-            (root / profile / "Preferences").write_text("{}")
+            (root / profile / "Preferences").write_text("{}", encoding="utf-8")
         return root
 
     def start_with_sessions(self, states, answers):
@@ -182,7 +183,7 @@ class ProductSetupTests(unittest.TestCase):
         signed = ({"code": "browser_channel_selected", "ready": False, "account_identity_verified": True,
                    "channel": "chan_11111111"} if duet else {"code": "ready", "ready": True})
         with mock.patch.object(api, "session_states", return_value=states) as looked, \
-                mock.patch.object(browser_bridge, "aside_command", return_value=sys.executable), \
+                mock.patch.object(api.host_os, "find_aside", return_value=sys.executable), \
                 mock.patch.object(browser_bridge, "chrome_tools",
                                   return_value={"command": sys.executable, "opener": sys.executable}), \
                 mock.patch.object(browser_bridge, "chrome_root",
@@ -286,33 +287,33 @@ class ProductSetupTests(unittest.TestCase):
     def test_saved_sessions_give_an_account_one_place_and_a_place_one_account(self):
         self.assertEqual(self.command("setup", "--chrome-profile", "Profile 7", *self.channel(1)).returncode, 0)
         path = self.home / api.CONFIG_NAME
-        good = json.loads(path.read_text())
+        good = json.loads(path.read_text(encoding="utf-8"))
         for extra in ({"chrome_profiles": {"stranger": "Profile 7"}}, {"chrome_profiles": {"default": "Profile 0"}},
                       {"chrome_profiles": {"default": 7}}, {"chrome_profiles": ["Profile 7"]},
                       {"aside_profiles": {"default": self.PROFILE}}):
             with self.subTest(extra=extra):
-                path.write_text(json.dumps({**good, **extra}))
+                path.write_text(json.dumps({**good, **extra}), encoding="utf-8")
                 with self.assertRaises(SystemExit):
                     api.read_config(self.home)
-        path.write_text(json.dumps(good))
+        path.write_text(json.dumps(good), encoding="utf-8")
         self.assertEqual(api.session_profiles(api.read_config(self.home)), {"default": ("chrome", "Profile 7")})
 
     def test_chrome_listing_reads_the_profiles_and_whether_each_takes_scripts(self):
         import browser_bridge
         root = self.chrome_root("Default", "Profile 2", "Profile 10", "System Profile")
-        (root / "Profile 2" / "Preferences").write_text(json.dumps({"browser": {"allow_javascript_apple_events": True}}))
-        (root / "Profile 10" / "Preferences").write_text("not json")
+        (root / "Profile 2" / "Preferences").write_text(json.dumps({"browser": {"allow_javascript_apple_events": True}}), encoding="utf-8")
+        (root / "Profile 10" / "Preferences").write_text("not json", encoding="utf-8")
         state = {"profile": {"info_cache": {"Profile 10": {"name": "Ten"}, "Default": {"name": "Person 1"},
                                              "Profile 2": {}, "System Profile": {"name": "System"}, "Profile 3": "junk"}}}
-        (root / "Local State").write_text(json.dumps(state))
+        (root / "Local State").write_text(json.dumps(state), encoding="utf-8")
         tools = {"command": sys.executable, "opener": sys.executable}
         with mock.patch.object(browser_bridge, "chrome_root", return_value=root):
             with mock.patch.object(browser_bridge, "chrome_tools", return_value=tools):
                 self.assertEqual(api.chrome_listing(), [("Default", "Person 1", False), ("Profile 2", "Profile 2", True),
                                                         ("Profile 10", "Ten", False)])
-                (root / "Local State").write_text("not json")
+                (root / "Local State").write_text("not json", encoding="utf-8")
                 self.assertEqual(api.chrome_listing(), [])
-            (root / "Local State").write_text(json.dumps(state))
+            (root / "Local State").write_text(json.dumps(state), encoding="utf-8")
             # Elsewhere than on a Mac there is no way to reach Chrome, so nothing is offered.
             with mock.patch.object(browser_bridge, "chrome_tools", return_value=None):
                 self.assertEqual(api.chrome_listing(), [])
@@ -387,17 +388,19 @@ class ProductSetupTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "the Aside stand-in runs on Node")
     def test_aside_listing_reads_the_cli_and_survives_its_absence_or_nonsense(self):
-        import browser_bridge
         tool = self.home.parent / "aside"
         shutil.copyfile(ROOT / "tests" / "fake_aside.cjs", tool)
         tool.chmod(0o700)
         tool.with_name("aside.json").write_text(json.dumps({"profiles": [
             {"profileId": self.PROFILE, "label": "personal", "connected": True},
             {"profileId": self.OTHER, "connected": False},
-            {"profileId": "Default", "label": "not an Aside ID", "connected": True}, "junk"]}))
+            {"profileId": "Default", "label": "not an Aside ID", "connected": True}, "junk"]}), encoding="utf-8")
+        if os.name == "nt":
+            tool = tool.with_suffix(".cmd")
+            tool.write_text('@node.exe "%~dp0aside" %*\n', encoding="ascii")
         for command, expected in ((str(tool), [(self.PROFILE, "personal", True), (self.OTHER, self.OTHER[:8], False)]),
                                   (None, []), (sys.executable, [])):
-            with self.subTest(command=command), mock.patch.object(browser_bridge, "aside_command", return_value=command):
+            with self.subTest(command=command), mock.patch.object(api.host_os, "find_aside", return_value=command):
                 self.assertEqual(api.aside_listing(), expected)
 
     def test_changing_how_an_account_signs_in_waits_for_its_queued_work(self):
@@ -538,7 +541,7 @@ class ProductSetupTests(unittest.TestCase):
         self.assertEqual(first, {p.name: p.read_bytes() for p in self.home.glob("*.key")})
         config = api.read_config(self.home)
         self.assertEqual((config["port"], config["worker_port"], config["chat_wait"]), (port, worker, 7))
-        self.assertEqual(stat.S_IMODE((self.home / api.CONFIG_NAME).stat().st_mode), 0o600)
+        support.assert_private(self, self.home / api.CONFIG_NAME)
         db = Ledger(self.home / "jobs.sqlite3")
         if hasattr(db, "billing"):
             self.assertEqual(db.billing(), "blocked")
@@ -566,14 +569,14 @@ class ProductSetupTests(unittest.TestCase):
         self.assertEqual(owner.read_bytes(), backup)
 
     def test_unsafe_or_foreign_settings_are_refused(self):
-        self.home.mkdir(mode=0o700)
+        api.host_os.private_directory(self.home)
         config = {"schema": 1, "provider": MODEL, "backend": "connector"}
         api.write_config(self.home, config)
         path = self.home / api.CONFIG_NAME
-        path.chmod(0o644)
+        support.expose(path)
         with self.assertRaises(SystemExit):
             api.read_config(self.home)
-        path.chmod(0o600)
+        support.close_off(path)
         api.write_config(self.home, {**config, "provider": "another_provider"})
         with self.assertRaises(SystemExit):
             api.read_config(self.home)
@@ -684,13 +687,13 @@ class ProductSetupTests(unittest.TestCase):
             return runner
 
         with mock.patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()), \
-                mock.patch.object(server.signal, "signal"), mock.patch.object(server.signal, "pause", exercise), \
+                mock.patch.object(api.host_os, "on_stop"), mock.patch.object(api.host_os, "wait_for_stop", exercise), \
                 mock.patch.object(server, "time", wraps=time) as clock, \
                 mock.patch.object(BrowserRunner, "start", register), \
                 mock.patch.object(BrowserBridge, "status", return_value={"ready":True, "code":"ready"}), \
                 mock.patch.object(BrowserBridge, "ask", return_value=("completed", "done")) as ask:
             os.environ.pop(MODEL.upper() + "_OWNER_KEY", None)
-            # Duet waits in signal.pause. Muse sleeps between checks for device work.
+            # Muse checks its optional device between waits.
             clock.sleep.side_effect = lambda seconds: exercise()
             api.main(["serve"])
         self.assertEqual(ask.call_count, 2)
@@ -733,9 +736,10 @@ class ProductSetupTests(unittest.TestCase):
         port, worker = ports()
         init = self.command("setup", "--backend", "connector", "--port", str(port), "--worker-port", str(worker))
         self.assertEqual(init.returncode, 0, init.stderr)
-        key = (self.home / "owner.key").read_text().strip()
+        key = (self.home / "owner.key").read_text(encoding="utf-8").strip()
         process = subprocess.Popen([sys.executable, "-B", str(ENTRY), "serve"], cwd=ROOT, env=self.env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         try:
             deadline = time.monotonic() + 5
             while True:
@@ -759,7 +763,7 @@ class ProductSetupTests(unittest.TestCase):
             self.assertFalse(state["provider_live_verified"])
             self.assertNotIn(key, status.stdout + status.stderr)
         finally:
-            process.terminate()
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertNotIn("Traceback", stderr)
@@ -775,7 +779,7 @@ class ProductSetupTests(unittest.TestCase):
         for values in commands:
             with self.subTest(values=values):
                 result = subprocess.run([sys.executable, "-B", str(ROOT / "server.py"), *values],
-                                        cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=5)
+                                        cwd=ROOT, env=self.env, encoding="utf-8", capture_output=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Traceback", result.stderr)
 
@@ -794,4 +798,3 @@ class ProductSetupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
