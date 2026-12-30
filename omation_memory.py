@@ -56,11 +56,12 @@ class ConversationMemory:
             for uid, model, cwd, question, output, session, account in rows:
                 item = dict(bot=self.bot or model, id=uid, user=question, assistant=output,
                             session=session or account or 'default', cwd=cwd)
-                wire = json.dumps(item, ensure_ascii=False).encode('utf-8')
                 for key in self.owner.path.parent.glob('*.key'):
                     secret = host_os.read_private(key, 4096)[0].strip()
                     if len(secret) >= 24:
-                        wire = wire.replace(secret, b'[REDACTED]')
+                        text = secret.decode('utf-8', 'surrogateescape')
+                        item = {field: value.replace(text, '[REDACTED]') for field, value in item.items()}
+                wire = json.dumps(item, ensure_ascii=False).encode('utf-8')
                 subprocess.run(self.writer, input=wire, timeout=10, check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 with self.owner.tx() as db:

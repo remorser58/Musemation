@@ -124,15 +124,14 @@ def route(handler, data, *, failure, error_body):
 
 
 def chromium_path(value=None):
-    if value:
-        p = Path(value).expanduser()
-        if not p.is_absolute() or not p.is_file() or not os.access(p, os.X_OK):
-            raise SystemExit("Pass an absolute executable Chromium or Google Chrome path.")
-        return str(p.resolve())
-    found = host_os.find_chromium()
-    if found:
-        return str(Path(found).resolve())
-    raise SystemExit("Chrome 또는 Chromium을 설치하세요. 다른 위치에 설치한 경우 --chromium으로 실행 파일을 지정하세요.")
+    from browser_bridge import is_chromium_executable
+    value = value or host_os.find_chromium()
+    if not value:
+        raise SystemExit("Chrome 또는 Chromium을 설치하세요. 다른 위치에 설치한 경우 --chromium으로 실행 파일을 지정하세요.")
+    path = Path(value).expanduser()
+    if not path.is_absolute() or not is_chromium_executable(path):
+        raise SystemExit("Pass an absolute executable Chromium or Google Chrome path.")
+    return str(path.resolve())
 
 
 def browser_urls(primary, named):

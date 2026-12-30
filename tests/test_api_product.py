@@ -688,13 +688,10 @@ class ProductSetupTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()), \
                 mock.patch.object(api.host_os, "on_stop"), mock.patch.object(api.host_os, "wait_for_stop", exercise), \
-                mock.patch.object(server, "time", wraps=time) as clock, \
                 mock.patch.object(BrowserRunner, "start", register), \
                 mock.patch.object(BrowserBridge, "status", return_value={"ready":True, "code":"ready"}), \
                 mock.patch.object(BrowserBridge, "ask", return_value=("completed", "done")) as ask:
             os.environ.pop(MODEL.upper() + "_OWNER_KEY", None)
-            # Muse checks its optional device between waits.
-            clock.sleep.side_effect = lambda seconds: exercise()
             api.main(["serve"])
         self.assertEqual(ask.call_count, 2)
         self.assertTrue(all(worker.stop.is_set() for worker in runners.values()))

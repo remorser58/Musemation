@@ -399,6 +399,8 @@ OpenAI Python SDK는 504 `still_running`을 받으면 스스로 다시 보내 �
 
 `install-cli`는 `muse.cmd`를 만듭니다. 설치 결과의 `path`를 받아 실행하면 설치 폴더가 `PATH`에 없어도 됩니다.
 
+Windows의 `.cmd` 명령에 `%TEMP%` 같은 문구를 인수로 넘기면 `cmd.exe`가 실제 환경 변수 값으로 바꿀 수 있습니다. 문구를 그대로 보내려면 저장소 폴더에서 PowerShell로 `python -B muse2cli.py ask '%TEMP%의 의미는?'`을 실행하세요. 여러 줄이나 특수문자가 섞인 질문은 UTF-8 표준 입력으로 `python -B muse2cli.py ask -`에 전달하세요.
+
 ```powershell
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $launcher = (python -B muse2cli.py install-cli --json | ConvertFrom-Json).path

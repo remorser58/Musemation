@@ -883,10 +883,8 @@ test('a script whose answer never comes costs one helper, not the session or its
   t.after(() => driver.close());
   await driver.start();
   chrome.set({ page: musePage, hang: true });
-  driver.pipe.patience = 200;
   // The script may have run, so it is not sent again. Its page counts as changed.
   await assert.rejects(driver.page.evaluate(museSnapshot), { code: 'browser_page_changed' });
-  driver.pipe.patience = 5000;
   const after = await driver.status();
   assert.deepEqual([after.code, after.restart_required, chrome.windows().length], ['ready', false, 1]);
   await driver.close();

@@ -512,8 +512,8 @@ def private_directory(path):
         raise
     try:
         if not _private(_at(folder)):
-            raise NotPrivate(f"Other accounts of this computer can open {path}. Choose another folder, or run: "
-                             f'icacls "{path}" /inheritance:r /grant:r "*{_user()}:(OI)(CI)F"')
+            raise NotPrivate(f"Other accounts can open {path}. Choose a private folder or check inherited "
+                             "and explicit permissions on the folder's Security tab.")
     finally:
         os.close(folder)
 
@@ -533,8 +533,8 @@ def plain(path):
 
 def _require_private(path, handle, info):
     if not _mode.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _private(handle):
-        raise NotPrivate(f"{path} must be a regular file with no other name that only your account can open. "
-                         f'To close it to other accounts, run: icacls "{path}" /inheritance:r /grant:r "*{_user()}:F"')
+        raise NotPrivate(f"{path} must be a private regular file with no hard links. "
+                         "Check inherited and explicit permissions on the file's Security tab.")
     return info
 
 

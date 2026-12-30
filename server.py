@@ -714,14 +714,15 @@ def run(args, home):
             print(f"OMP profile {info['preset']} {info['sha256'][:12]}, {info['skills']} skills", flush=True)
         print(f"Owner 127.0.0.1:{owner.server_port}    Connector 127.0.0.1:{connector.server_port}",
               flush=True)
+        if not args.muse_gadget:
+            return host_os.wait_for_stop()
         while True:
-            if args.muse_gadget:
-                try:
-                    device_once(db, args.muse_gadget)
-                except Problem as exc:
-                    if exc.code not in ("stale_or_wrong_ticket", "dispatch_paused"):
-                        raise
-            time.sleep(.5 if args.muse_gadget else 5)
+            try:
+                device_once(db, args.muse_gadget)
+            except Problem as exc:
+                if exc.code not in ("stale_or_wrong_ticket", "dispatch_paused"):
+                    raise
+            time.sleep(.5)
 
 
 def profile_command(args, home):

@@ -56,7 +56,7 @@ class BrowserBridgeTests(unittest.TestCase):
             support.assert_private(self, folder)
         marker = first.profile / "bridge-profile.json"
         support.assert_private(self, marker)
-        self.assertEqual(json.loads(marker.read_text())["provider"], "musemation")
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["provider"], "musemation")
         second = self.bridge()
         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
             second._prepare()
@@ -93,7 +93,7 @@ class BrowserBridgeTests(unittest.TestCase):
         tool = Path(folder.name).resolve() / "aside"
         shutil.copyfile(Path(__file__).with_name("fake_aside.cjs"), tool)
         tool.chmod(0o700)
-        tool.with_name("aside.json").write_text(json.dumps(script))
+        tool.with_name("aside.json").write_text(json.dumps(script), encoding="utf-8")
         return tool
 
     def attached(self, tool):
@@ -156,9 +156,9 @@ class BrowserBridgeTests(unittest.TestCase):
         for name in ("osascript", "open"):
             shutil.copyfile(Path(__file__).with_name("fake_osascript.cjs"), root / name)
             (root / name).chmod(0o700)
-        (root / "chrome.json").write_text(json.dumps(script))
+        (root / "chrome.json").write_text(json.dumps(script), encoding="utf-8")
         (root / "profiles" / "Profile 7").mkdir(parents=True)
-        (root / "profiles" / "Profile 7" / "Preferences").write_text("{}")
+        (root / "profiles" / "Profile 7" / "Preferences").write_text("{}", encoding="utf-8")
         return root
 
     def chrome_attached(self, root, profile="Profile 7", **kwargs):
@@ -205,7 +205,7 @@ class BrowserBridgeTests(unittest.TestCase):
         self.assertEqual((sorted(steps[:2]), steps[2:]),
                          (["open", "session"], ["replace", "commit", "front", "activate", "close", "exit"]))
         self.assertIn("--profile-directory=Profile 7", next(row for row in asked if row["op"] == "open")["args"])
-        self.assertEqual(json.loads((root / "chrome.windows").read_text()), [])
+        self.assertEqual(json.loads((root / "chrome.windows").read_text(encoding="utf-8")), [])
         self.assertFalse(bridge.profile_path.exists())
         support.assert_private(self, bridge.receipts)
 
@@ -216,16 +216,16 @@ class BrowserBridgeTests(unittest.TestCase):
                 "museSnapshot": {"href": None, "generating": False, "approval": False}}
         root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
         theirs = {"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}
-        (root / "chrome.windows").write_text(json.dumps([theirs]))
+        (root / "chrome.windows").write_text(json.dumps([theirs]), encoding="utf-8")
         bridge = self.chrome_attached(root)
-        order = lambda: [row["id"] for row in json.loads((root / "chrome.windows").read_text())]
+        order = lambda: [row["id"] for row in json.loads((root / "chrome.windows").read_text(encoding="utf-8"))]
         state = bridge.status()
         self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("browser_window_hidden", False, False))
         self.assertEqual(order()[0], "77")
         state = bridge.sight()
         self.assertEqual((state["code"], state["ready"]), ("ready", True))
         self.assertEqual(order()[1], "77")
-        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+        self.assertEqual((root / "chrome.front").read_text(encoding="utf-8"), "com.apple.Terminal")
         # No turn followed, and the next look puts the window back under its owner's.
         self.assertEqual(bridge.status()["code"], "browser_window_hidden")
         self.assertEqual(order()[0], "77")
@@ -238,7 +238,7 @@ class BrowserBridgeTests(unittest.TestCase):
                 "museSnapshot": {"href": None, "generating": False, "approval": False}}
         root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
         theirs = [{"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}]
-        (root / "chrome.windows").write_text(json.dumps(theirs))
+        (root / "chrome.windows").write_text(json.dumps(theirs), encoding="utf-8")
         tools = {"command": executable(root / "osascript"), "opener": executable(root / "open")}
         with patch("browser_bridge.chrome_tools", return_value=tools), \
                 patch("browser_bridge.chrome_root", return_value=root / "profiles"), \
@@ -246,21 +246,21 @@ class BrowserBridgeTests(unittest.TestCase):
             states = api_product.session_states([("chrome", "Profile 7")])
         self.assertEqual(states, {("chrome", "Profile 7"): "ready"})
         # The look is over: its window is closed and the terminal never left the front.
-        self.assertEqual(json.loads((root / "chrome.windows").read_text()), theirs)
-        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+        self.assertEqual(json.loads((root / "chrome.windows").read_text(encoding="utf-8")), theirs)
+        self.assertEqual((root / "chrome.front").read_text(encoding="utf-8"), "com.apple.Terminal")
 
     @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_attached_chrome_profile_that_takes_no_scripts_names_the_cause_and_stays_open(self):
         root = self.chrome(scripting=False)
         state = self.chrome_attached(root).status()
         self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("chrome_scripting_off", False, False))
-        self.assertEqual(len(json.loads((root / "chrome.windows").read_text())), 1)
+        self.assertEqual(len(json.loads((root / "chrome.windows").read_text(encoding="utf-8"))), 1)
 
     def test_existing_unmarked_profile_is_not_adopted(self):
         bridge = self.bridge()
         host_os.private_directory(bridge.profile_path.parent)
         host_os.private_directory(bridge.profile_path)
-        (bridge.profile_path / "existing-browser-data").write_text("fixture")
+        (bridge.profile_path / "existing-browser-data").write_text("fixture", encoding="utf-8")
         with self.assertRaisesRegex(BrowserError, "browser_profile_refused"):
             bridge._prepare()
 
@@ -333,12 +333,12 @@ class BrowserBridgeTests(unittest.TestCase):
         bridge = self.bridge()
         bridge._prepare()
         receipt = bridge.receipts / "fixture.json"
-        receipt.write_text('{"phase":"click_started"}')
+        receipt.write_text('{"phase":"click_started"}', encoding="utf-8")
         bridge.close()
         with patch.object(bridge, "_start_locked") as start, patch.object(bridge, "_rpc", return_value={"ready": True}):
             self.assertTrue(bridge.restart()["ready"])
             start.assert_called_once()
-        self.assertEqual(json.loads(receipt.read_text())["phase"], "click_started")
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["phase"], "click_started")
         bridge.close(_expected=object())
         self.assertFalse(bridge._closed)
 
