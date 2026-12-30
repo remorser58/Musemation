@@ -782,6 +782,7 @@ function fakeChrome(t, script, open = []) {
   const noted = () => text('chrome.log').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   return { folder, command: executable(path.join(folder, 'osascript')), opener: executable(path.join(folder, 'open')), set,
     asked: () => noted().filter(row => !['session', 'exit', 'look'].includes(row.op)),
+    exited: () => noted().at(-1)?.op === 'exit',
     // The tabs whose address Chrome was asked for.
     looked: () => [...new Set(noted().filter(row => row.op === 'look').map(row => row.tab))],
     front: () => text('chrome.front'),
@@ -1100,7 +1101,8 @@ test('the Chrome window goes with the session, even when the driver is killed ou
   assert.equal(chrome.windows().length, 1);
   assert.equal((await ask({ id: 2, op: 'status' })).result.code, 'ready');
   const gone = new Promise(resolve => driver.once('exit', resolve));
-  const closed = written(chrome.folder, () => chrome.windows().length === 0);
+  // The detached helper records its exit after updating the window list.
+  const closed = written(chrome.folder, () => chrome.exited() && chrome.windows().length === 0);
   driver.kill('SIGKILL');
   await gone;
   assert.equal(await closed, true);

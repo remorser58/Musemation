@@ -124,7 +124,9 @@ def project_root(path):
         return None
     path = os.path.normpath(path)
     names = path.split("/")
-    if (path in ("/", "/tmp", "/home", "/Users", os.path.expanduser("~"))
+    home = Path.home()
+    if (path in ("/", "/tmp", "/home", "/Users")
+            or any(base.is_relative_to(path) for base in (home, home.resolve()))
             or names[1] in {"dev", "sys", "proc", "etc", "run"} or any(name.startswith(".") for name in names)):
         return None
     return path

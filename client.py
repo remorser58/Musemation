@@ -347,7 +347,7 @@ def main(argv=None):
         return 0
     try:
         if command == "submit" and args["prompt"] == "-":
-            args["prompt"] = sys.stdin.buffer.read(MAX_PROMPT + 1).decode("utf-8")
+            args["prompt"] = sys.stdin.buffer.read(MAX_PROMPT + 4).decode("utf-8-sig")
         if command in ("account-pause", "account-resume"):
             result = account_control(args["account"], command.removeprefix("account-"))
         elif command == "status":

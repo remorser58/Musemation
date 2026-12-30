@@ -69,6 +69,7 @@ _kernel = _library("kernel32", {
     "SetFileInformationByHandle": (_BOOL, _HANDLE, ctypes.c_int, _POINTER, _DWORD),
     "SetInformationJobObject": (_BOOL, _HANDLE, ctypes.c_int, _POINTER, _DWORD),
     "TerminateProcess": (_BOOL, _HANDLE, wintypes.UINT),
+    "WaitForMultipleObjects": (_DWORD, _DWORD, ctypes.POINTER(_HANDLE), _BOOL, _DWORD),
     "WaitForSingleObject": (_DWORD, _HANDLE, _DWORD),
 }, use_last_error=True)
 _security = _library("advapi32", {
@@ -386,18 +387,20 @@ def usable_name(name):
 
 
 def _folders(*variables):
-    return [os.path.normcase(os.path.normpath(os.environ[name])) for name in variables if os.environ.get(name)]
+    return [os.path.normcase(os.path.realpath(os.environ[name])) for name in variables if os.environ.get(name)]
 
 
 def project_root(path):
     """An absolute path in its normal form, or None for a hidden, system or home folder."""
     if not re.match(r"[A-Za-z]:[\\/]", path) or "\0" in path or ".." in re.split(r"[\\/]", path):
         return None
-    path = os.path.normpath(path)
+    path = _plain_path(os.path.normpath(path))
+    if path is None:
+        return None
     if any(not name or name.startswith(".") for name in path[3:].split("\\")):
         return None  # also the top of a drive
     folded = os.path.normcase(path)
-    home = os.path.normcase(os.path.expanduser("~"))
+    home = os.path.normcase(os.path.realpath(os.path.expanduser("~")))
     if (home + "\\").startswith(folded + "\\"):
         return None  # the home folder, or one that holds it
     system = _folders("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData")
@@ -515,12 +518,17 @@ def private_directory(path):
         os.close(folder)
 
 
-def plain(path):
-    """Whether no link lies on the way to an absolute path. A short 8.3 name or another case is no link."""
+def _plain_path(path):
+    """The full spelling of an existing path, only if expanding short names resolves it without links."""
     text = ctypes.create_unicode_buffer(32768)
-    if not _kernel.GetLongPathNameW(_extended(path), text, len(text)):
-        return False
-    return os.path.normcase(text.value) == os.path.normcase(_extended(os.path.realpath(path)))
+    if not 0 < _kernel.GetLongPathNameW(_extended(path), text, len(text)) < len(text):
+        return None
+    resolved = os.path.realpath(path)
+    return resolved if os.path.normcase(text.value) == os.path.normcase(_extended(resolved)) else None
+
+
+def plain(path):
+    return _plain_path(path) is not None
 
 
 def _require_private(path, handle, info):
@@ -719,10 +727,16 @@ class Tree(subprocess.Popen):
             limits = _Limits(flags=0x2000 | 0x800)
             _check(_kernel.SetInformationJobObject(self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
             os.set_handle_inheritable(self._job, True)
-            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [self._job]})
-            super().__init__([sys.executable, os.path.abspath(__file__), "--supervise", str(self._job), lock.path,
-                              *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             cwd=cwd, env=env, startupinfo=startup, **OWN_SESSION)
+            # Inherit a handle to this process, not its PID, which Windows may reuse.
+            owner = _check(_kernel.OpenProcess(_WAIT, True, os.getpid()))
+            try:
+                startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [self._job, owner]})
+                super().__init__([sys.executable, os.path.abspath(__file__), "--supervise", str(self._job),
+                                  str(owner), lock.path, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, cwd=cwd, env=env, startupinfo=startup, **OWN_SESSION)
+            finally:
+                _kernel.CloseHandle(owner)
+                os.set_handle_inheritable(self._job, False)
         except BaseException:
             _kernel.CloseHandle(self._job)
             self._job = None
@@ -749,12 +763,23 @@ class Tree(subprocess.Popen):
         self._job = None
 
 
-def _supervise(job, lock, argv):
-    """Join the job, run the helper, and end what it leaves behind before letting go of the lock."""
+def _supervise(job, owner, lock, argv):
+    """Hold the profile lock until all helpers have ended, even if the driver ignores EOF."""
     with Lock(lock, part=1):
         _check(_kernel.AssignProcessToJobObject(job, _kernel.GetCurrentProcess()))
-        subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=subprocess.DEVNULL).wait()
-        _end(job, keep=os.getpid())
+        driver = subprocess.Popen(argv, stdin=sys.stdin, stdout=sys.stdout, stderr=subprocess.DEVNULL)
+        try:
+            child = _check(_kernel.OpenProcess(_WAIT, False, driver.pid))
+            try:
+                handles = (_HANDLE * 2)(owner, child)
+                if _kernel.WaitForMultipleObjects(len(handles), handles, False, 0xffffffff) == 0xffffffff:
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _kernel.CloseHandle(child)
+        finally:
+            _kernel.CloseHandle(owner)
+            _end(job, keep=os.getpid())
+            driver.wait()
     return 0
 
 
@@ -919,10 +944,16 @@ def _python():
 
 
 def command(*arguments):
-    """The text of a command that runs a Python file of this program, ready to paste into a shell."""
-    program = _python()
-    words = [word if re.fullmatch(r"[\w.:\\/=@+-]+", word) else f'"{word}"' for word in (program, *arguments)]
-    return ("& " if words[0].startswith('"') else "") + " ".join(words)  # PowerShell calls a quoted path with &
+    """Use quoting shared by cmd and PowerShell where possible, PowerShell literals otherwise."""
+    def quote(word):
+        if re.fullmatch(r"[\w.:\\/=@+-]+", word):
+            return word
+        if any(ch in word for ch in '$`“”„‟') or re.search(r"%[^%]+%", word):
+            return "'" + re.sub(r"['‘’‚‛]", r"\g<0>\g<0>", word) + "'"
+        return f'"{word}"'
+
+    words = [quote(word) for word in (_python(), *arguments)]
+    return ("& " if words[0].startswith(('"', "'")) else "") + " ".join(words)
 
 
 def launcher(name, python, script):
@@ -943,6 +974,6 @@ def launcher(name, python, script):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--supervise"]:
-    raise SystemExit(_supervise(int(sys.argv[2]), sys.argv[3], sys.argv[4:]))
+    raise SystemExit(_supervise(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5:]))
 if __name__ == "__main__" and sys.argv[1:2] == ["--detach"]:
     raise SystemExit(_detach(sys.argv[2:]))

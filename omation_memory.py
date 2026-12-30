@@ -58,7 +58,7 @@ class ConversationMemory:
                             session=session or account or 'default', cwd=cwd)
                 wire = json.dumps(item, ensure_ascii=False).encode('utf-8')
                 for key in self.owner.path.parent.glob('*.key'):
-                    secret = host_os.read_private(key, 512)[0].strip()
+                    secret = host_os.read_private(key, 4096)[0].strip()
                     if len(secret) >= 24:
                         wire = wire.replace(secret, b'[REDACTED]')
                 subprocess.run(self.writer, input=wire, timeout=10, check=True,

@@ -245,6 +245,7 @@ def _walk(base, parts, device=None, passed=None):
             fd = child
             if device is not None or passed is not None:
                 info = os.fstat(fd)
+                _require(_visible(info), "path_denied")
                 _require(device is None or info.st_dev == device, "mount_denied")
                 if passed is not None:
                     passed.append(_identity(info))
@@ -267,8 +268,13 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
+def _visible(info):
+    # Windows can hide an ordinary name. Dot-prefixed names are excluded by _component.
+    return not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN
+
+
 def _check_entry(info, device):
-    _require(stat.S_ISREG(info.st_mode) and info.st_dev == device and info.st_nlink == 1
+    _require(stat.S_ISREG(info.st_mode) and _visible(info) and info.st_dev == device and info.st_nlink == 1
              and not info.st_mode & (stat.S_ISUID | stat.S_ISGID), "unsafe_file")
 
 
@@ -278,7 +284,7 @@ def _check_file(info, device):
 
 
 def _stamp(info):
-    return (_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return (_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns, _visible(info))
 
 
 def _lines(content):
@@ -435,6 +441,7 @@ def _delete(directory, name, args, device):
     with host_os.folder_lock(directory):
         info = host_os.stat(name, dir_fd=directory, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
+            _require(_visible(info), "path_denied")
             _require("expected_sha256" not in args)
             _require(info.st_dev == device, "mount_denied")
             try:
@@ -475,7 +482,7 @@ def _served(directory, device, prefix, seen=None):
                 info = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
                     _parts(path, directory=True)
-                    _require(info.st_dev == device)
+                    _require(_visible(info) and info.st_dev == device)
                 else:
                     _parts(path)
                     _check_file(info, device)
@@ -540,6 +547,7 @@ def _scan(directory, parts, device, query):
                     try:
                         info = entry.stat(follow_symlinks=False)
                         if stat.S_ISDIR(info.st_mode) and info.st_dev == device:
+                            _require(_visible(info), "path_denied")
                             _parts(path, directory=True)
                             if searching:
                                 pending.append(branch + [name])
@@ -779,7 +787,9 @@ class Workspace:
         self.allow_write, self.allow_exec, self.sockets, self.network = allow_write, allow_exec, sockets, network
         try:
             with _root(self.root) as directory:
-                self._anchor = _identity(os.fstat(directory))
+                info = os.fstat(directory)
+                _require(_visible(info), "invalid_workspace_root")
+                self._anchor = _identity(info)
         except (OSError, UnicodeError):
             raise ValueError("invalid_workspace_root") from None
         self._scratch = None
@@ -832,7 +842,8 @@ class Workspace:
     def _base(self):
         try:
             with _SCOPE, _root(self.root) as base:
-                _require(_identity(os.fstat(base)) == self._anchor, "workspace_changed")
+                info = os.fstat(base)
+                _require(_visible(info) and _identity(info) == self._anchor, "workspace_changed")
                 yield base, self._anchor[0]
         except UnicodeError:
             raise ValueError("invalid_utf8") from None
