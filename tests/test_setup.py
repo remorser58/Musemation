@@ -8,7 +8,9 @@ import tempfile
 import time
 import unittest
 
+import host_os
 import config
+import host_support as support
 import server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +26,7 @@ def free_ports():
 class SetupTests(unittest.TestCase):
     def test_generated_configs(self):
         spec = config.connector("connector.example.com")
-        self.assertEqual(json.loads((ROOT/"connector.openapi.json").read_text()),spec)
+        self.assertEqual(json.loads((ROOT/"connector.openapi.json").read_text(encoding="utf-8")),spec)
         self.assertEqual(set(spec["paths"]),{"/work/reserve","/work/receive","/work/report"})
         self.assertNotIn("/v1/",json.dumps(spec))
         self.assertEqual(spec["components"]["securitySchemes"]["worker_key"]["scheme"],"bearer")
@@ -52,18 +54,18 @@ class SetupTests(unittest.TestCase):
                     with server.instance(home):
                         pass
             key = home/"owner.key"
-            key.chmod(0o644)
+            support.expose(key)
             with self.assertRaises(SystemExit):
                 server.keys(home)
-            key.chmod(0o600)
-            key.write_text(auth["musemation"])
+            support.close_off(key)
+            key.write_text(auth["musemation"], encoding="utf-8")
             with self.assertRaises(SystemExit):
                 server.keys(home)
 
     def test_foreground_server_with_real_cli_and_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             port,worker = free_ports()
-            env = {"MUSEMATION_HOME":tmp,"MUSEMATION_PORT":str(port),"LC_ALL":"C.UTF-8"}
+            env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "MUSEMATION_HOME":tmp,"MUSEMATION_PORT":str(port),"LC_ALL":"C.UTF-8"}
             cmd = [sys.executable,"-B",str(ROOT/"server.py")]
             cli = [sys.executable,"-B",str(ROOT/"client.py")]
             subprocess.check_output(cmd+["init"],env=env)

@@ -8,16 +8,15 @@ import os
 from pathlib import Path
 import re
 import secrets
-import signal
 import socket
 from socketserver import TCPServer
-import stat
 import sys
 import threading
 import time
 
 import chat
 import api_product
+import host_os
 import responses_api
 import gadget
 from ledger import (ACCOUNT_NAME, ACTIVE_JOBS, DEFAULT_ACCOUNT, FAILURE_SECONDS, FINAL, MAX_ACCOUNTS, MAX_RUNS,
@@ -154,15 +153,14 @@ def failure(job):
 
 
 def private(home):
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = home.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise SystemExit("Use an owner-only directory with permissions 0700.")
+    try:
+        host_os.private_directory(home)
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def create_key(path):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as stream:
+    with os.fdopen(host_os.create_private(path), "w", encoding="ascii") as stream:
         stream.write(secrets.token_urlsafe(32) + "\n")
 
 
@@ -183,13 +181,9 @@ def keys(home, create=False):
         if create and name in KEYS and not os.path.lexists(path):
             create_key(path)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, encoding="ascii") as stream:
-                st = os.fstat(fd)
-                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
-                        or st.st_nlink != 1 or st.st_size > 256):
-                    raise SystemExit("Each key must be a private regular file with permissions 0600.")
-                key = stream.read(257).strip()
+            key = host_os.read_private(path, 256)[0].decode("ascii").strip()
+        except host_os.NotPrivate as exc:
+            raise SystemExit(f"Each key must be a private file. {exc}") from None
         except FileNotFoundError:
             raise SystemExit("Missing key. Run server.py init for first use, or restore the key.") from None
         except (OSError, UnicodeError):
@@ -224,12 +218,13 @@ def account_key(home, account, remove=False):
 
 @contextmanager
 def instance(home):
-    import fcntl
-    with (home / "server.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("A server already owns this directory.") from None
+    try:
+        lock = host_os.Lock(home / "server.lock")
+    except BlockingIOError:
+        raise SystemExit("A server already owns this directory.") from None
+    except host_os.NotPrivate as exc:
+        raise SystemExit(str(exc)) from None
+    with lock:
         yield
 
 
@@ -274,6 +269,7 @@ def connection_status(store):
 
 
 class Endpoint(ThreadingHTTPServer):
+    allow_reuse_address = False
     request_queue_size = 32
     daemon_threads = True
     keepalive = 15  # seconds between comment lines on a held stream
@@ -292,6 +288,7 @@ class Endpoint(ThreadingHTTPServer):
     def server_bind(self):
         # Both listeners use numeric loopback. Binding must not wait for a
         # reverse DNS lookup; Host authentication is checked separately.
+        host_os.exclusive_port(self.socket)
         TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
@@ -717,14 +714,15 @@ def run(args, home):
             print(f"OMP profile {info['preset']} {info['sha256'][:12]}, {info['skills']} skills", flush=True)
         print(f"Owner 127.0.0.1:{owner.server_port}    Connector 127.0.0.1:{connector.server_port}",
               flush=True)
+        if not args.muse_gadget:
+            return host_os.wait_for_stop()
         while True:
-            if args.muse_gadget:
-                try:
-                    device_once(db, args.muse_gadget)
-                except Problem as exc:
-                    if exc.code not in ("stale_or_wrong_ticket", "dispatch_paused"):
-                        raise
-            time.sleep(.5 if args.muse_gadget else 5)
+            try:
+                device_once(db, args.muse_gadget)
+            except Problem as exc:
+                if exc.code not in ("stale_or_wrong_ticket", "dispatch_paused"):
+                    raise
+            time.sleep(.5)
 
 
 def profile_command(args, home):
@@ -755,8 +753,7 @@ def profile_command(args, home):
 
 def main():
     os.umask(0o077)
-    if os.name != "posix":
-        raise SystemExit("Requires macOS or Linux.")
+    host_os.utf8_streams()
     parser = argparse.ArgumentParser()
     cmds = parser.add_subparsers(dest="command", required=True)
     cmds.add_parser("init", help="Create two local keys and the job ledger once.")
@@ -780,8 +777,8 @@ def main():
                        help="Every browser account uses an already signed-in Aside or Chrome profile; use the 2api CLI.")
     serve.add_argument("--require-idle", action="store_true",
                        help="Refuse startup if the ledger has unfinished jobs.")
-    serve.add_argument("--port", type=int, default=int(os.getenv("MUSEMATION_PORT","8089")))
-    serve.add_argument("--worker-port", type=int, default=8090)
+    serve.add_argument("--port", type=int, default=os.getenv("MUSEMATION_PORT"))
+    serve.add_argument("--worker-port", type=int, default=os.getenv("MUSEMATION_WORKER_PORT"))
     serve.add_argument("--workspace", help="Absolute project directory for explicitly scoped jobs.")
     serve.add_argument("--allow-write", action="store_true", help="Permit worker jobs requesting write access.")
     serve.add_argument("--allow-exec", action="store_true",
@@ -809,16 +806,14 @@ def main():
     serve.add_argument("--muse-cap", type=int, help="Optional local dispatch count per rolling five hours.")
     serve.add_argument("--muse-gadget", help="Absolute path to a paired Linux musegadget executable.")
     args = parser.parse_args()
-    home = Path(os.getenv("MUSEMATION_HOME") or DEFAULT_HOME).expanduser()
-    private(home)
+    home = Path(os.getenv("MUSEMATION_HOME") or DEFAULT_HOME).expanduser().absolute()
+    if args.command == "serve" and (args.port is None or args.worker_port is None):
+        api_product.listener_ports(args, api_product.read_config(home))
     if args.command == "init":
-        with instance(home):
-            path = home / "jobs.sqlite3"
-            first = not path.exists() and not any(home.glob("*.key"))
-            Ledger(path, create=first)
-            keys(home, True)
+        api_product.initialize(home)
         print("Private keys and job ledger ready in", home)
         return
+    private(home)
     if args.command in ("account-add", "account-remove"):
         remove = args.command == "account-remove"
         path = account_key(home, args.account, remove)
@@ -845,7 +840,7 @@ def main():
         root = Path(args.workspace)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             parser.error("Choose an existing absolute project directory without a symlink.")
-        if os.path.realpath(root) != os.path.normpath(root):
+        if not host_os.plain(os.path.normpath(root)):
             parser.error("Pass the resolved path without symlinked folders: " + os.path.realpath(root))
         forbidden = (home.resolve(), Path(__file__).resolve().parent)
         if any(root.resolve() == p or root.resolve() in p.parents or p in root.resolve().parents
@@ -865,9 +860,8 @@ def main():
         parser.error("Expected a paired absolute Linux CLI path.")
     def stop(*_):
         raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop)
     # Closing the terminal stops the server the same way, so a running command ends first.
-    signal.signal(signal.SIGHUP, stop)
+    host_os.on_stop(stop)
     try:
         run(args, home)
     except KeyboardInterrupt:

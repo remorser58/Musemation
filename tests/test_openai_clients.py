@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 import json
+import os
+import signal
 from pathlib import Path
 import socket
 import sqlite3
@@ -14,6 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import host_os
 import chat
 import ledger
 from ledger import Ledger
@@ -492,10 +495,11 @@ class ServedFlag(unittest.TestCase):
             first.bind(("127.0.0.1", 0))
             second.bind(("127.0.0.1", 0))
             ports = [str(first.getsockname()[1]), str(second.getsockname()[1])]
-        env = {"HOME":str(home), "MUSEMATION_HOME":str(home), "LC_ALL":"C.UTF-8"}
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME":str(home), "MUSEMATION_HOME":str(home), "LC_ALL":"C.UTF-8"}
         proc = subprocess.Popen([sys.executable, "-B", str(ROOT / "server.py"), "serve", "--keyless-chat",
                                  "--port", ports[0], "--worker-port", ports[1]],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         try:
             self.assertIn(ports[0].encode(), proc.stdout.readline())
             conn = http.client.HTTPConnection("127.0.0.1", int(ports[0]), timeout=10)
@@ -506,11 +510,12 @@ class ServedFlag(unittest.TestCase):
             response = conn.getresponse()
             self.assertEqual(response.status, 200)
             self.assertEqual(response.fp.readline(), b": waiting\n")
-            proc.terminate()
+            proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
             last = response.read().decode().strip().split("\n")[-1]
             self.assertEqual(json.loads(last[6:])["error"]["code"], "still_running")
         finally:
-            proc.terminate()
+            if proc.poll() is None and sys.exc_info()[0] is not None:
+                proc.terminate()
             _, err = proc.communicate(timeout=10)
             proc.stdout.close()
             proc.stderr.close()

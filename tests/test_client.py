@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import client
+import host_support as support
 
 
 TOKEN = "offline-fake-owner-credential-for-testing-1234"
@@ -140,9 +141,9 @@ class OwnerClientTests(unittest.TestCase):
             self.assertEqual(cli("quota")[0], 1)
             path = Path(tmp) / "owner.key"
             path.write_text(TOKEN + "\n", encoding="ascii")
-            path.chmod(0o644)
+            support.expose(path)
             self.assertEqual(cli("quota")[0], 1)
-            path.chmod(0o600)
+            support.close_off(path)
             self.assertEqual(client.owner_config(), (8089, TOKEN))
             os.environ["MUSEMATION_OWNER_KEY"] = TOKEN + "_override"
             self.assertEqual(client.owner_config()[1], TOKEN + "_override")

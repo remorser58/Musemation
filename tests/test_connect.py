@@ -2,7 +2,8 @@
 import json
 from pathlib import Path
 import socket
-import stat
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,8 @@ import time
 import unittest
 
 import connect
+import host_os
+import host_support as support
 import server
 
 
@@ -25,7 +28,8 @@ class ConnectionTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name).resolve()
         self.state = self.folder / "local state"
-        self.env = {"HOME":str(self.folder), ENV+"_HOME":str(self.state), "LC_ALL":"C.UTF-8"}
+        self.env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME":str(self.folder),
+                    "USERPROFILE":str(self.folder), ENV+"_HOME":str(self.state), "LC_ALL":"C.UTF-8"}
 
     def launch(self, *args, success=True):
         r = subprocess.run(CMD + list(args), cwd=self.folder, stdin=subprocess.DEVNULL,
@@ -47,12 +51,12 @@ class ConnectionTests(unittest.TestCase):
         omp = self.state / "omp.json"
         spec = self.state / "connector.openapi.json"
         for f in (omp, spec):
-            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
-        meta = json.loads(omp.read_text())["mcpServers"][MODEL]
+            support.assert_private(self, f)
+        meta = json.loads(omp.read_text(encoding="utf-8"))["mcpServers"][MODEL]
         self.assertEqual(meta["env"], {ENV+"_HOME":str(self.state), ENV+"_PORT":"23456"})
-        self.assertEqual(json.loads(spec.read_text())["servers"], [{"url":"https://jobs.example.org"}])
+        self.assertEqual(json.loads(spec.read_text(encoding="utf-8"))["servers"], [{"url":"https://jobs.example.org"}])
         for secret in (*stored.values(), self.env[ENV+"_OWNER_KEY"]):
-            self.assertNotIn(secret, out + omp.read_text() + spec.read_text())
+            self.assertNotIn(secret, out + omp.read_text(encoding="utf-8") + spec.read_text(encoding="utf-8"))
         self.assertEqual(list(self.folder.iterdir()), [self.state])
 
     def test_preserve_host_until_an_explicit_change(self):
@@ -79,7 +83,7 @@ class ConnectionTests(unittest.TestCase):
                 content["mcpServers"][MODEL]["env"]["OTHER"] = "local-only"
             else:
                 content["info"]["description"] = "local-only"
-            path.write_text(json.dumps(content))
+            path.write_text(json.dumps(content), encoding="utf-8")
             before = [f.read_bytes() for f in (omp, spec)]
             out = self.launch("--prepare", "--host", "second.example.org", "--port", "4023", success=False)
             self.assertIn(path.name, out)
@@ -90,9 +94,9 @@ class ConnectionTests(unittest.TestCase):
     def test_invalid_saved_spec_blocks_prepare_without_host(self):
         self.launch("--prepare")
         spec = self.state / "connector.openapi.json"
-        spec.write_text('{"servers":[]}')
+        spec.write_text('{"servers":[]}', encoding="utf-8")
         self.launch("--prepare", success=False)
-        self.assertEqual(spec.read_text(), '{"servers":[]}')
+        self.assertEqual(spec.read_text(encoding="utf-8"), '{"servers":[]}')
 
     def test_check_and_invalid_arguments_do_not_initialize(self):
         for cmd in (["--check"], ["--open", "--prepare"], ["--host", "x..y"],
@@ -104,13 +108,13 @@ class ConnectionTests(unittest.TestCase):
     def test_partial_state_and_symlink_refused(self):
         self.launch("--prepare")
         target = self.folder / "external"
-        target.write_text("preserve")
+        target.write_text("preserve", encoding="utf-8")
         file = self.state / "omp.json"
         original = file.read_bytes()
         file.unlink()
         file.symlink_to(target)
         self.launch("--prepare", success=False)
-        self.assertEqual(target.read_text(), "preserve")
+        self.assertEqual(target.read_text(encoding="utf-8"), "preserve")
         file.unlink()
         file.write_bytes(original)
         file.chmod(0o600)
@@ -136,7 +140,8 @@ class ConnectionTests(unittest.TestCase):
             port, worker = left.getsockname()[1], right.getsockname()[1]
         self.env.update({ENV+"_PORT":str(port), ENV+"_WORKER_PORT":str(worker)})
         p = subprocess.Popen(CMD, cwd=self.folder, env=self.env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         try:
             for _ in range(200):
                 if p.poll() is not None:
@@ -147,14 +152,18 @@ class ConnectionTests(unittest.TestCase):
                 except OSError:
                     time.sleep(.02)
             self.assertIsNone(p.poll())
-            before = {f.name:f.read_bytes() for f in self.state.iterdir()}
+            def snapshot():
+                # Windows locks byte zero beyond the end of an empty lock file. Don't read past EOF.
+                return {f.name: f.read_bytes() if f.stat().st_size else b"" for f in self.state.iterdir()}
+
+            before = snapshot()
             out = self.launch("--check")
-            self.assertEqual(before, {f.name:f.read_bytes() for f in self.state.iterdir()})
+            self.assertEqual(before, snapshot())
             self.assertIn("로컬 API 응답 확인 (connector)", out)
             self.assertEqual(out.count("기록 없음"), 2)
         finally:
             if p.poll() is None:
-                p.terminate()
+                p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
             stdout, stderr = p.communicate(timeout=6)
         self.assertEqual(p.returncode, 0, stderr)
         self.assertIn(f"127.0.0.1:{worker}".encode(), stdout)
@@ -170,7 +179,7 @@ class ConnectionTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"),"Linux gadget only")
     def test_prepare_never_invokes_device(self):
         binary = self.folder / "musegadget"
-        binary.write_text("#!/bin/sh\ntouch invoked\n")
+        binary.write_text("#!/bin/sh\ntouch invoked\n", encoding="utf-8", newline="\n")
         binary.chmod(0o700)
         out = self.launch("--prepare", "--muse-gadget", str(binary))
         self.assertIn("페어링", out)

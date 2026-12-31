@@ -7,25 +7,61 @@ of Aside Browser or, on macOS, of Google Chrome: the driver then opens one tab t
 Browser UI contracts are in browser_driver.mjs; the durable job ledger remains
 the caller's authority. Both projects ship exactly the same bridge and driver.
 """
-import fcntl
 import json
 import os
 from pathlib import Path
 import queue
 import re
-import select
-import shutil
-import signal
-import stat
-import subprocess
 import sys
 import threading
 import time
 from urllib.parse import urlsplit
 
-from ledger import DEFAULT_ACCOUNT, valid_account
+import host_os
 
 MAX_FRAME = 1024 * 1024
+
+
+def _driver_state(operation, name, limit=None):
+    """Windows Node has no ACL or no-follow file API. Use the same checked handles as the bridge."""
+    path = Path(name)
+    folder = path if operation == "directory" else path.parent
+    if not host_os.plain(folder):
+        raise host_os.NotPrivate("Use an existing directory without links.")
+    host_os.private_directory(folder)
+    if operation == "read":
+        try:
+            data, _ = host_os.read_private(path, int(limit))
+        except FileNotFoundError:
+            data = b"null"
+        sys.stdout.buffer.write(data)
+    elif operation == "save":
+        from secrets import token_hex
+        temp = path.with_name(path.name + "." + token_hex(16) + ".tmp")
+        data = sys.stdin.buffer.read(MAX_FRAME + 1)
+        if len(data) > MAX_FRAME:
+            raise ValueError("Browser state too large")
+        fd = host_os.create_private(temp)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            host_os.replace_file(temp, path)
+            host_os.sync_folder(folder)
+        finally:
+            temp.unlink(missing_ok=True)
+    elif operation != "directory":
+        raise ValueError("Unknown browser state operation")
+
+
+# A state operation never needs the ledger or its workspace and memory modules.
+if __name__ == "__main__" and sys.argv[1:2] == ["--driver-state"]:
+    _driver_state(*sys.argv[2:])
+    raise SystemExit
+
+from ledger import DEFAULT_ACCOUNT, valid_account
+
 MAX_ENVELOPE = 48 * 1024
 PROVIDERS = {"duet": "duetomation", "duetomation": "duetomation",
              "muse": "musemation", "musemation": "musemation"}
@@ -41,20 +77,23 @@ class BrowserError(Exception):
         super().__init__(code)
 
 
+def chromium_executable(path):
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    if os.name == "nt":
+        path = path.resolve()
+        if path.suffix.lower() != ".exe":
+            return None
+    return path
+
+
 def private_directory(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-            or info.st_mode & 0o077 or path.resolve() != path):
+    try:
+        host_os.private_directory(path)
+    except host_os.NotPrivate:
+        raise BrowserError("browser_directory_refused") from None
+    if not host_os.plain(path):
         raise BrowserError("browser_directory_refused")
-
-
-def aside_command():
-    """The Aside CLI of this computer, or None: `aside` on PATH, else ~/.local/bin/aside."""
-    for candidate in (shutil.which("aside"), str(Path.home() / ".local" / "bin" / "aside")):
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return str(Path(candidate).absolute())
-    return None
 
 
 def chrome_root():
@@ -66,7 +105,7 @@ def chrome_tools():
     """The system tools that reach Google Chrome on a Mac, or None elsewhere."""
     if sys.platform != "darwin":
         return None
-    tools = {name: shutil.which(tool) for name, tool in (("command", "osascript"), ("opener", "open"))}
+    tools = {name: host_os.which(tool) for name, tool in (("command", "osascript"), ("opener", "open"))}
     return {name: str(Path(found).absolute()) for name, found in tools.items()} if all(tools.values()) else None
 
 
@@ -116,16 +155,17 @@ class BrowserBridge:
         # The signed-in place this bridge sends through, as (kind, profile), or None for its own window.
         self.attached = ("aside", aside) if aside is not None else ("chrome", chrome) if chrome is not None else None
         if self.attached is None:
-            self.chromium = str(Path(chromium or "").expanduser().absolute())
-            if not chromium or not Path(self.chromium).is_file() or not os.access(self.chromium, os.X_OK):
+            path = chromium_executable(Path(chromium or "").expanduser().absolute())
+            if path is None:
                 raise BrowserError("chromium_missing")
+            self.chromium = str(path)
         elif aside is not None and chrome is not None:
             raise BrowserError("browser_session_refused")
         elif aside is not None:
             if not isinstance(aside, str) or not ASIDE_PROFILE.fullmatch(aside):
                 raise BrowserError("aside_profile_refused")
             self.chromium = None
-            self.command = aside_command()
+            self.command = host_os.find_aside()
             if not self.command:
                 raise BrowserError("aside_missing")
         else:
@@ -166,17 +206,14 @@ class BrowserBridge:
         self.receipts = area / (self.provider + "-receipts")
         private_directory(self.receipts)
         lock_path = area / (self.provider + ".lock")
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        lock = os.fdopen(fd, "a+")
-        info = os.fstat(lock.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_nlink != 1):
-            lock.close()
-            raise BrowserError("browser_profile_refused")
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Refuse an exposed profile lock before Lock can tighten a legacy file's mode.
+            if lock_path.exists():
+                host_os.check_private(lock_path)
+            lock = host_os.Lock(lock_path)
+        except host_os.NotPrivate:
+            raise BrowserError("browser_profile_refused") from None
         except BlockingIOError:
-            lock.close()
             raise BrowserError("browser_profile_busy") from None
         if self.attached is not None:
             self._lockfile = lock
@@ -189,19 +226,14 @@ class BrowserBridge:
                 # already held so two first launches cannot race its creation.
                 if any(self.profile.iterdir()):
                     raise BrowserError("browser_profile_refused")
-                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "w") as out:
+                with os.fdopen(host_os.create_private(marker), "w", encoding="utf-8") as out:
                     json.dump(expected, out)
                     out.flush()
                     os.fsync(out.fileno())
-            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "r") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 256
-                        or json.load(stream) != expected):
-                    raise BrowserError("browser_profile_refused")
-        except (OSError, ValueError, BrowserError):
+            data, _ = host_os.read_private(marker, 256)
+            if json.loads(data) != expected:
+                raise BrowserError("browser_profile_refused")
+        except (OSError, ValueError, host_os.NotPrivate, BrowserError):
             lock.close()
             raise BrowserError("browser_profile_refused") from None
         self._lockfile = lock
@@ -230,8 +262,8 @@ class BrowserBridge:
                 for key, value in waiting:
                     self._pending.pop(key, None)
                     value.put({"error": "browser_driver_disconnected"})
-            # Invalid framing is terminal, just like an EOF. The supervisor
-            # remains the group leader until all browser descendants are gone.
+            # Invalid framing is terminal, just like EOF. The tree keeps the profile locked
+            # until all browser descendants are gone.
             self.close(_expected=process)
 
     def _start(self):
@@ -247,7 +279,7 @@ class BrowserBridge:
             if self._process is not None:
                 # Reconnect is explicit: close this bridge and construct another.
                 raise BrowserError("browser_driver_disconnected")
-            node = shutil.which("node")
+            node = host_os.which("node.exe" if os.name == "nt" else "node")
             if not node:
                 raise BrowserError("node_missing")
             try:
@@ -257,15 +289,13 @@ class BrowserBridge:
             allowed = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY",
                        "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY",
                        "ASIDE_CLI_INSTALL_DIR", "ASIDE_CLI_AUTH_PATH", "ASIDE_PRODUCT_VARIANT")
-            env = {name: os.environ[name] for name in allowed if name in os.environ}
+            env = host_os.environment(allowed)
+            env["TWOAPI_PYTHON"] = sys.executable
+            if self.aside is not None:
+                env["TWOAPI_DETACH"] = json.dumps(host_os.DETACH)
             try:
-                self._process = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).absolute()), "--browser-supervise",
-                     node, str(Path(__file__).with_name("browser_driver.mjs"))],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    cwd=self.home, env=env, start_new_session=True,
-                    pass_fds=(self._lockfile.fileno(),))
-                os.set_blocking(self._process.stdin.fileno(), False)
+                driver = Path(__file__).with_name("browser_driver.mjs").absolute()
+                self._process = host_os.Tree([node, str(driver)], self._lockfile, cwd=self.home, env=env)
             except OSError:
                 self._lockfile.close()
                 self._lockfile = None
@@ -308,22 +338,14 @@ class BrowserBridge:
                     self.close()
                     raise BrowserError("browser_request_interrupted")
             try:
-                sent = 0
-                while sent < len(packet):
-                    if interrupted():
-                        self.close()
-                        raise BrowserError("browser_request_interrupted")
-                    writable = select.select([], [process.stdin.fileno()], [], .1)[1]
-                    if writable:
-                        try:
-                            sent += os.write(process.stdin.fileno(), packet[sent:])
-                        except BlockingIOError:
-                            pass
+                if interrupted() or not host_os.write_pipe(process.stdin, packet, interrupted):
+                    self.close()
+                    raise BrowserError("browser_request_interrupted")
             finally:
                 self._write.release()
             while True:
                 if interrupted():
-                    # Killing the process group stops our page interaction. It cannot
+                    # Stopping the tree ends our page interaction. It cannot
                     # undo a remote click; the caller must keep the job uncertain.
                     self.close()
                     raise BrowserError("browser_request_interrupted")
@@ -426,31 +448,15 @@ class BrowserBridge:
             process, lock = self._process, self._lockfile
             self._lockfile = None
         if process is not None:
-            if process.poll() is None and self.attached is not None and process.stdin:
-                # The owner's browser keeps a tab nobody closed. At the end of its input the
-                # driver closes its tab and leaves, before the group is stopped.
-                held = self._write.acquire(timeout=1)
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
-                finally:
-                    if held:
-                        self._write.release()
-                try:
-                    process.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    process.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait(timeout=2)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+            # Give an attached driver time to close its tab. Closing a pipe during a
+            # blocked Windows write can hang, so let the tree know who owns the pipe.
+            attached = self.attached is not None
+            idle = self._write.acquire(timeout=1 if attached else 0)
+            try:
+                process.stop(polite=attached, idle=idle)
+            finally:
+                if idle:
+                    self._write.release()
             for stream in (process.stdin, process.stdout):
                 if stream:
                     try:
@@ -489,34 +495,3 @@ class BrowserBridge:
 
     def __exit__(self, *_):
         self.close()
-
-
-def _supervise(node, driver):
-    """Keep the process-group ID and inherited profile lock alive during cleanup.
-
-    The Node child and Chromium share this owned session. Even if Node crashes,
-    the group leader survives long enough to terminate every descendant before
-    releasing its inherited flock. No signal is sent to a reaped/reused PID.
-    """
-    if os.getsid(0) != os.getpid() or os.getpgrp() != os.getpid():
-        return 2
-    stopping = threading.Event()
-    for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(name, lambda *_: stopping.set())
-    try:
-        process = subprocess.Popen([node, driver], stdin=None, stdout=None, stderr=subprocess.DEVNULL)
-        while process.poll() is None and not stopping.wait(.05):
-            pass
-    finally:
-        # Ignore our own TERM while gracefully stopping Node/Chromium. A final
-        # group KILL includes this still-live leader, so its ID cannot be reused
-        # between identifying the group and signalling it.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        os.killpg(os.getpid(), signal.SIGTERM)
-        time.sleep(.2)
-        os.killpg(os.getpid(), signal.SIGKILL)
-    return 0
-
-
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--browser-supervise":
-    raise SystemExit(_supervise(sys.argv[2], sys.argv[3]))

@@ -5,13 +5,14 @@ import http.client
 import json
 import os
 from pathlib import Path
-import stat
+import host_support as support
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import host_os
 from ledger import DEFAULT_ACCOUNT, LEASE, MAX_ACCOUNTS, MODELS, WINDOW, Ledger, Problem, digest
 import server
 from test_api import APIHarness
@@ -129,6 +130,9 @@ class AccountLedgerTests(unittest.TestCase):
         previous = {"__name__":"prior_release_ledger"}
         exec(compile(read.stdout, "prior_release_ledger.py", "exec"), previous)
         legacy_path = self.home / "legacy"
+        if os.name == "nt":
+            # The old schema and transactions are unchanged. Its POSIX file check needs the native ACL equivalent.
+            previous["Ledger"]._check = Ledger._check
         old = previous["Ledger"](legacy_path, create=True, clock=lambda:self.now)
         if MODEL == "duetomation":
             old.set_plan_consent(True)
@@ -477,7 +481,7 @@ class AccountAPITests(APIHarness):
     def test_project_writers_serialize_and_ticketed_files_belong_to_the_worker(self):
         project = self.home / "project"
         project.mkdir()
-        (project / "note.txt").write_text("before")
+        (project / "note.txt").write_text("before", encoding="utf-8", newline="\n")
         self.db.workspace = Workspace(str(project), allow_write=True)
         self.addCleanup(self.db.workspace.close)
         self.submit_to("red", "write-red", "write")
@@ -492,13 +496,13 @@ class AccountAPITests(APIHarness):
         self.call("/v1/accounts/red/pause", {})
         self.assertEqual(self.worker("workspace_edit", change, "account.red", status=409)["error"]["code"],
                          "workspace_paused")
-        self.assertEqual((project / "note.txt").read_text(), "before")
+        self.assertEqual((project / "note.txt").read_text(encoding="utf-8"), "before")
         self.call("/v1/accounts/red/resume", {})
         self.worker("workspace_edit", change, "account.red")
         self.worker("report", {**red, "outcome":"completed", "output":"done"}, "account.red")
         blue = self.proof("blue")
         self.worker("receive", blue, "account.blue")
-        self.assertEqual((project / "note.txt").read_text(), "after")
+        self.assertEqual((project / "note.txt").read_text(encoding="utf-8"), "after")
 
     @unittest.skipUnless(confinement(), "requires macOS command confinement")
     def test_switching_exec_accounts_discards_private_home_and_temp_but_preserves_project(self):
@@ -539,7 +543,7 @@ class CommandScratchTests(unittest.TestCase):
         self.inner.mkdir(mode=0o700)
         self.outside = self.home / "owner-temp"
         self.outside.mkdir(mode=0o700)
-        (self.project / "notes.txt").write_text("project text\n")
+        (self.project / "notes.txt").write_text("project text\n", encoding="utf-8", newline="\n")
 
     def check_private_scratch(self, host_tmp):
         env = {"TMPDIR":str(host_tmp), "TEMP":str(self.outside), "TMP":str(self.outside)}
@@ -549,9 +553,9 @@ class CommandScratchTests(unittest.TestCase):
             self.addCleanup(workspace.close)
             scratch = Path(workspace._scratch_folder())
             self.assertTrue(scratch.parent.samefile(self.outside))
-            self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
-            (scratch / "home" / "notes.txt").write_text("account draft\n")
-            (scratch / "tmp" / "draft.txt").write_text("account draft\n")
+            support.assert_private(self, scratch)
+            (scratch / "home" / "notes.txt").write_text("account draft\n", encoding="utf-8", newline="\n")
+            (scratch / "tmp" / "draft.txt").write_text("account draft\n", encoding="utf-8", newline="\n")
             reader = Workspace(str(self.project))
             self.assertEqual([row["path"] for row in reader.call("workspace_list", {})["entries"]],
                              ["notes.txt", "temp"])
@@ -588,7 +592,7 @@ class AccountKeyTests(unittest.TestCase):
     def test_local_provisioning_is_private_idempotent_and_fences_missing_busy_account(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
-            env = {MODEL.upper() + "_HOME":folder, "LC_ALL":"C.UTF-8"}
+            env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), MODEL.upper() + "_HOME":folder, "LC_ALL":"C.UTF-8"}
             def cli(*args):
                 return subprocess.run([sys.executable, "-B", str(ROOT / "server.py"), *args],
                                       env=env, capture_output=True, timeout=5)
@@ -596,7 +600,7 @@ class AccountKeyTests(unittest.TestCase):
             first = cli("account-add", "team")
             self.assertEqual(first.returncode, 0, first.stderr)
             path = home / "account.team.key"
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            support.assert_private(self, path)
             token = path.read_bytes()
             again = cli("account-add", "team")
             self.assertEqual(path.read_bytes(), token)
@@ -625,7 +629,7 @@ class AccountKeyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             server.create_key(home / "account.survivor.key")
-            env = {MODEL.upper() + "_HOME":tmp}
+            env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), MODEL.upper() + "_HOME":tmp}
             result = subprocess.run([sys.executable, "-B", str(ROOT / "server.py"), "init"], env=env,
                                     capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
@@ -641,7 +645,7 @@ class AccountKeyTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 server.keys(home)
             name.unlink()
-            name.write_text(seed[MODEL])
+            name.write_text(seed[MODEL], encoding="utf-8", newline="\n")
             name.chmod(0o600)
             with self.assertRaisesRegex(SystemExit, "repeated key"):
                 server.keys(home)

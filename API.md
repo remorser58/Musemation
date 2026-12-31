@@ -1,10 +1,10 @@
 # Muse2api API
 
-Muse2api is the optional text API mode of Musemation. Start `python3 muse2api.py serve`; the original `server.py serve` keeps its original routes and model IDs. The owner API listens only on loopback and requires the private owner bearer key.
+Muse2api is the optional text API mode of Musemation. After [setup](OPERATIONS.md), run `python muse2api.py serve` on Windows or `python3 muse2api.py serve` on macOS and Linux. The original `server.py serve` keeps its original routes and model IDs. The owner API listens only on loopback and requires the private owner bearer key.
 
 ## Client connection
 
-Use base URL `http://127.0.0.1:8089/v1` and model `muse2api`. The original `musemation` model ID remains accepted. Responses identify the canonical `musemation` model; aliases never change the provider.
+With the default port, use base URL `http://127.0.0.1:8089/v1` and model `muse2api`. The original `musemation` model ID remains accepted. Responses identify the canonical `musemation` model; aliases never change the provider.
 
 ```python
 from pathlib import Path
@@ -35,7 +35,7 @@ response = client.responses.retrieve(response.id)
 # response = client.responses.cancel(response.id)
 ```
 
-The OpenAI Python package is a **client dependency only**. The server uses the Python standard library, Node.js built-ins and an installed browser. Neither this package nor a provider developer API key is used to replace the selected provider.
+The OpenAI Python package is a **client dependency only**. The gateway uses the Python 3.10+ standard library. Browser mode also uses Node.js 22+ and an installed browser. Connector mode works without a local browser driver. Neither mode uses a provider developer API key.
 
 ## Endpoints and input
 
@@ -79,7 +79,7 @@ The optional `X-Muse-Transport` header must match the currently advertised trans
 
 `provider_live_verified` becomes true only after a completed reply has been recorded during this process run, with `reply_seen_at`. Browser startup, a login page or a successful local fixture is not external provider proof.
 
-Browser mode runs one worker per registered account, including `default`. Each has its own signed-in profile, lock and receipts. The binding covers the provider and the entire set of account names, profile identities and URLs. A different pool cannot consume a job from the original pool. Browser mode rejects workspace grants. Connector mode keeps its existing scoped workspace behavior. An account attached to an already signed-in Aside profile has that profile's ID as its identity, so choosing another profile makes a different pool. `api_product.browser_session` in `GET /v1/capabilities` is `existing_profile` when any account of the pool is attached and `dedicated_profile` otherwise.
+Browser mode runs one worker per registered account, including `default`. Each has its own signed-in profile, lock and receipts. The binding covers the provider and the entire set of account names, profile identities and URLs. A different pool cannot consume a job from the original pool. Browser mode rejects workspace grants. Connector file tools require an explicit workspace and a per-job grant on Windows, macOS and Linux. Confined command execution requires macOS with a working sandbox. The paired gadget backend is Linux-only and rejects workspace grants. An account attached to an already signed-in Aside profile has that profile's ID as its identity, so choosing another profile makes a different pool. `api_product.browser_session` in `GET /v1/capabilities` is `existing_profile` when any account of the pool is attached and `dedicated_profile` otherwise.
 
 Omit the account for the first available worker, or pin a Chat Completions or Responses request with `extra_headers={"X-Worker-Account": "team-a"}` in the OpenAI SDK. For `POST /v1/jobs` use the `account` field. A pin participates in request identity. Changing it with the same explicit key returns HTTP 409. A worker that accepts a job owns its outcome, including a failed or uncertain delivery. A different account never retries that job.
 

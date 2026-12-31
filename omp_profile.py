@@ -10,13 +10,13 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import tempfile
 import time
 import unicodedata
 
+import host_os
 import workspace
 
 FILE = "omp-profile.json"
@@ -69,7 +69,7 @@ DECISIONS = "Before a decision that a trigger names, read that procedure with sk
 # Run by bun inside the superkit, so the superkit's own code renders its preset for the named model.
 _RENDER = r"""
 const root = process.cwd();
-const { renderPreset } = await import(root + "/src/request/presets.ts");
+const { renderPreset } = await import(Bun.pathToFileURL(root + "/src/request/presets.ts").href);
 const preset = renderPreset({ id: process.env.OMP_PROFILE_MODEL },
   { surface: "app", toolNames: JSON.parse(process.env.OMP_PROFILE_TOOLS), subagent: true });
 const STRING = String.raw`("(?:[^"\\]|\\.)*")`;
@@ -105,9 +105,9 @@ def _identity(info):
 
 def _directory(path):
     """A descriptor for a resolved absolute folder, opened without following any link on the way."""
-    start = os.open("/", workspace._DIR)
+    start, parts = host_os.top(path)
     try:
-        with workspace._walk(start, [part for part in path.split("/") if part]) as fd:
+        with workspace._walk(start, parts) as fd:
             return os.dup(fd)
     finally:
         os.close(start)
@@ -115,7 +115,7 @@ def _directory(path):
 
 def _read_at(fd, name, limit):
     """A regular file of at most limit bytes in the folder fd, never through a link."""
-    file = os.open(name, workspace._READ, dir_fd=fd)
+    file = host_os.open(name, workspace._READ, dir_fd=fd)
     try:
         info = os.fstat(file)
         if info.st_nlink != 1:
@@ -143,7 +143,7 @@ def _text(data):
 
 
 def _inside(path, roots):
-    return any(path == root or path.startswith(root + "/") for root in roots)
+    return any(path == root or path.startswith(root + os.sep) for root in roots)
 
 
 def _member_bytes(folder, parts):
@@ -152,14 +152,14 @@ def _member_bytes(folder, parts):
     fd = os.dup(folder)
     try:
         for index, part in enumerate(parts):
-            info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            info = host_os.stat(part, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
                 raise ValueError("skill_path_denied")
             if index == len(parts) - 1:
                 return _read_at(fd, part, SKILL_BYTES)
             if not stat.S_ISDIR(info.st_mode):
                 raise FileNotFoundError(part)
-            child = os.open(part, workspace._DIR, dir_fd=fd)  # still no link, if it changed meanwhile
+            child = host_os.open(part, workspace._DIR, dir_fd=fd)  # still no link, if it changed meanwhile
             os.close(fd)
             fd = child
     finally:
@@ -260,8 +260,8 @@ def scan(roots):
 
 
 def _bun():
-    found = shutil.which("bun") or os.path.expanduser("~/.bun/bin/bun")
-    if not os.path.isfile(found) or not os.access(found, os.X_OK):
+    found = host_os.which("bun") or host_os.which("bun", path=os.path.expanduser("~/.bun/bin"))
+    if not found:
         raise ProfileError("bun renders the superkit's preset. Install bun, or put it on PATH, then build again.")
     return found
 
@@ -274,7 +274,7 @@ def render(superkit, model, bun=None):
     env = {**os.environ, "OMP_PROFILE_MODEL": model, "OMP_PROFILE_TOOLS": json.dumps(OMP_TOOLS)}
     try:
         out = subprocess.run([bun or _bun(), "-e", _RENDER], cwd=superkit, env=env, stdin=subprocess.DEVNULL,
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, encoding="utf-8", timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ProfileError(f"bun could not render the preset: {exc}") from None
     lines = out.stdout.strip().splitlines()
@@ -325,7 +325,10 @@ def compose(rendered, skills):
 
 def _commit(path):
     try:
-        out = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10,
+        git = host_os.which("git")
+        if not git:
+            return None
+        out = subprocess.run([git, "-C", path, "rev-parse", "HEAD"], capture_output=True, encoding="utf-8", timeout=10,
                              env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -347,7 +350,7 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
     for root in roots:
         given = os.path.expanduser(root)
         path = os.path.realpath(given)  # links first, then .., as the shell would reach it
-        given = os.path.abspath(given) if ".." not in given.split("/") else path
+        given = os.path.abspath(given) if ".." not in given.replace("/", os.sep).split(os.sep) else path
         if not os.path.isdir(path):
             raise ProfileError(f"{path} is not a folder. Pass existing skill folders with --skills.")
         identity = tuple(_identity(os.stat(path)))
@@ -379,7 +382,7 @@ def build(home, superkit, model, roots, *, bun=None, clock=time.time):
         if changed:
             raise ProfileError("A skill folder was replaced during the build: " + ", ".join(changed[:5]) +
                                ". Build again.")
-        os.replace(temp, os.path.join(home, FILE))
+        host_os.replace_file(temp, os.path.join(home, FILE))
     except BaseException:
         os.unlink(temp)
         raise
@@ -420,7 +423,7 @@ def _member(name):
     plain = unicodedata.normalize("NFC", name)
     return (0 < len(plain) <= 128 and (plain[0].isalnum() or plain[0] == "_") and ".." not in plain
             and all(c.isalnum() or unicodedata.category(c).startswith("M") or c in _SEPARATORS for c in plain)
-            and not _SECRET.search(plain))
+            and not _SECRET.search(plain) and host_os.usable_name(plain))
 
 
 def _skill_content(skill, path):
@@ -471,7 +474,7 @@ class Profile:
         links = {}
         for root in self.data["roots"]:
             for path in (root["as"], root["path"]):
-                if path.startswith(home + "/"):
+                if path.startswith(home + os.sep):
                     links.setdefault(os.path.relpath(path, home), root["path"])
         for name, folder in self.skills.items():
             links.setdefault(COMMAND_SKILLS + "/" + name.replace("/", ":"), folder)
@@ -521,26 +524,17 @@ def load(home):
     """The stored profile, checked: private, whole, and every folder it grants still the one built."""
     path = os.path.join(home, FILE)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        raise ProfileError(f"No profile in {home}. Build one first: "
-                           "python3 -B server.py omp-profile build --model <OMP model id>") from None
-    except OSError as exc:
-        raise ProfileError(f"{path} cannot be opened ({exc}). Build it again.") from None
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o177
-                or info.st_size > PROFILE_BYTES):
-            raise ProfileError(f"{path} must be your private regular file (0600). Build it again.")
-        with os.fdopen(os.dup(fd), "rb") as fp:
-            raw = fp.read(PROFILE_BYTES + 1)
-        if len(raw) > PROFILE_BYTES:
-            raise ValueError("it grew past the limit while being read")
+        raw, info = host_os.read_private(path, PROFILE_BYTES)
+        if info.st_mode & 0o111:
+            raise ProfileError(f"{path} must be a private, non-executable file. Build it again.")
         data = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        command = host_os.command("-B", "server.py", "omp-profile", "build", "--model", "<OMP model id>")
+        raise ProfileError(f"No profile in {home}. Build one first: {command}") from None
+    except host_os.NotPrivate as exc:
+        raise ProfileError(f"A private profile is required. {exc}") from None
     except (OSError, ValueError) as exc:
         raise ProfileError(f"{path} cannot be read ({exc}). Build it again.") from None
-    finally:
-        os.close(fd)
     if not _valid(data):
         raise ProfileError(f"{path} was changed or comes from another version. Build it again.")
     folders = [(root["path"], root["id"]) for root in data["roots"]] + \

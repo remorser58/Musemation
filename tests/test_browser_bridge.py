@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import select
 import shutil
 import signal
 import subprocess
@@ -13,14 +12,25 @@ import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_support as support
+import host_os
 from browser_bridge import BrowserBridge, BrowserError, MAX_ENVELOPE, chrome_tools, provider_url
+
+NODE = host_os.which("node.exe" if os.name == "nt" else "node")
+
+
+def executable(path):
+    """Native Windows runs the script through Node. Never put arguments in a shell string."""
+    return [NODE, str(path)] if os.name == "nt" else str(path)
 
 
 class BrowserBridgeTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(prefix="twoapi-bridge-")
         self.addCleanup(self.temp.cleanup)
-        self.home = Path(self.temp.name).resolve()
+        self.home = Path(self.temp.name).resolve() / "테스트 홈"
+        host_os.private_directory(self.home)
 
     def bridge(self, **kwargs):
         bridge = BrowserBridge("musemation", self.home, sys.executable, **kwargs)
@@ -43,14 +53,19 @@ class BrowserBridgeTests(unittest.TestCase):
         first._prepare()
         self.assertEqual(first.profile_path, self.home / "browser" / "musemation")
         for folder in (first.profile, first.receipts):
-            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            support.assert_private(self, folder)
         marker = first.profile / "bridge-profile.json"
-        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(marker.read_text())["provider"], "musemation")
+        support.assert_private(self, marker)
+        self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["provider"], "musemation")
         second = self.bridge()
         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
             second._prepare()
         first.close()
+        for path in (marker, first.receipts.parent / (first.provider + ".lock")):
+            support.expose(path)
+            with self.assertRaisesRegex(BrowserError, "browser_profile_refused"):
+                second._prepare()
+            support.close_off(path)
         second._prepare()
 
     def test_named_profiles_have_separate_locks_and_receipts(self):
@@ -62,7 +77,7 @@ class BrowserBridgeTests(unittest.TestCase):
                     named._prepare()
                     self.assertNotEqual(first.profile_path, named.profile_path)
                     self.assertNotEqual(first.receipts, named.receipts)
-                    self.assertEqual(named.profile.stat().st_mode & 0o777, 0o700)
+                    support.assert_private(self, named.profile)
                     with BrowserBridge(provider, self.home, sys.executable, account="team-a") as duplicate:
                         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
                             duplicate._prepare()
@@ -78,11 +93,11 @@ class BrowserBridgeTests(unittest.TestCase):
         tool = Path(folder.name).resolve() / "aside"
         shutil.copyfile(Path(__file__).with_name("fake_aside.cjs"), tool)
         tool.chmod(0o700)
-        tool.with_name("aside.json").write_text(json.dumps(script))
+        tool.with_name("aside.json").write_text(json.dumps(script), encoding="utf-8")
         return tool
 
     def attached(self, tool):
-        with patch("browser_bridge.aside_command", return_value=tool and str(tool)):
+        with patch.object(host_os, "find_aside", return_value=tool and executable(tool)):
             bridge = BrowserBridge("musemation", self.home, None, aside=self.ASIDE)
         self.addCleanup(bridge.close)
         return bridge
@@ -90,7 +105,7 @@ class BrowserBridgeTests(unittest.TestCase):
     def test_attached_aside_profile_is_validated_before_anything_is_created(self):
         with self.assertRaisesRegex(BrowserError, "aside_missing"):
             self.attached(None)
-        with patch("browser_bridge.aside_command", return_value=sys.executable):
+        with patch.object(host_os, "find_aside", return_value=sys.executable):
             for refused in ("Default", "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", "", 7):
                 with self.subTest(profile=refused), self.assertRaisesRegex(BrowserError, "aside_profile_refused"):
                     BrowserBridge("musemation", self.home, None, aside=refused)
@@ -100,14 +115,14 @@ class BrowserBridgeTests(unittest.TestCase):
         attached = self.attached(sys.executable)
         attached._prepare()
         self.assertFalse(attached.profile_path.exists())
-        self.assertEqual(attached.receipts.stat().st_mode & 0o777, 0o700)
+        support.assert_private(self, attached.receipts)
         # One account has one sender, whichever session it uses.
         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
             self.bridge()._prepare()
         attached.close()
         self.bridge()._prepare()
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_attached_aside_profile_is_worked_through_the_real_driver(self):
         page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
                               "challenge": False, "quota": False},
@@ -120,14 +135,14 @@ class BrowserBridgeTests(unittest.TestCase):
         bridge.close()
         self.assertFalse(bridge.show())
         # Aside keeps a tab nobody closed, so the tab goes before the process does.
-        asked = [json.loads(line) for line in tool.with_name("aside.log").read_text().splitlines()]
+        asked = [json.loads(line) for line in tool.with_name("aside.log").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([row for row in asked if row["op"] not in ("evaluate", "exit")],
                          [{"op": "session", "profile": self.ASIDE},
                           {"op": "openTab", "url": "https://muse.ai/thread/new"},
                           {"op": "handOff", "reason": "Sign in here."}, {"op": "closeTab"}])
         self.assertFalse(bridge.profile_path.exists())
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_attached_aside_profile_with_a_closed_window_names_the_cause(self):
         tool = self.aside(profiles=[{"profileId": self.ASIDE, "label": "personal", "connected": False}])
         state = self.attached(tool).status()
@@ -141,13 +156,13 @@ class BrowserBridgeTests(unittest.TestCase):
         for name in ("osascript", "open"):
             shutil.copyfile(Path(__file__).with_name("fake_osascript.cjs"), root / name)
             (root / name).chmod(0o700)
-        (root / "chrome.json").write_text(json.dumps(script))
+        (root / "chrome.json").write_text(json.dumps(script), encoding="utf-8")
         (root / "profiles" / "Profile 7").mkdir(parents=True)
-        (root / "profiles" / "Profile 7" / "Preferences").write_text("{}")
+        (root / "profiles" / "Profile 7" / "Preferences").write_text("{}", encoding="utf-8")
         return root
 
     def chrome_attached(self, root, profile="Profile 7", **kwargs):
-        tools = {"command": str(root / "osascript"), "opener": str(root / "open")}
+        tools = {"command": executable(root / "osascript"), "opener": executable(root / "open")}
         with patch("browser_bridge.chrome_tools", return_value=tools), \
                 patch("browser_bridge.chrome_root", return_value=root / "profiles"):
             bridge = BrowserBridge("musemation", self.home, None, chrome=profile, **kwargs)
@@ -171,7 +186,7 @@ class BrowserBridgeTests(unittest.TestCase):
             self.assertIsNone(chrome_tools())
         self.assertFalse((self.home / "browser").exists())
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_attached_chrome_profile_is_worked_through_the_real_driver(self):
         page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
                               "challenge": False, "quota": False},
@@ -184,38 +199,38 @@ class BrowserBridgeTests(unittest.TestCase):
         self.assertTrue(bridge.show())
         bridge.close()
         # Chrome keeps a window nobody closed, so the tab goes before the process does.
-        asked = [json.loads(line) for line in (root / "chrome.log").read_text().splitlines()]
+        asked = [json.loads(line) for line in (root / "chrome.log").read_text(encoding="utf-8").splitlines()]
         steps = [row["op"] for row in asked if row["op"] not in ("evaluate", "look")]
         # The helper and the window are started side by side. What follows them has one order.
         self.assertEqual((sorted(steps[:2]), steps[2:]),
                          (["open", "session"], ["replace", "commit", "front", "activate", "close", "exit"]))
         self.assertIn("--profile-directory=Profile 7", next(row for row in asked if row["op"] == "open")["args"])
-        self.assertEqual(json.loads((root / "chrome.windows").read_text()), [])
+        self.assertEqual(json.loads((root / "chrome.windows").read_text(encoding="utf-8")), [])
         self.assertFalse(bridge.profile_path.exists())
-        self.assertEqual(bridge.receipts.stat().st_mode & 0o777, 0o700)
+        support.assert_private(self, bridge.receipts)
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_a_chrome_window_that_shows_nowhere_is_put_in_sight_only_when_asked(self):
         page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
                               "challenge": False, "quota": False},
                 "museSnapshot": {"href": None, "generating": False, "approval": False}}
         root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
         theirs = {"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}
-        (root / "chrome.windows").write_text(json.dumps([theirs]))
+        (root / "chrome.windows").write_text(json.dumps([theirs]), encoding="utf-8")
         bridge = self.chrome_attached(root)
-        order = lambda: [row["id"] for row in json.loads((root / "chrome.windows").read_text())]
+        order = lambda: [row["id"] for row in json.loads((root / "chrome.windows").read_text(encoding="utf-8"))]
         state = bridge.status()
         self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("browser_window_hidden", False, False))
         self.assertEqual(order()[0], "77")
         state = bridge.sight()
         self.assertEqual((state["code"], state["ready"]), ("ready", True))
         self.assertEqual(order()[1], "77")
-        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+        self.assertEqual((root / "chrome.front").read_text(encoding="utf-8"), "com.apple.Terminal")
         # No turn followed, and the next look puts the window back under its owner's.
         self.assertEqual(bridge.status()["code"], "browser_window_hidden")
         self.assertEqual(order()[0], "77")
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_setup_reads_a_chrome_profile_whose_window_opened_behind_another(self):
         import api_product
         page = {"pageFacts": {"href": None, "ready": True, "draft": False, "login": False,
@@ -223,37 +238,37 @@ class BrowserBridgeTests(unittest.TestCase):
                 "museSnapshot": {"href": None, "generating": False, "approval": False}}
         root = self.chrome(page=page, front="com.apple.Terminal", hidden="covered")
         theirs = [{"id": "77", "tab": "1077", "url": "https://mail.example/inbox"}]
-        (root / "chrome.windows").write_text(json.dumps(theirs))
-        tools = {"command": str(root / "osascript"), "opener": str(root / "open")}
+        (root / "chrome.windows").write_text(json.dumps(theirs), encoding="utf-8")
+        tools = {"command": executable(root / "osascript"), "opener": executable(root / "open")}
         with patch("browser_bridge.chrome_tools", return_value=tools), \
                 patch("browser_bridge.chrome_root", return_value=root / "profiles"), \
                 patch.object(api_product, "MODEL", "musemation"):
             states = api_product.session_states([("chrome", "Profile 7")])
         self.assertEqual(states, {("chrome", "Profile 7"): "ready"})
         # The look is over: its window is closed and the terminal never left the front.
-        self.assertEqual(json.loads((root / "chrome.windows").read_text()), theirs)
-        self.assertEqual((root / "chrome.front").read_text(), "com.apple.Terminal")
+        self.assertEqual(json.loads((root / "chrome.windows").read_text(encoding="utf-8")), theirs)
+        self.assertEqual((root / "chrome.front").read_text(encoding="utf-8"), "com.apple.Terminal")
 
-    @unittest.skipUnless(shutil.which("node"), "Node is only required for browser transport")
+    @unittest.skipUnless(NODE, "Node is only required for browser transport")
     def test_attached_chrome_profile_that_takes_no_scripts_names_the_cause_and_stays_open(self):
         root = self.chrome(scripting=False)
         state = self.chrome_attached(root).status()
         self.assertEqual((state["code"], state["ready"], state["restart_required"]), ("chrome_scripting_off", False, False))
-        self.assertEqual(len(json.loads((root / "chrome.windows").read_text())), 1)
+        self.assertEqual(len(json.loads((root / "chrome.windows").read_text(encoding="utf-8"))), 1)
 
     def test_existing_unmarked_profile_is_not_adopted(self):
         bridge = self.bridge()
-        bridge.profile_path.mkdir(parents=True, mode=0o700)
-        bridge.profile_path.parent.chmod(0o700)
-        (bridge.profile_path / "existing-browser-data").write_text("fixture")
+        host_os.private_directory(bridge.profile_path.parent)
+        host_os.private_directory(bridge.profile_path)
+        (bridge.profile_path / "existing-browser-data").write_text("fixture", encoding="utf-8")
         with self.assertRaisesRegex(BrowserError, "browser_profile_refused"):
             bridge._prepare()
 
     def test_symlinked_home_is_refused(self):
         actual = self.home / "actual"
-        actual.mkdir(mode=0o700)
+        host_os.private_directory(actual)
         alias = self.home / "alias"
-        alias.symlink_to(actual, target_is_directory=True)
+        support.link_folder(alias, actual)
         bridge = BrowserBridge("muse", alias, sys.executable)
         self.addCleanup(bridge.close)
         with self.assertRaisesRegex(BrowserError, "browser_directory_refused"):
@@ -286,11 +301,9 @@ class BrowserBridgeTests(unittest.TestCase):
 
     def test_rpc_deadline_covers_a_full_stdin_pipe(self):
         bridge = self.bridge()
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        bridge._prepare()
+        process = host_os.Tree([sys.executable, "-c", "import time; time.sleep(10)"], bridge._lockfile)
         bridge._process = process
-        os.set_blocking(process.stdin.fileno(), False)
         start = time.monotonic()
         with self.assertRaisesRegex(BrowserError, "browser_request_interrupted"):
             bridge._rpc("ask", {"prompt": "😀" * (MAX_ENVELOPE // 4)}, .15)
@@ -320,53 +333,49 @@ class BrowserBridgeTests(unittest.TestCase):
         bridge = self.bridge()
         bridge._prepare()
         receipt = bridge.receipts / "fixture.json"
-        receipt.write_text('{"phase":"click_started"}')
+        receipt.write_text('{"phase":"click_started"}', encoding="utf-8")
         bridge.close()
         with patch.object(bridge, "_start_locked") as start, patch.object(bridge, "_rpc", return_value={"ready": True}):
             self.assertTrue(bridge.restart()["ready"])
             start.assert_called_once()
-        self.assertEqual(json.loads(receipt.read_text())["phase"], "click_started")
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["phase"], "click_started")
         bridge.close(_expected=object())
         self.assertFalse(bridge._closed)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "process-group fixture uses Linux /proc")
     def test_supervisor_reaps_descendants_after_driver_crash_and_retains_lock(self):
-        # The fake driver starts an inert descendant and then crashes. The
-        # supervisor keeps the flock until every owned process is terminated.
+        # The child holds a second lock for its whole lifetime. It never reads from
+        # the driver, so losing its parent alone cannot make the check pass.
         bridge = self.bridge()
         bridge._prepare()
-        fake = self.home / "crashing_driver.py"
-        fake.write_text("import os, subprocess, sys, time\n"
-                        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])\n"
-                        "print(p.pid,flush=True)\n"
-                        "time.sleep(.1)\n"
-                        "os._exit(9)\n")
-        import browser_bridge
-        supervisor = subprocess.Popen([sys.executable, str(Path(browser_bridge.__file__).absolute()),
-                                       "--browser-supervise", sys.executable, str(fake)],
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, start_new_session=True,
-                                      pass_fds=(bridge._lockfile.fileno(),))
-        self.addCleanup(lambda: supervisor.poll() is None and os.killpg(supervisor.pid, signal.SIGKILL))
-        descendant = int(supervisor.stdout.readline())
-        # Release only this process's reference: inherited flock must remain.
+        child_lock = self.home / "descendant.lock"
+        child = ("import host_os, sys, time\n"
+                 "lock = host_os.Lock(sys.argv[1])\n"
+                 "print('held', flush=True)\n"
+                 "time.sleep(30)\n")
+        driver = ("import os, subprocess, sys\n"
+                  "child = subprocess.Popen([sys.executable, '-c', " + repr(child) + ", sys.argv[1]],\n"
+                  "                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
+                  "print(child.stdout.readline().decode().strip(), flush=True)\n"
+                  "sys.stdin.readline()\n"
+                  "os._exit(9)\n")
+        env = {**host_os.environment(("PATH",)), "PYTHONPATH": str(Path(host_os.__file__).parent)}
+        supervisor = host_os.Tree([sys.executable, "-c", driver, str(child_lock)], bridge._lockfile,
+                                  cwd=self.home, env=env)
+        bridge._process = supervisor
+        self.assertTrue(host_os.readable(supervisor.stdout, 5))
+        self.assertEqual(supervisor.stdout.readline().strip(), b"held")
+        self.assertTrue(host_os.locked(child_lock))
         bridge._lockfile.close(); bridge._lockfile = None
         second = self.bridge()
         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
             second._prepare()
+        supervisor.stdin.write(b"crash\n")
+        supervisor.stdin.flush()
         supervisor.wait(timeout=3)
-        deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
-            stat_path = Path("/proc") / str(descendant) / "stat"
-            if not stat_path.exists() or stat_path.read_text().split(") ", 1)[1].startswith("Z "):
-                break
-            time.sleep(.02)
-        else:
-            self.fail("owned descendant survived driver crash")
+        self.assertTrue(support.until(lambda: not host_os.locked(child_lock), 1), "owned descendant survived driver crash")
         second._prepare()
-        supervisor.stdin.close(); supervisor.stdout.close()
 
-    @unittest.skipUnless(os.environ.get("TWOAPI_TEST_CHROMIUM") and shutil.which("node") and shutil.which("ps"),
+    @unittest.skipUnless(os.environ.get("TWOAPI_TEST_CHROMIUM") and NODE and (os.name == "nt" or host_os.which("ps")),
                          "set TWOAPI_TEST_CHROMIUM for the isolated native process cleanup fixture")
     def test_native_chromium_crash_cleanup_and_same_profile_reopen(self):
         import browser_bridge
@@ -381,27 +390,27 @@ class BrowserBridgeTests(unittest.TestCase):
                                  "const page=await Page.create(pipe);\n"
                                  "await page.navigate('data:text/html,<p>offline process fixture</p>');\n"
                                  "console.log(JSON.stringify({driver:process.pid,chromium:pipe.child.pid}));\n"
-                                 "process.stdin.resume();\n")
+                                 "process.stdin.once('end', async () => { await pipe.close(); });\n"
+                                 "process.stdin.resume();\n", encoding="utf-8")
 
         def launch(owner):
-            proc = subprocess.Popen([sys.executable, str(Path(browser_bridge.__file__).absolute()),
-                                     "--browser-supervise", shutil.which("node"), str(native_script)],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, start_new_session=True,
-                                    pass_fds=(owner._lockfile.fileno(),))
-            def cleanup():
-                if proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=3)
-                proc.stdin.close(); proc.stdout.close()
-            self.addCleanup(cleanup)
-            self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "native fixture startup timed out")
+            proc = host_os.Tree([NODE, str(native_script)], owner._lockfile)
+            self.addCleanup(proc.stdout.close)
+            self.addCleanup(proc.stdin.close)
+            self.addCleanup(proc.stop, idle=False)
+            self.assertTrue(host_os.readable(proc.stdout, 10), "native fixture startup timed out")
             line = proc.stdout.readline()
             self.assertTrue(line, "native fixture could not start Chromium with its default sandbox")
             return proc, json.loads(line)
 
-        def assert_group_stopped(group):
-            rows = subprocess.run([shutil.which("ps"), "-axo", "pid=,pgid=,stat="],
+        def assert_group_stopped(process):
+            if os.name == "nt":
+                # The supervisor has exited. The owner's still-open job reports every survivor.
+                import host_windows
+                self.assertEqual(host_windows._members(process._job), [], "owned Chromium job survived cleanup")
+                return
+            group = process.pid
+            rows = subprocess.run([host_os.which("ps"), "-axo", "pid=,pgid=,stat="],
                                   capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
             # A killed process may still be on its way out when the leader has gone: macOS marks it E.
             live = [row.strip() for row in rows if len(row.split()) == 3 and row.split()[1] == str(group)
@@ -413,14 +422,17 @@ class BrowserBridgeTests(unittest.TestCase):
         second = self.bridge()
         with self.assertRaisesRegex(BrowserError, "browser_profile_busy"):
             second._prepare()
-        os.kill(pids["driver"], signal.SIGKILL)
+        os.kill(pids["driver"], signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
         first.wait(timeout=4)
-        assert_group_stopped(first.pid)
+        assert_group_stopped(first)
         second._prepare()
         reopened, _ = launch(second)
-        os.killpg(reopened.pid, signal.SIGTERM)
+        if os.name == "nt":
+            reopened.stdin.close()
+        else:
+            os.killpg(reopened.pid, signal.SIGTERM)
         reopened.wait(timeout=4)
-        assert_group_stopped(reopened.pid)
+        assert_group_stopped(reopened)
 
 
 if __name__ == "__main__":

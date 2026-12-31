@@ -1,11 +1,12 @@
 """Shared 2api completion outbox. Never hold a job transaction while calling OMP."""
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
+
+import host_os
 
 
 class ConversationMemory:
@@ -13,12 +14,10 @@ class ConversationMemory:
         self.owner = owner
         self.bot = bot
         override = os.environ.get('OMATION_MEMORY_WRITER')
-        default = Path.home() / '.local/bin/omation-memory'
-        self.writer = override if override is not None else str(default) if default.is_file() else None
-        if self.writer == 'off':
-            self.writer = None
-        if self.writer and not os.path.isabs(self.writer):
-            print('mneMopi disabled: set OMATION_MEMORY_WRITER to an absolute path or off.', file=sys.stderr)
+        try:
+            self.writer = host_os.memory_writer(override)
+        except ValueError as exc:
+            print(f'mneMopi disabled: {exc}', file=sys.stderr)
             self.writer = None
         self.cwd = os.path.abspath(os.environ.get('OMATION_MEMORY_CWD') or
                                    getattr(getattr(owner, 'workspace', None), 'root', None) or os.getcwd())
@@ -57,16 +56,16 @@ class ConversationMemory:
             for uid, model, cwd, question, output, session, account in rows:
                 item = dict(bot=self.bot or model, id=uid, user=question, assistant=output,
                             session=session or account or 'default', cwd=cwd)
-                wire = json.dumps(item, ensure_ascii=False).encode('utf-8')
                 for key in self.owner.path.parent.glob('*.key'):
-                    if not key.is_symlink() and key.is_file() and key.stat().st_size <= 512:
-                        secret = key.read_bytes().strip()
-                        if len(secret) >= 24:
-                            wire = wire.replace(secret, b'[REDACTED]')
-                subprocess.run([self.writer], input=wire, timeout=10, check=True,
+                    secret = host_os.read_private(key, 4096)[0].strip()
+                    if len(secret) >= 24:
+                        text = secret.decode('utf-8', 'surrogateescape')
+                        item = {field: value.replace(text, '[REDACTED]') for field, value in item.items()}
+                wire = json.dumps(item, ensure_ascii=False).encode('utf-8')
+                subprocess.run(self.writer, input=wire, timeout=10, check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 with self.owner.tx() as db:
                     db.execute('DELETE FROM omation_turns WHERE job=?', (uid,))
-        except (OSError, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as exc:
+        except (OSError, host_os.NotPrivate, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as exc:
             print('mneMopi pending (' + type(exc).__name__ + '). Check omation-memory and restart to replay.',
                   file=sys.stderr)

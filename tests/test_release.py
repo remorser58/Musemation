@@ -25,21 +25,23 @@ class ReleaseTests(unittest.TestCase):
         self.repo = self.home / "candidate"
         (self.repo / "tools").mkdir(parents=True)
         shutil.copyfile(BUILDER, self.repo / "tools" / "build_release.py")
-        (self.repo / ".gitignore").write_text("dist/\n*.key\n.env*\n*.sqlite*\nlogs/\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text("dist/\n*.key\n.env*\n*.sqlite*\nlogs/\n", encoding="utf-8", newline="\n")
         (self.repo / "ledger.py").write_text(
             "MODELS = " + repr(MODELS) + "\nVERSION = '0.6.0'\n"
-            "raise RuntimeError('release metadata must not execute source')\n", encoding="utf-8")
-        (self.repo / "README.md").write_text("# Source fixture\n한글 소스 검증\n", encoding="utf-8")
+            "raise RuntimeError('release metadata must not execute source')\n", encoding="utf-8", newline="\n")
+        (self.repo / "README.md").write_text("# Source fixture\n한글 소스 검증\n", encoding="utf-8", newline="\n")
         (self.repo / "docs").mkdir()
-        (self.repo / "docs" / "한글.md").write_text("인코딩 보존\n", encoding="utf-8")
+        (self.repo / "docs" / "한글.md").write_text("인코딩 보존\n", encoding="utf-8", newline="\n")
         launcher = self.repo / "run.sh"
-        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
         launcher.chmod(0o755)
         self.git("init", "-q")
         self.git("config", "user.name", "Offline Release Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
         self.git("config", "commit.gpgsign", "false")
         self.git("config", "core.fileMode", "true")
+        self.git("config", "core.symlinks", "true")
+        self.git("config", "core.autocrlf", "false")
         self.git("config", "core.hooksPath", str(self.home / "no-hooks"))
         self.git("add", ".")
         self.git("commit", "-qm", "Release fixture")
@@ -50,7 +52,7 @@ class ReleaseTests(unittest.TestCase):
     def build(self, *, repo=None, status=0, env=None):
         repo = self.repo if repo is None else repo
         result = subprocess.run([sys.executable, "-B", str(repo / "tools" / "build_release.py"),
-                                 "--output", "dist"], cwd=repo, capture_output=True, text=True,
+                                 "--output", "dist"], cwd=repo, capture_output=True, encoding="utf-8",
                                 timeout=30, env=env)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
@@ -113,7 +115,7 @@ class ReleaseTests(unittest.TestCase):
         self.git("reset", "-q", "HEAD", "--", "README.md")
         readme.write_bytes(original)
         unknown = self.repo / "untracked.txt"
-        unknown.write_text("not committed", encoding="utf-8")
+        unknown.write_text("not committed", encoding="utf-8", newline="\n")
         self.assertIn("clean Git checkout", self.build(status=1).stderr)
         self.assertFalse((self.repo / "dist").exists())
 
@@ -123,10 +125,10 @@ class ReleaseTests(unittest.TestCase):
         for name in names:
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("synthetic private fixture", encoding="utf-8")
+            path.write_text("synthetic private fixture", encoding="utf-8", newline="\n")
         self.git("add", "-f", "--", *names)
         self.git("commit", "-qm", "Tracked private fixture")
-        (self.repo / "untracked.key").write_text("ignored synthetic fixture", encoding="utf-8")
+        (self.repo / "untracked.key").write_text("ignored synthetic fixture", encoding="utf-8", newline="\n")
         self.build()
         files = self.artifacts()
         manifest = json.loads(next(raw for name, raw in files.items() if name.endswith(".manifest.json")))
@@ -142,7 +144,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("without symlinks", self.build(status=1).stderr)
         self.git("rm", "-q", "linked-source.py")
         material = "-----BEGIN " + "PRIVATE KEY-----\nsynthetic invalid fixture\n-----END PRIVATE KEY-----\n"
-        (self.repo / "source.txt").write_text(material, encoding="utf-8")
+        (self.repo / "source.txt").write_text(material, encoding="utf-8", newline="\n")
         self.git("add", "source.txt")
         self.git("commit", "-qm", "Private key fixture")
         self.assertIn("private key material", self.build(status=1).stderr)
@@ -151,4 +153,3 @@ class ReleaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

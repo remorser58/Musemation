@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 from unittest.mock import patch
 
+import host_os
 import ledger
 from ledger import PROMPT_BYTES, VERSION, Ledger
 from server import Endpoint, account_key, device_once, keys, worker_account
@@ -233,7 +234,7 @@ class APITests(APIHarness):
         root, codes, computed = Path(server.__file__).parent, set(), set()
         position = {"require":1, "Problem":1, "valid_text":2}
         for path in sorted(root.glob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text())):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 name = isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None))
                 if name not in position:
                     continue
@@ -285,7 +286,7 @@ class APITests(APIHarness):
         self.assertEqual(self.call("/v1/jobs/"+job["id"]+"?wait=0")["id"],job["id"])
 
     def test_cli_to_mcp_and_stdio_back(self):
-        env = {"MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "MUSEMATION_HOME":str(self.home),"MUSEMATION_PORT":str(self.owner.server_port),"LC_ALL":"C.UTF-8"}
         command = [sys.executable,"-B",str(Path(__file__).resolve().parents[1]/"client.py")]
         sent = subprocess.check_output(command+["submit",self.model,"검증","--key","first"],env=env)
         self.complete(self.model,"verified")
@@ -327,7 +328,7 @@ class APITests(APIHarness):
     def project(self, writable=True, name="project", commands=False):
         path = self.home/name
         path.mkdir()
-        (path/"notes.txt").write_text("first")
+        (path/"notes.txt").write_text("first", encoding="utf-8", newline="\n")
         self.db.workspace = Workspace(str(path), allow_write=writable, allow_exec=commands)
         self.addCleanup(self.db.workspace.close)
         return path
@@ -366,7 +367,7 @@ class APITests(APIHarness):
         self.assertLessEqual({"workspace_edit","workspace_mkdir","workspace_move","workspace_delete"},names)
         self.assertNotIn("workspace_exec",names)
         edited = self.tool("workspace_edit",{**proof,"path":"notes.txt","old_text":"first","new_text":"second"})
-        self.assertEqual((edited["replacements"],(folder/"notes.txt").read_text()),(1,"second"))
+        self.assertEqual((edited["replacements"],(folder/"notes.txt").read_text(encoding="utf-8")),(1,"second"))
         self.worker("workspace_mkdir",{**proof,"path":"docs"})
         self.worker("workspace_move",{**proof,"path":"notes.txt","to":"docs/notes.txt"})
         missing = self.worker("workspace_delete",{**proof,"path":"docs/notes.txt"},status=422)["error"]
@@ -377,7 +378,7 @@ class APITests(APIHarness):
         # A server started without --allow-exec does not have the tool at all.
         self.worker("workspace_exec",{**proof,"command":"true"},status=404)
         self.worker("report",{**proof,"outcome":"completed","output":"ok"})
-        (folder/"notes.txt").write_text("first")
+        (folder/"notes.txt").write_text("first", encoding="utf-8", newline="\n")
         reader = self.receive("read","reader")
         for action,args in (("edit",{"path":"notes.txt","old_text":"first","new_text":"x"}),
                             ("mkdir",{"path":"made"}),("move",{"path":"notes.txt","to":"other.txt"}),
@@ -385,7 +386,7 @@ class APITests(APIHarness):
             denied = self.worker("workspace_"+action,{**reader,**args},status=403)["error"]
             self.assertEqual((denied["code"],denied["message"]),("write_denied",server.HINTS["write_denied"]))
         self.assertEqual([p.name for p in folder.iterdir()],["notes.txt"])
-        self.assertEqual((folder/"notes.txt").read_text(),"first")
+        self.assertEqual((folder/"notes.txt").read_text(encoding="utf-8"),"first")
 
     @unittest.skipUnless(confinement(),"needs macOS sandbox-exec, outside any other sandbox")
     def test_a_granted_worker_runs_commands_and_the_owner_reads_the_record(self):
@@ -410,7 +411,7 @@ class APITests(APIHarness):
         self.assertIn("workspace_exec",[t["name"] for t in self.rpc("tools/list",{})["tools"]])
         done = self.tool("workspace_exec",{**proof,"command":"cat notes.txt; echo made > made.txt; exit 4"})
         self.assertEqual((done["outcome"],done["exit_code"],done["output"]),("exited",4,"first"))
-        self.assertEqual((folder/"made.txt").read_text(),"made\n")
+        self.assertEqual((folder/"made.txt").read_text(encoding="utf-8"),"made\n")
         bad = self.worker("workspace_exec",{**proof,"command":" "},status=422)["error"]
         self.assertEqual((bad["reason"],bad["message"]),("invalid_command",REASONS["invalid_command"]))
         runs = self.call("/v1/jobs/"+proof["id"]+"/runs")["data"]
@@ -544,7 +545,7 @@ class APITests(APIHarness):
                          (True,"path_denied"))
         self.call("/v1/jobs/"+proof["id"]+"/cancel",{})
         self.worker("workspace_read",request,status=409)
-        self.assertEqual((folder/"notes.txt").read_text(),"first")
+        self.assertEqual((folder/"notes.txt").read_text(encoding="utf-8"),"first")
 
     def test_writer_scoped_updates_and_replay(self):
         folder = self.project()
@@ -559,7 +560,7 @@ class APITests(APIHarness):
         change = {**task,"content":"update","expected_sha256":sha}
         self.tool("workspace_write", change)
         self.worker("workspace_write",change,status=422)
-        self.assertEqual((folder/"notes.txt").read_text(),"update")
+        self.assertEqual((folder/"notes.txt").read_text(encoding="utf-8"),"update")
         self.worker("report",{**proof,"outcome":"completed","output":"ok"})
         self.worker("workspace_read",task,status=409)
 
@@ -589,7 +590,7 @@ class HangupTests(unittest.TestCase):
         home, project = root / "home", root / "project"
         project.mkdir()
         model = ledger.MODELS[0]
-        env = {"HOME": str(root), model.upper() + "_HOME": str(home), "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"]}
+        env = {**host_os.environment(("OMATION_MEMORY_WRITER",)), "HOME": str(root), model.upper() + "_HOME": str(home), "LC_ALL": "C.UTF-8", "PATH": os.environ["PATH"]}
         command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "server.py")]
         subprocess.run(command + ["init"], env=env, check=True, capture_output=True, timeout=20)
         if model == "duetomation":
@@ -606,7 +607,7 @@ class HangupTests(unittest.TestCase):
         self.addCleanup(proc.stderr.close)
         self.assertTrue(select.select([proc.stdout], [], [], 20)[0])
         proc.stdout.readline()
-        keys = {name: (home / (name + ".key")).read_text().strip() for name in ("owner", model)}
+        keys = {name: (home / (name + ".key")).read_text(encoding="utf-8").strip() for name in ("owner", model)}
 
         def call(port, key, path, data, idem=None):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
@@ -632,7 +633,7 @@ class HangupTests(unittest.TestCase):
         self.addCleanup(release)
         pool = cf.ThreadPoolExecutor(max_workers=2)
         self.addCleanup(pool.shutdown)
-        ready = pool.submit(lambda: fifo.read_text())
+        ready = pool.submit(lambda: fifo.read_text(encoding="utf-8"))
         pending = pool.submit(call, worker_port, model, "/work/workspace_exec",
                               {**proof, "command": "sleep 300 & echo $! > ready.fifo; wait"})
         child = int(ready.result(timeout=20))
